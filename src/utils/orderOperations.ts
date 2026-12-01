@@ -1701,6 +1701,66 @@ export function getPlacedOrderVolume(ord: any): number {
   return parseFloat(ord.totalQty || ord.items?.match(/\d+(\.\d+)?/)?.[0] || ord.qty || "0") || 0;
 }
 
+function getOrderFreshnessMs(ord: any): number {
+  if (!ord || typeof ord !== 'object') return 0;
+  const candidates = [
+    ord.lastUpdated,
+    ord.updatedAt,
+    ord.acknowledgedAt,
+    ord.dispatchedAt,
+    ord.arrivedAt,
+    ord.purchaseOrderSentAt,
+    ord.createdAt,
+  ];
+  let best = 0;
+  for (const val of candidates) {
+    if (!val) continue;
+    const ms = typeof val === 'number' ? val : Date.parse(String(val));
+    if (!isNaN(ms) && ms > best) best = ms;
+  }
+  return best;
+}
+
+function getOrderSubQtyCompleteness(ord: any): { subCount: number; validQtyCount: number } {
+  if (!ord || !Array.isArray(ord.originalOrders)) return { subCount: 0, validQtyCount: 0 };
+  let validQtyCount = 0;
+  for (const sub of ord.originalOrders) {
+    const q = parseFloat(sub?.qty || sub?.quantity || sub?.totalQty || '0') || 0;
+    if (q > 0) validQtyCount++;
+  }
+  return { subCount: ord.originalOrders.length, validQtyCount };
+}
+
+function pickPreferredPlacedOrder(existing: any, candidate: any): any {
+  const prevComp = getOrderSubQtyCompleteness(existing);
+  const nextComp = getOrderSubQtyCompleteness(candidate);
+
+  // Never overwrite a multi-buyer grouped PO with a truncated/partial stub
+  if (nextComp.validQtyCount > prevComp.validQtyCount && nextComp.subCount >= prevComp.subCount) {
+    return candidate;
+  }
+  if (prevComp.validQtyCount > nextComp.validQtyCount && prevComp.subCount >= nextComp.subCount) {
+    return existing;
+  }
+  if (prevComp.subCount > 1 && nextComp.subCount === 1) {
+    return existing;
+  }
+  if (nextComp.subCount > 1 && prevComp.subCount === 1) {
+    return candidate;
+  }
+
+  const prevMs = getOrderFreshnessMs(existing);
+  const nextMs = getOrderFreshnessMs(candidate);
+  if (nextMs > prevMs) return candidate;
+  if (prevMs > nextMs) return existing;
+
+  const existingHasHash = String(existing?.id || '').trim().startsWith('#');
+  const candidateHasHash = String(candidate?.id || '').trim().startsWith('#');
+  if (existingHasHash && !candidateHasHash) return candidate;
+
+  return existing;
+}
+
 /**
  * Normalizes, filters, and deduplicates placed orders to match canonical Placed Orders view
  */
@@ -1714,15 +1774,19 @@ export function getValidDeduplicatedPlacedOrders(placedList: any[]): any[] {
     return deletedPlacedSet.has(norm);
   };
 
-  const isCleared = (localStorage.getItem('cleared_placed_orders') === 'true' || localStorage.getItem('placed_orders_cleared_all') === 'true');
-  if (isCleared) {
-    try {
-      const rawPlaced = localStorage.getItem('placed_orders');
-      if (!rawPlaced || JSON.parse(rawPlaced).length === 0) {
+  if (typeof localStorage !== 'undefined') {
+    const isCleared =
+      localStorage.getItem('cleared_placed_orders') === 'true' ||
+      localStorage.getItem('placed_orders_cleared_all') === 'true';
+    if (isCleared) {
+      try {
+        const rawPlaced = localStorage.getItem('placed_orders');
+        if (!rawPlaced || JSON.parse(rawPlaced).length === 0) {
+          return [];
+        }
+      } catch {
         return [];
       }
-    } catch {
-      return [];
     }
   }
 
@@ -1744,9 +1808,37 @@ export function getValidDeduplicatedPlacedOrders(placedList: any[]): any[] {
 
     if (!uniqueMap.has(normKey)) {
       uniqueMap.set(normKey, o);
+    } else {
+      uniqueMap.set(normKey, pickPreferredPlacedOrder(uniqueMap.get(normKey), o));
     }
   });
 
   return Array.from(uniqueMap.values());
+}
+
+/**
+ * Reconciles authoritative Firestore placed_orders with localStorage fallback entries.
+ * Firestore documents take strict precedence so stale localStorage copies (e.g. pre-recovery
+ * partial records) can never override authoritative cloud records, while unsynced local-only
+ * orders remain visible until persisted to Firestore.
+ */
+export function reconcilePlacedOrdersWithCloud(cloudOrders: any[], localOrders: any[]): any[] {
+  const validCloud = getValidDeduplicatedPlacedOrders(Array.isArray(cloudOrders) ? cloudOrders : []);
+  if (!Array.isArray(localOrders) || localOrders.length === 0) {
+    return validCloud;
+  }
+
+  const cloudKeys = new Set<string>(
+    validCloud.map((o: any) => String(o.id).trim().toLowerCase().replace(/^#/, ''))
+  );
+
+  // Only include local entries whose normalized ID is not already governed by Firestore
+  const localOnly = localOrders.filter((o: any) => {
+    if (!o || !o.id) return false;
+    const normKey = String(o.id).trim().toLowerCase().replace(/^#/, '');
+    return !cloudKeys.has(normKey);
+  });
+
+  return getValidDeduplicatedPlacedOrders([...validCloud, ...localOnly]);
 }
 

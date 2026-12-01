@@ -7,7 +7,7 @@ import { useNavigate } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
 import { getCollectionDocs, syncCollection, setCollectionDoc, deleteCollectionDoc, createLedgerEntriesForOrder, db, runPlacedOrderTransaction } from '../lib/firebase';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard } from '../utils/orderNotificationMerge';
-import { doc, deleteDoc, collection, getDocs, onSnapshot } from 'firebase/firestore';
+import { doc, deleteDoc, collection, getDocs, getDocsFromServer, onSnapshot } from 'firebase/firestore';
 import SearchableSelect from '../components/SearchableSelect';
 import { generateSupplierPOEmailHtml, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
 import { dispatchOrderPlacedWhatsApp, sanitizeBrandName } from '../lib/whatsapp';
@@ -20,7 +20,8 @@ import {
   resolveSubOrderNumber,
   parseOperationalDate,
   getPlacedOrderVolume,
-  getValidDeduplicatedPlacedOrders
+  getValidDeduplicatedPlacedOrders,
+  reconcilePlacedOrdersWithCloud
 } from '../utils/orderOperations';
 import { getAuthToken, getAuthUser, getValidAuthToken } from '../lib/auth';
 import merchantsDirectory from '../data/merchants_directory.json';
@@ -277,6 +278,9 @@ export default function OrdersDashboard() {
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  // Authoritative cloud placed_orders snapshot ref so localStorage events never overwrite Firestore data
+  const cloudPlacedRef = React.useRef<any[]>([]);
+
   // Placed orders list for dynamic volume and today's dispatch tracking
   const [placedOrdersList, setPlacedOrdersList] = useState<any[]>(() => {
     try {
@@ -311,12 +315,15 @@ export default function OrdersDashboard() {
   const [archivedFeedback, setArchivedFeedback] = useState<string | null>(null);
   const [selectedArchivedOrder, setSelectedArchivedOrder] = useState<any | null>(null);
 
-  // Auto-sync placed_orders updates across local tabs/windows
+  // Auto-sync placed_orders updates across local tabs/windows without overwriting authoritative cloud state
   useEffect(() => {
     const handleStorageChange = () => {
       try {
         const raw = localStorage.getItem('placed_orders');
-        if (raw) setPlacedOrdersList(getValidDeduplicatedPlacedOrders(JSON.parse(raw)));
+        const localParsed = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(localParsed)) {
+          setPlacedOrdersList(reconcilePlacedOrdersWithCloud(cloudPlacedRef.current, localParsed));
+        }
       } catch { }
     };
     window.addEventListener('storage', handleStorageChange);
@@ -1462,29 +1469,56 @@ export default function OrdersDashboard() {
       } catch (e) { }
     };
 
+    let hasServerSnapshot = false;
+
+    const applyPlacedSnapshot = (cloudPlaced: any[], persistLocal: boolean) => {
+      if (!isMounted) return;
+      cloudPlacedRef.current = cloudPlaced;
+
+      let localPlaced: any[] = [];
+      try {
+        localPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
+      } catch (e) { }
+
+      const validDeduplicated = reconcilePlacedOrdersWithCloud(cloudPlaced, localPlaced);
+      if (typeof window !== 'undefined') {
+        (window as any).__placedOrders = validDeduplicated;
+      }
+      setPlacedOrdersList(validDeduplicated);
+      if (persistLocal && validDeduplicated.length > 0) {
+        try {
+          localStorage.setItem('placed_orders', JSON.stringify(validDeduplicated));
+        } catch { }
+      }
+      const allPlacedIds = extractPlacedOrderIds(validDeduplicated);
+      purgePlacedOrdersFromLocal(allPlacedIds);
+    };
+
     try {
       // 1. Real-time listener for placed_orders collection across all devices
       unsubPlaced = onSnapshot(collection(db, 'placed_orders'), (placedSnap) => {
         if (!isMounted) return;
+        const fromCache = Boolean(placedSnap.metadata?.fromCache);
+        if (fromCache && hasServerSnapshot) return;
+        if (!fromCache) hasServerSnapshot = true;
+
         const cloudPlaced: any[] = [];
         placedSnap.forEach(d => cloudPlaced.push({ id: d.id, ...d.data() }));
-
-        let localPlaced: any[] = [];
-        try {
-          localPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-        } catch (e) { }
-
-        const allPlaced = [...cloudPlaced, ...localPlaced];
-        const validDeduplicated = getValidDeduplicatedPlacedOrders(allPlaced);
-        if (typeof window !== 'undefined') {
-          (window as any).__placedOrders = validDeduplicated;
-        }
-        setPlacedOrdersList(validDeduplicated);
-        const allPlacedIds = extractPlacedOrderIds(validDeduplicated);
-        purgePlacedOrdersFromLocal(allPlacedIds);
+        applyPlacedSnapshot(cloudPlaced, !fromCache);
       }, (err) => {
         console.warn('Placed orders snapshot notice in OrdersDashboard:', err?.message || err);
       });
+
+      // Authoritative server fetch to bypass stale IndexedDB / localStorage caches on mount
+      getDocsFromServer(collection(db, 'placed_orders'))
+        .then((serverSnap) => {
+          if (!isMounted) return;
+          hasServerSnapshot = true;
+          const serverPlaced: any[] = [];
+          serverSnap.forEach(d => serverPlaced.push({ id: d.id, ...d.data() }));
+          applyPlacedSnapshot(serverPlaced, true);
+        })
+        .catch(() => { });
 
       // 2. Real-time listener for procurement_requests collection across all devices
       unsubProc = onSnapshot(collection(db, 'procurement_requests'), (snapshot) => {
@@ -2230,7 +2264,7 @@ export default function OrdersDashboard() {
     });
     const newPlaced = [groupedOrder, ...filteredExisting];
     localStorage.setItem('placed_orders', JSON.stringify(newPlaced));
-    setPlacedOrdersList(getValidDeduplicatedPlacedOrders(newPlaced));
+    setPlacedOrdersList(reconcilePlacedOrdersWithCloud(cloudPlacedRef.current, newPlaced));
     window.dispatchEvent(new CustomEvent('placed-orders-updated'));
     window.dispatchEvent(new CustomEvent('operational-orders-updated'));
     window.dispatchEvent(new CustomEvent('ledgers-updated'));
@@ -2611,7 +2645,7 @@ export default function OrdersDashboard() {
           return p;
         });
         localStorage.setItem('placed_orders', JSON.stringify(updated));
-        setPlacedOrdersList(getValidDeduplicatedPlacedOrders(updated));
+        setPlacedOrdersList(reconcilePlacedOrdersWithCloud(cloudPlacedRef.current, updated));
         window.dispatchEvent(new CustomEvent('placed-orders-updated'));
         window.dispatchEvent(new Event('storage'));
       } catch {}
