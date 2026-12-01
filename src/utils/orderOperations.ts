@@ -1033,13 +1033,53 @@ export async function fetchOperationalOrders(forceFresh = false): Promise<Operat
       return operationalOrdersMemCache.data;
     }
 
+    // Track whether Firestore ledgers succeeded (including legitimate empty []) vs offline failure
+    let ledgersSyncedFromCloud = false;
+    let cloudLedgersFailed = false;
+    const prevCloudLedgerIds = new Set<string>();
+    if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+      try {
+        const prevRaw = localStorage.getItem('firestore_cache_ledgers');
+        if (prevRaw) {
+          const parsedPrev = JSON.parse(prevRaw);
+          if (Array.isArray(parsedPrev)) {
+            parsedPrev.forEach((l: any) => {
+              if (l?.id) prevCloudLedgerIds.add(String(l.id));
+            });
+          }
+        }
+      } catch {}
+    }
+    const onLedgersSynced = (ev: any) => {
+      if (ev?.detail?.collectionName === 'ledgers') {
+        ledgersSyncedFromCloud = true;
+      }
+    };
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('collection-synced', onLedgersSynced);
+    }
+
     // 1. Fetch Placed Orders, Procurement Requests, Arrival Entries, and Ledgers in PARALLEL
-    const [cloudPlaced, cloudProc, cloudArrivals, cloudLedgers] = await Promise.all([
-      getCollectionDocs('placed_orders', forceFresh).catch(() => []),
-      getCollectionDocs('procurement_requests', forceFresh).catch(() => []),
-      getCollectionDocs('arrival_entries', forceFresh).catch(() => []),
-      getCollectionDocs('ledgers', forceFresh).catch(() => [])
-    ]);
+    let cloudPlaced: any[] = [];
+    let cloudProc: any[] = [];
+    let cloudArrivals: any[] = [];
+    let cloudLedgers: any[] = [];
+    try {
+      [cloudPlaced, cloudProc, cloudArrivals, cloudLedgers] = await Promise.all([
+        getCollectionDocs('placed_orders', forceFresh).catch(() => []),
+        getCollectionDocs('procurement_requests', forceFresh).catch(() => []),
+        getCollectionDocs('arrival_entries', forceFresh).catch(() => []),
+        getCollectionDocs('ledgers', forceFresh).catch(() => {
+          cloudLedgersFailed = true;
+          return [];
+        })
+      ]);
+    } finally {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('collection-synced', onLedgersSynced);
+      }
+    }
+    const hasAuthoritativeCloudLedgers = !cloudLedgersFailed && (ledgersSyncedFromCloud || cloudLedgers.length > 0);
 
     let localPlaced: any[] = [];
     try {
@@ -1156,12 +1196,46 @@ export async function fetchOperationalOrders(forceFresh = false): Promise<Operat
       entry.rows.push(arr);
     });
 
-    // 3. Historical Ledgers Fallback (Ensure no older orders or buyer ledger entries are missing)
+    // 3. Historical Ledgers Fallback
+    // When Firestore returned authoritative ledgers (even an empty collection), retain only
+    // unsynced local entries for active/pending orders and discard deleted cloud ledger entries.
     let localLedgers: any[] = [];
     try {
-      localLedgers = JSON.parse(localStorage.getItem('ledgers') || '[]');
+      const parsedLocal = JSON.parse(localStorage.getItem('ledgers') || '[]');
+      if (Array.isArray(parsedLocal)) {
+        localLedgers = parsedLocal;
+      }
     } catch {}
-    const historicalLedgers = [...cloudLedgers, ...localLedgers];
+
+    let historicalLedgers: any[];
+    if (hasAuthoritativeCloudLedgers) {
+      const cloudLedgerIds = new Set(cloudLedgers.map((l: any) => l?.id).filter(Boolean).map(String));
+      const activeProcPos = new Set(
+        [...cloudProc, ...localProc]
+          .map((p: any) => normalizePo(p?.purchaseOrderNo || p?.orderNo || p?.id))
+          .filter(Boolean)
+      );
+      const validUnsyncedLocal = localLedgers.filter((l: any) => {
+        if (!l) return false;
+        const lId = l.id ? String(l.id) : '';
+        if (lId && cloudLedgerIds.has(lId)) return false;
+        // If this entry previously came from Firestore cache and is now absent in cloud, it was deleted in Firestore
+        if (lId && prevCloudLedgerIds.has(lId)) return false;
+        const poKey = normalizePo(l.purchaseOrderNo);
+        if (poKey && (isDeletedPo(poKey) || (lId && isDeletedPo(lId)))) return false;
+        // Keep genuine unsynced entries if explicitly marked OR tied to an active local PO/procurement order
+        if (l._unsynced === true || l.pendingSync === true) return true;
+        return Boolean(poKey && (placedOrderMap.has(poKey) || activeProcPos.has(poKey)));
+      });
+      historicalLedgers = [...cloudLedgers, ...validUnsyncedLocal];
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem('ledgers', JSON.stringify(historicalLedgers));
+        } catch {}
+      }
+    } else {
+      historicalLedgers = [...cloudLedgers, ...localLedgers];
+    }
 
     // Multi-buyer ledger records map
     const ledgerBuyerMap = new Map<string, { poKey: string; buyer: string; supplier?: string; date?: any; qty: number; rate: number; amount: number; brand?: string; product?: string; id?: string }>();
