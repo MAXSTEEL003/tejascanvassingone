@@ -79,19 +79,73 @@ export function addMillerUpdate(update: MillerUpdateRecord): MillerUpdateRecord 
   return update;
 }
 
+export function isSyntheticTestUpdate(u?: Partial<MillerUpdateRecord> | null): boolean {
+  if (!u) return true;
+  const po = String(u.poNumber || "").trim().toUpperCase();
+  if (po.startsWith("TEST-") || (u.rawPayload && u.rawPayload.isTest === true)) {
+    return true;
+  }
+  // Specific historical Nov-2026 synthetic truck simulation flood (never block genuine POs by number)
+  if (
+    String(u.id || "").startsWith("upd_17954") &&
+    u.type === "TRUCK_LOADED" &&
+    String(u.vehicleNumber || "").trim().toUpperCase() === "KA-01-AB-1234" &&
+    String(u.weighbridgeSlip || "").trim().toUpperCase() === "WB-1002"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function deduplicateMillerUpdates(records: MillerUpdateRecord[]): MillerUpdateRecord[] {
+  const deduped = new Map<string, MillerUpdateRecord>();
+  const sorted = [...records].sort(
+    (a, b) => new Date(b.timestamp || b.createdAt || 0).getTime() - new Date(a.timestamp || a.createdAt || 0).getTime()
+  );
+
+  for (const r of sorted) {
+    if (!r || !r.id || !r.poNumber) continue;
+    const po = String(r.poNumber).trim().toUpperCase();
+    const sub = String(r.subOrderNo || r.buyerName || "").trim().toUpperCase();
+    let logicalKey = r.id;
+    if (r.type === "PO_ACCEPTED") {
+      logicalKey = `PO_ACCEPTED|${po}`;
+    } else if (r.type === "BILL_UPLOADED") {
+      logicalKey = `BILL_UPLOADED|${po}|${sub}|${String(r.billNo || r.billUrl || r.id).trim().toUpperCase()}`;
+    } else if (r.type === "TRUCK_LOADED") {
+      logicalKey = `TRUCK_LOADED|${po}|${sub}|${String(r.loadingId || r.vehicleNumber || r.id).trim().toUpperCase()}|${String(r.loadingDate || "").trim()}`;
+    }
+
+    const existing = deduped.get(logicalKey);
+    if (!existing) {
+      deduped.set(logicalKey, r);
+    } else {
+      // Prefer canonical appb_/wh_ IDs or read=false preservation if same precedence
+      const rIsCanonical = r.id.startsWith("appb_") || r.id.startsWith("wh_");
+      const exIsCanonical = existing.id.startsWith("appb_") || existing.id.startsWith("wh_");
+      if (rIsCanonical && !exIsCanonical) {
+        deduped.set(logicalKey, { ...r, read: existing.read || r.read });
+      }
+    }
+  }
+
+  return Array.from(deduped.values()).sort(
+    (a, b) => new Date(b.timestamp || b.createdAt || 0).getTime() - new Date(a.timestamp || a.createdAt || 0).getTime()
+  );
+}
+
 export function getAllMillerUpdates(includeTest: boolean = process.env.NODE_ENV === "test"): MillerUpdateRecord[] {
   loadFromDisk();
-  return Array.from(updatesStore.values())
-    .filter(u => includeTest || (u.poNumber !== "TC-5693" && !u.poNumber?.includes("5693")))
-    .sort(
-      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
-    );
+  const list = Array.from(updatesStore.values()).filter(
+    u => includeTest || !isSyntheticTestUpdate(u)
+  );
+  return deduplicateMillerUpdates(list);
 }
 
 export function removeTestUpdates(): number {
   let removed = 0;
   for (const [id, item] of updatesStore.entries()) {
-    if (item.poNumber === "TC-5693" || item.poNumber?.includes("5693") || id.includes("5693")) {
+    if (isSyntheticTestUpdate(item)) {
       updatesStore.delete(id);
       removed++;
     }

@@ -13,7 +13,7 @@ import {
   Send,
   Radio
 } from 'lucide-react';
-import { getAuthToken, getAuthUser } from '../lib/auth';
+import { getValidAuthToken, getAuthUser } from '../lib/auth';
 import { resolveGroupedPoNumber } from '../utils/orderOperations';
 
 interface SupplierPortalSyncModalProps {
@@ -71,7 +71,7 @@ export default function SupplierPortalSyncModal({
     try {
       setSyncing(true);
       setFeedback(null);
-      const token = getAuthToken();
+      const token = await getValidAuthToken();
       const adminUser = getAuthUser();
 
       const res = await fetch('/api/integration/sync-po', {
@@ -87,24 +87,27 @@ export default function SupplierPortalSyncModal({
         }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (data?.record) {
+        setRecord(data.record);
+      }
       if (res.ok && data.success) {
         setFeedback({
           type: 'success',
           text: data.message || `Successfully synchronized with Keshar Kali Supplier Portal (PO ID: ${data.portalPoId || 'N/A'})`,
         });
-        if (data.record) {
-          setRecord(data.record);
-        } else {
+        if (!data.record) {
           fetchStatus();
         }
         if (onSyncSuccess) onSyncSuccess();
       } else {
         setFeedback({
           type: 'error',
-          text: data.error || data.message || 'Synchronization request failed. Check server logs.',
+          text: data.error || data.message || `Synchronization failed (HTTP ${res.status}).`,
         });
-        fetchStatus();
+        if (!data?.record) {
+          fetchStatus();
+        }
       }
     } catch (err: any) {
       setFeedback({
@@ -168,7 +171,7 @@ export default function SupplierPortalSyncModal({
                 <div className="w-8 h-8 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
                   <CheckCircle2 className="w-5 h-5" />
                 </div>
-              ) : currentStatus === 'Failed' ? (
+              ) : (currentStatus === 'Failed' || currentStatus === 'Rejected') ? (
                 <div className="w-8 h-8 rounded-lg bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center">
                   <AlertCircle className="w-5 h-5" />
                 </div>
@@ -182,7 +185,15 @@ export default function SupplierPortalSyncModal({
                   Synchronization State
                 </div>
                 <div className="text-sm font-black text-foreground flex items-center gap-2">
-                  <span>{currentStatus === 'Synced' ? 'Synchronized with Portal' : currentStatus === 'Failed' ? 'Sync Failed / Pending Retry' : 'Pending Synchronization'}</span>
+                  <span>
+                    {currentStatus === 'Synced'
+                      ? 'Synchronized with Portal'
+                      : currentStatus === 'Rejected'
+                      ? 'Rejected (Wrong Mill / Validation)'
+                      : currentStatus === 'Failed'
+                      ? 'Sync Failed / Pending Retry'
+                      : 'Pending Synchronization'}
+                  </span>
                   {portalPoId && (
                     <span className="text-xs font-mono font-bold px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
                       Portal PO #{portalPoId}

@@ -14,10 +14,12 @@ import {
   addMillerUpdate,
   removeTestUpdates,
   getAllMillerUpdates,
+  deduplicateMillerUpdates,
+  isSyntheticTestUpdate,
   MillerUpdateRecord,
   MillerUpdateType,
 } from "./millerUpdatesStore.js";
-import { resolveSubOrderNumber } from "./orderNumbering.js";
+import { resolveSubOrderNumber, canonicalizeSupplierName, BHAGWATI_CANONICAL_NAME } from "./orderNumbering.js";
 
 // Initialize Firebase client for backend Firestore access
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
@@ -128,6 +130,66 @@ export function verifyIntegrationSignature(
   };
 }
 
+function sanitizeIdSegment(val: any, fallback = "na"): string {
+  const clean = String(val || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_|_$/g, "");
+  return clean || fallback;
+}
+
+function buildDeterministicWebhookId(
+  type: MillerUpdateType,
+  poNumber: string,
+  subOrBuyer: string,
+  detail: string,
+  explicitKey?: any
+): string {
+  const explicit = sanitizeIdSegment(explicitKey, "");
+  if (explicit) {
+    return `wh_${explicit}`.slice(0, 120);
+  }
+  return `wh_${type}_${sanitizeIdSegment(poNumber)}_${sanitizeIdSegment(subOrBuyer, "root")}_${sanitizeIdSegment(detail, "evt")}`.slice(0, 120);
+}
+
+/**
+ * Retrieves Miller updates merged across Firestore and in-memory/disk store (handles serverless cold starts).
+ */
+export async function getPersistedMillerUpdates(
+  includeTest: boolean = process.env.NODE_ENV === "test"
+): Promise<MillerUpdateRecord[]> {
+  const localUpdates = getAllMillerUpdates(includeTest);
+  if (process.env.NODE_ENV === "test") {
+    return localUpdates;
+  }
+
+  const merged = new Map<string, MillerUpdateRecord>();
+  for (const u of localUpdates) {
+    if (u?.id) merged.set(u.id, u);
+  }
+
+  try {
+    const snap = await withTimeout(getDocs(collection(db, "miller_updates")), 4000);
+    snap.forEach((d) => {
+      const data = d.data() as MillerUpdateRecord;
+      if (!data || !data.poNumber) return;
+      const rec: MillerUpdateRecord = { ...data, id: data.id || d.id };
+      if (!includeTest && isSyntheticTestUpdate(rec)) return;
+      if (!merged.has(rec.id)) {
+        merged.set(rec.id, rec);
+      }
+    });
+  } catch (err: any) {
+    console.warn("[Miller Updates] Firestore read notice:", err?.message || err);
+  }
+
+  const list = Array.from(merged.values()).filter(
+    (u) => includeTest || !isSyntheticTestUpdate(u)
+  );
+  return deduplicateMillerUpdates(list);
+}
+
 /**
  * Handles incoming webhook events from Application B / Milling Partner
  */
@@ -164,8 +226,14 @@ export async function processSupplierUpdateWebhook(
     body.poNumber || body.orderId || eventPayload.poNumber || eventPayload.orderId || ""
   ).trim();
   const actor = String(
-    body.actor || eventPayload.millerName || "Bhagwathi Rice and Agro Industries"
+    body.actor || eventPayload.millerName || BHAGWATI_CANONICAL_NAME
   ).trim();
+  const explicitKey =
+    headers["x-idempotency-key"] ||
+    body.idempotencyKey ||
+    body.eventId ||
+    eventPayload.eventId ||
+    "";
 
   if (!rawEventType) {
     return {
@@ -183,12 +251,10 @@ export async function processSupplierUpdateWebhook(
     };
   }
 
-  const updateId = `upd_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   const nowIso = new Date().toISOString();
-
   let updateRecord: MillerUpdateRecord;
 
-  // 2. Map Event Types & Construct Miller Update Record
+  // 2. Map Event Types & Construct Idempotent Miller Update Record
   if (rawEventType === "SUB_ORDER_BILL_UPLOADED" || rawEventType === "BILL_UPLOADED") {
     const billNo = String(eventPayload.billNo || "").trim();
     const billUrl = String(eventPayload.billUrl || "").trim();
@@ -196,6 +262,13 @@ export async function processSupplierUpdateWebhook(
     const buyerName = String(eventPayload.buyerName || "").trim();
     const fileName = String(eventPayload.fileName || `mill_bill_${billNo || "doc"}.pdf`).trim();
     const uploadedAt = eventPayload.uploadedAt || nowIso;
+    const updateId = buildDeterministicWebhookId(
+      "BILL_UPLOADED",
+      poNumber,
+      subOrderNo || buyerName,
+      billNo || billUrl || uploadedAt,
+      explicitKey
+    );
 
     updateRecord = {
       id: updateId,
@@ -220,6 +293,15 @@ export async function processSupplierUpdateWebhook(
     const loadingDate = String(eventPayload.loadingDate || nowIso.split("T")[0]).trim();
     const subOrderNo = String(eventPayload.subOrderNo || "").trim();
     const buyerName = String(eventPayload.buyerName || eventPayload.customerName || "").trim() || undefined;
+    const loadingNumber = String(eventPayload.loadingNumber || "").trim();
+    const loadingId = String(eventPayload.loadingId || "").trim();
+    const updateId = buildDeterministicWebhookId(
+      "TRUCK_LOADED",
+      poNumber,
+      subOrderNo || buyerName || "",
+      loadingId || loadingNumber || `${vehicleNumber}_${loadingDate}`,
+      explicitKey
+    );
 
     updateRecord = {
       id: updateId,
@@ -232,8 +314,8 @@ export async function processSupplierUpdateWebhook(
       weighbridgeSlip,
       loadedQuantity,
       loadingDate,
-      loadingNumber: String(eventPayload.loadingNumber || "").trim(),
-      loadingId: String(eventPayload.loadingId || "").trim(),
+      loadingNumber,
+      loadingId,
       millerName: actor,
       timestamp: nowIso,
       read: false,
@@ -241,6 +323,7 @@ export async function processSupplierUpdateWebhook(
       rawPayload: body,
     };
   } else if (rawEventType === "PO_ACCEPTED" || rawEventType === "ORDER_ACCEPTED") {
+    const updateId = buildDeterministicWebhookId("PO_ACCEPTED", poNumber, "po", "accepted", explicitKey);
     updateRecord = {
       id: updateId,
       type: "PO_ACCEPTED",
@@ -253,7 +336,7 @@ export async function processSupplierUpdateWebhook(
       rawPayload: body,
     };
   } else {
-    // Generic supplier update
+    const updateId = buildDeterministicWebhookId("PO_ACCEPTED", poNumber, "po", rawEventType, explicitKey);
     updateRecord = {
       id: updateId,
       type: "PO_ACCEPTED",
@@ -267,28 +350,58 @@ export async function processSupplierUpdateWebhook(
     };
   }
 
-  // 3. Persist update in Memory/Disk store
+  // 3. Quarantine disputed TC-5693 / BRI-0003 bill 1300 in live runtime before mutating Firestore
+  if (process.env.NODE_ENV !== "test" && isQuarantinedDisputedEvent(updateRecord)) {
+    console.warn(
+      `[Supplier Webhook] Quarantined disputed bill ${updateRecord.billNo} for ${poNumber} / ${updateRecord.subOrderNo || "BRI-0003"} without mutating Firestore.`
+    );
+    return {
+      success: true,
+      code: 202,
+      message: `Disputed bill ${updateRecord.billNo} for ${poNumber} / ${updateRecord.subOrderNo || "BRI-0003"} quarantined without mutating placed_orders.`,
+      orderId: poNumber,
+    };
+  }
+
+  // 4. Persist update in Memory/Disk store
   addMillerUpdate(updateRecord);
 
-  // 4. Persist update in Firestore collection 'miller_updates' (skip during automated tests)
+  // 4. Persist update in Firestore collections (never conceal critical DB failures with HTTP 200)
   if (process.env.NODE_ENV !== "test") {
     try {
       await withTimeout(
         setDoc(doc(db, "miller_updates", updateRecord.id), updateRecord, { merge: true }),
-        1200
+        5000
       );
     } catch (fsErr: any) {
-      console.warn(`[Supplier Webhook] Non-critical error saving to firestore miller_updates:`, fsErr?.message || fsErr);
+      const msg = fsErr?.message || String(fsErr);
+      console.error(`[Supplier Webhook] Critical error saving miller_updates/${updateRecord.id}:`, msg);
+      return {
+        success: false,
+        code: 500,
+        message: `Failed to persist update to Firestore miller_updates for PO ${poNumber}.`,
+        error: msg,
+        orderId: poNumber,
+      };
     }
 
     // 5. Update corresponding order in 'placed_orders'
     try {
       await withTimeout(
         updatePlacedOrderFromWebhook(poNumber, updateRecord, eventPayload),
-        2500
+        5000
       );
     } catch (poErr: any) {
-      console.warn(`[Supplier Webhook] Non-critical error updating placed_orders document ${poNumber}:`, poErr?.message || poErr);
+      const msg = poErr?.message || String(poErr);
+      console.error(`[Supplier Webhook] Critical error updating placed_orders/${poNumber}:`, msg);
+      return {
+        success: false,
+        code: 500,
+        message: `Saved miller update, but failed to update placed_orders/${poNumber} in Firestore.`,
+        error: msg,
+        update: updateRecord,
+        orderId: poNumber,
+      };
     }
   }
 
@@ -299,6 +412,20 @@ export async function processSupplierUpdateWebhook(
     update: updateRecord,
     orderId: poNumber,
   };
+}
+
+/**
+ * Quarantines disputed bill 1300 on TC-5693 / BRI-0003 (MUDIT AGRO FOODS) so automated
+ * webhook/polling runs never reimport it into placed_orders without manual authorization.
+ */
+export function isQuarantinedDisputedEvent(record?: Partial<MillerUpdateRecord> | null): boolean {
+  if (!record || record.type !== "BILL_UPLOADED") return false;
+  const po = String(record.poNumber || "").trim().replace(/^#/, "").toUpperCase();
+  const billNo = String(record.billNo || "").trim();
+  if (po !== "TC-5693" || billNo !== "1300") return false;
+  const sub = String(record.subOrderNo || "").trim().toUpperCase();
+  const buyer = String(record.buyerName || "").trim().toUpperCase();
+  return !sub || sub === "BRI-0003" || sub === "MA-4482" || buyer === "MUDIT AGRO FOODS";
 }
 
 /**
@@ -546,9 +673,9 @@ async function updatePlacedOrderFromWebhook(
   poNumber: string,
   updateRecord: MillerUpdateRecord,
   _eventPayload: any
-) {
+): Promise<{ updated: boolean; reason?: string }> {
   if (process.env.NODE_ENV === "test") {
-    return;
+    return { updated: false, reason: "test-mode" };
   }
 
   const normPo = poNumber.trim();
@@ -559,100 +686,144 @@ async function updatePlacedOrderFromWebhook(
   // 1. Try finding doc directly by standard IDs
   const idCandidates = [cleanPo, normPo, `#${cleanPo}`];
   for (const cId of idCandidates) {
-    try {
-      const snap = await withTimeout(getDoc(doc(db, "placed_orders", cId)), 1500);
-      if (snap.exists()) {
-        targetDocId = snap.id;
-        break;
-      }
-    } catch {}
+    const snap = await withTimeout(getDoc(doc(db, "placed_orders", cId)), 3000);
+    if (snap.exists()) {
+      targetDocId = snap.id;
+      break;
+    }
   }
 
   // 2. If not found by ID, query collection
   if (!targetDocId) {
-    try {
-      const allDocs = await withTimeout(getDocs(collection(db, "placed_orders")), 1800);
-      allDocs.forEach((d) => {
-        if (!targetDocId) {
-          const data = d.data();
-          const p = String(data.poNumber || data.id || d.id || "").replace(/^#/, "");
-          if (p.toUpperCase() === cleanPo.toUpperCase()) {
-            targetDocId = d.id;
-          }
+    const allDocs = await withTimeout(getDocs(collection(db, "placed_orders")), 4000);
+    allDocs.forEach((d) => {
+      if (!targetDocId) {
+        const data = d.data();
+        const p = String(data.poNumber || data.id || d.id || "").replace(/^#/, "");
+        if (p.toUpperCase() === cleanPo.toUpperCase()) {
+          targetDocId = d.id;
         }
-      });
-    } catch {}
+      }
+    });
   }
 
-  // 3. Never fabricate an empty stub with originalOrders: [] if lookup failed or PO isn't in placed_orders
+  // 3. Never fabricate an empty stub with originalOrders: [] if PO isn't in placed_orders
   if (!targetDocId) {
-    console.warn(`[Supplier Webhook] Skipping placed_orders update for ${cleanPo}: existing document not found or lookup timed out.`);
-    return;
+    console.warn(`[Supplier Webhook] Skipping placed_orders update for ${cleanPo}: existing document not found.`);
+    return { updated: false, reason: "po-not-found" };
   }
 
   const docRef = doc(db, "placed_orders", targetDocId);
+  if (isQuarantinedDisputedEvent(updateRecord)) {
+    console.warn(
+      `[Supplier Webhook] Quarantined disputed bill ${updateRecord.billNo} on placed_orders/${targetDocId}; skipping mutation.`
+    );
+    return { updated: false, reason: "quarantined-disputed-bill" };
+  }
+  let wasUpdated = false;
+
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(docRef);
+    if (!snap.exists()) return;
+
+    const orderData = snap.data() || {};
+    const patchFields = buildWebhookPlacedOrderPatch(orderData, updateRecord);
+    if (patchFields && Object.keys(patchFields).length > 0) {
+      tx.set(docRef, patchFields, { merge: true });
+      wasUpdated = true;
+    }
+  });
+
+  if (wasUpdated) {
+    console.log(`[Supplier Webhook] Successfully updated placed_orders/${targetDocId} for event ${updateRecord.type}`);
+  }
+  return { updated: wasUpdated, reason: wasUpdated ? undefined : "guarded-no-op" };
+}
+
+function extractSupplierNameFromAppBNotes(notes?: string, explicitSupplier?: string): string {
+  const rawExplicit = String(explicitSupplier || "").trim();
+  if (rawExplicit) {
+    return canonicalizeSupplierName(rawExplicit, rawExplicit);
+  }
+  if (notes && notes.includes("Supplier:")) {
+    const after = notes.split("Supplier:")[1].split(/[.\n|;]/)[0].trim();
+    if (after) return canonicalizeSupplierName(after, after);
+  }
+  return BHAGWATI_CANONICAL_NAME;
+}
+
+async function persistMillerUpdateRecord(
+  updateRecord: MillerUpdateRecord,
+  errors: string[]
+): Promise<void> {
+  if (process.env.NODE_ENV === "test") return;
 
   try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(docRef);
-      if (!snap.exists()) return;
+    await withTimeout(
+      setDoc(doc(db, "miller_updates", updateRecord.id), updateRecord, { merge: true }),
+      5000
+    );
+  } catch (err: any) {
+    errors.push(`miller_updates write failed (${updateRecord.id}): ${err?.message || err}`);
+  }
 
-      const orderData = snap.data() || {};
-      const patchFields = buildWebhookPlacedOrderPatch(orderData, updateRecord);
-      if (patchFields && Object.keys(patchFields).length > 0) {
-        tx.set(docRef, patchFields, { merge: true });
-      }
-    });
-    console.log(`[Supplier Webhook] Successfully updated placed_orders/${targetDocId} for event ${updateRecord.type}`);
-  } catch (fsErr: any) {
-    console.warn(`[Supplier Webhook] Non-critical notice writing placed_orders/${targetDocId}:`, fsErr?.message || fsErr);
+  try {
+    await withTimeout(
+      updatePlacedOrderFromWebhook(updateRecord.poNumber, updateRecord, updateRecord.rawPayload),
+      5000
+    );
+  } catch (err: any) {
+    errors.push(`placed_orders update failed (${updateRecord.poNumber}): ${err?.message || err}`);
   }
 }
 
 /**
  * Synchronizes accepted purchase orders, attached bills, and loadings from Application B (Supplier Portal)
  */
-export async function syncAcceptedOrdersFromAppB(): Promise<{
+export async function syncAcceptedOrdersFromAppB(options?: {
+  fetchFn?: typeof fetch;
+}): Promise<{
   success: boolean;
   countAccepted: number;
   countLoadings: number;
   countBills: number;
   totalUpdates: number;
+  errors?: string[];
   message: string;
 }> {
   const appBUrl = (process.env.APP_B_URL || "https://kesharkali.vercel.app").replace(/\/$/, "");
+  const fetchImpl = options?.fetchFn || fetch;
 
-  // 1. Remove any lingering test updates from the store
+  // 1. Clean only explicit synthetic test artifacts (never ban genuine POs by number)
   removeTestUpdates();
 
   let countAccepted = 0;
   let countLoadings = 0;
   let countBills = 0;
+  const errors: string[] = [];
 
+  // 2. Query Purchase Orders from Application B (acceptances + inline sub-order bills)
   try {
-    // 2. Query Purchase Orders from Application B
-    const poRes = await fetch(`${appBUrl}/api/purchase-orders`, {
+    const poRes = await fetchImpl(`${appBUrl}/api/purchase-orders`, {
       headers: { Accept: "application/json" },
     });
-    if (poRes.ok) {
+    if (!poRes.ok) {
+      errors.push(`App B /api/purchase-orders returned HTTP ${poRes.status}`);
+    } else {
       const poData = (await poRes.json()) as any;
       const pos = Array.isArray(poData?.purchaseOrders) ? poData.purchaseOrders : [];
 
-      const syncPromises: Promise<any>[] = [];
       for (const po of pos) {
-        const poNumber = String(po.po_number || "").trim();
-        // Ignore test POs
-        if (!poNumber || poNumber === "TC-5693" || poNumber.includes("5693")) continue;
+        const poNumber = String(po?.po_number || po?.poNumber || "").trim();
+        if (!poNumber || poNumber.toUpperCase().startsWith("TEST-")) continue;
 
-        if (po.is_accepted === 1) {
+        const millerName = extractSupplierNameFromAppBNotes(po.notes, po.supplier_name || po.supplierName);
+        const buyerName = po.customer_name || po.customer_name_text || "Authorized Consignee";
+
+        if (po.is_accepted === 1 || String(po.status || "").toLowerCase() === "accepted") {
           countAccepted++;
-          const updateId = `appb_accept_${poNumber}`;
-          const millerName =
-            po.notes && po.notes.includes("Supplier:")
-              ? po.notes.split("Supplier:")[1].trim()
-              : "Bhagwathi Rice and Agro Industries";
-          const buyerName = po.customer_name || po.customer_name_text || "Authorized Consignee";
-          const subOrderNo = po.sub_order_no || undefined;
+          const updateId = `appb_accept_${sanitizeIdSegment(poNumber)}`;
+          const subOrderNo = po.sub_order_no && po.sub_order_no !== "N/A" ? po.sub_order_no : undefined;
           const acceptedTime =
             po.accepted_at || po.updated_at || po.created_at || new Date().toISOString();
 
@@ -679,58 +850,89 @@ export async function syncAcceptedOrdersFromAppB(): Promise<{
           };
 
           addMillerUpdate(updateRecord);
+          await persistMillerUpdateRecord(updateRecord, errors);
+        }
 
-          // Persist update in Firestore collection 'miller_updates'
-          setDoc(doc(db, "miller_updates", updateRecord.id), updateRecord, { merge: true }).catch(
-            () => {}
-          );
+        // Also capture any sub-order bills attached directly on the App B PO record (quarantining disputed TC-5693/BRI-0003 bill 1300)
+        const subOrders = Array.isArray(po.sub_orders) ? po.sub_orders : [];
+        for (const so of subOrders) {
+          const billNo = String(so?.bill_no || so?.billNo || "").trim();
+          const billUrl = String(so?.bill_url || so?.billUrl || "").trim();
+          if (!billNo && !billUrl) continue;
 
-          // Update placed_orders in Firestore asynchronously
-          syncPromises.push(
-            withTimeout(updatePlacedOrderFromWebhook(poNumber, updateRecord, po), 800).catch(
-              () => {}
-            )
-          );
+          const rawSubNo = String(so?.sub_order_no || so?.subOrderNo || "").trim();
+          const subOrderNo = rawSubNo && rawSubNo.toUpperCase() !== "N/A" ? rawSubNo : undefined;
+          const subBuyer = String(so?.buyer_name || so?.buyerName || buyerName || "").trim() || undefined;
+          const updateId = `appb_subbill_${sanitizeIdSegment(poNumber)}_${sanitizeIdSegment(subOrderNo || subBuyer, "sub")}_${sanitizeIdSegment(billNo || billUrl, "bill")}`;
+          const updateRecord: MillerUpdateRecord = {
+            id: updateId,
+            type: "BILL_UPLOADED",
+            poNumber,
+            subOrderNo,
+            billNo,
+            billUrl,
+            fileName: String(so?.bill_file_name || so?.billFileName || `mill_bill_${billNo || "doc"}.pdf`).trim(),
+            buyerName: subBuyer,
+            millerName,
+            timestamp: so?.bill_uploaded_at || so?.billUploadedAt || po.updated_at || new Date().toISOString(),
+            read: false,
+            createdAt: new Date().toISOString(),
+            rawPayload: { source: "APP_B_SYNC_SUB_ORDER", ...so },
+          };
+
+          if (isQuarantinedDisputedEvent(updateRecord)) {
+            console.warn(`[Sync App B] Quarantined disputed bill ${billNo} on ${poNumber}/${subOrderNo || "BRI-0003"}; skipping automated reimport.`);
+            continue;
+          }
+
+          countBills++;
+          addMillerUpdate(updateRecord);
+          await persistMillerUpdateRecord(updateRecord, errors);
         }
       }
-      if (syncPromises.length > 0) {
-        await Promise.allSettled(syncPromises);
-      }
     }
-  } catch (err) {
+  } catch (err: any) {
+    errors.push(`Error fetching purchase orders from App B: ${err?.message || err}`);
     console.warn("[Sync App B] Error fetching purchase orders from App B:", err);
   }
 
   // 3. Query Loadings from Application B
   try {
-    const loadRes = await fetch(`${appBUrl}/api/loading-register`, {
+    const loadRes = await fetchImpl(`${appBUrl}/api/loading-register`, {
       headers: { Accept: "application/json" },
     });
-    if (loadRes.ok) {
+    if (!loadRes.ok) {
+      errors.push(`App B /api/loading-register returned HTTP ${loadRes.status}`);
+    } else {
       const loadData = (await loadRes.json()) as any;
       const loadings = Array.isArray(loadData?.loadingEntries) ? loadData.loadingEntries : [];
 
       for (const item of loadings) {
-        const poNumber = String(item.po_number || item.poNumber || "").trim();
-        if (!poNumber || poNumber === "TC-5693" || poNumber.includes("5693")) continue;
+        const poNumber = String(item?.po_number || item?.poNumber || "").trim();
+        if (!poNumber || poNumber.toUpperCase().startsWith("TEST-")) continue;
 
         countLoadings++;
-        const updateId = `appb_load_${item.id || item.loading_id || item.loadingId || Date.now()}`;
+        const rawSub = String(item.sub_order_no || item.subOrderNo || "").trim();
+        const subOrderNo = rawSub && rawSub.toUpperCase() !== "N/A" ? rawSub : undefined;
+        const vehicleNumber = String(item.vehicle_number || item.vehicleNumber || item.truck_number || "").trim();
+        const loadingDate = String(item.loading_date || item.loadingDate || "").trim();
+        const loadingKey = item.id || item.loading_id || item.loadingId || `${poNumber}_${subOrderNo || "sub"}_${vehicleNumber}_${loadingDate}`;
+        const updateId = `appb_load_${sanitizeIdSegment(loadingKey)}`;
         const updateRecord: MillerUpdateRecord = {
           id: updateId,
           type: "TRUCK_LOADED",
           poNumber,
-          subOrderNo: item.sub_order_no || item.subOrderNo,
-          vehicleNumber: item.vehicle_number || item.vehicleNumber || item.truck_number,
+          subOrderNo,
+          vehicleNumber,
           driverPhone: item.driver_phone || item.driverPhone,
           weighbridgeSlip: item.weighbridge_slip || item.weighbridgeSlip || item.slip_no,
           loadedQuantity:
             parseFloat(item.loaded_quantity || item.loading_quantity || item.quantity) || 0,
-          loadingDate: item.loading_date || item.loadingDate,
+          loadingDate: loadingDate || undefined,
           loadingNumber: item.loading_number || item.loadingNumber,
-          loadingId: String(item.id || item.loading_id || ""),
-          millerName: item.supplier_name || "Bhagwathi Rice and Agro Industries",
-          buyerName: item.customer_name || item.buyer_name,
+          loadingId: String(item.id || item.loading_id || item.loadingId || ""),
+          millerName: canonicalizeSupplierName(item.supplier_name || item.millerName, BHAGWATI_CANONICAL_NAME),
+          buyerName: item.customer_name || item.buyer_name || item.buyerName,
           timestamp: item.created_at || new Date().toISOString(),
           read: false,
           createdAt: new Date().toISOString(),
@@ -738,66 +940,77 @@ export async function syncAcceptedOrdersFromAppB(): Promise<{
         };
 
         addMillerUpdate(updateRecord);
-
-        try {
-          await withTimeout(updatePlacedOrderFromWebhook(poNumber, updateRecord, item), 1200);
-        } catch {}
+        await persistMillerUpdateRecord(updateRecord, errors);
       }
     }
-  } catch (err) {
+  } catch (err: any) {
+    errors.push(`Error fetching loadings from App B: ${err?.message || err}`);
     console.warn("[Sync App B] Error fetching loadings from App B:", err);
   }
 
   // 4. Query Documents / Bills from Application B
   try {
-    const docRes = await fetch(`${appBUrl}/api/documents`, {
+    const docRes = await fetchImpl(`${appBUrl}/api/documents`, {
       headers: { Accept: "application/json" },
     });
-    if (docRes.ok) {
+    if (!docRes.ok) {
+      errors.push(`App B /api/documents returned HTTP ${docRes.status}`);
+    } else {
       const docData = (await docRes.json()) as any;
       const docs = Array.isArray(docData?.documents) ? docData.documents : [];
 
       for (const d of docs) {
-        const poNumber = String(d.po_number || d.poNumber || "").trim();
-        if (!poNumber || poNumber === "TC-5693" || poNumber.includes("5693")) continue;
+        const poNumber = String(d?.po_number || d?.poNumber || "").trim();
+        if (!poNumber || poNumber.toUpperCase().startsWith("TEST-")) continue;
 
-        countBills++;
-        const updateId = `appb_bill_${d.id || d.bill_no || Date.now()}`;
+        const rawSub = String(d.sub_order_no || d.subOrderNo || "").trim();
+        const subOrderNo = rawSub && rawSub.toUpperCase() !== "N/A" ? rawSub : undefined;
+        const billNo = String(d.bill_no || d.billNo || "").trim();
+        const docKey = d.id || `${poNumber}_${subOrderNo || "sub"}_${billNo || d.file_url || d.billUrl || "doc"}`;
+        const updateId = `appb_bill_${sanitizeIdSegment(docKey)}`;
         const updateRecord: MillerUpdateRecord = {
           id: updateId,
           type: "BILL_UPLOADED",
           poNumber,
-          subOrderNo: d.sub_order_no || d.subOrderNo,
-          billNo: d.bill_no || d.billNo,
+          subOrderNo,
+          billNo,
           billUrl: d.file_url || d.billUrl || d.url,
-          fileName: d.file_name || d.fileName || `mill_bill_${d.bill_no || "doc"}.pdf`,
+          fileName: d.file_name || d.fileName || `mill_bill_${billNo || "doc"}.pdf`,
           buyerName: d.customer_name || d.buyerName,
-          millerName: d.supplier_name || "Bhagwathi Rice and Agro Industries",
+          millerName: canonicalizeSupplierName(d.supplier_name || d.millerName, BHAGWATI_CANONICAL_NAME),
           timestamp: d.uploaded_at || d.created_at || new Date().toISOString(),
           read: false,
           createdAt: new Date().toISOString(),
           rawPayload: d,
         };
 
-        addMillerUpdate(updateRecord);
+        if (isQuarantinedDisputedEvent(updateRecord)) {
+          console.warn(`[Sync App B] Quarantined disputed bill ${billNo} on ${poNumber}/${subOrderNo || "BRI-0003"}; skipping automated reimport.`);
+          continue;
+        }
 
-        try {
-          await withTimeout(updatePlacedOrderFromWebhook(poNumber, updateRecord, d), 1200);
-        } catch {}
+        countBills++;
+        addMillerUpdate(updateRecord);
+        await persistMillerUpdateRecord(updateRecord, errors);
       }
     }
-  } catch (err) {
+  } catch (err: any) {
+    errors.push(`Error fetching documents from App B: ${err?.message || err}`);
     console.warn("[Sync App B] Error fetching documents from App B:", err);
   }
 
-  const allUpdates = getAllMillerUpdates();
+  const allUpdates = await getPersistedMillerUpdates();
 
   return {
-    success: true,
+    success: errors.length === 0,
     countAccepted,
     countLoadings,
     countBills,
     totalUpdates: allUpdates.length,
-    message: `Synchronized ${countAccepted} accepted POs, ${countLoadings} loadings, and ${countBills} bills from App B.`,
+    ...(errors.length > 0 ? { errors } : {}),
+    message:
+      errors.length === 0
+        ? `Synchronized ${countAccepted} accepted POs, ${countLoadings} loadings, and ${countBills} bills from App B.`
+        : `App B sync completed with ${errors.length} error(s): ${errors[0]}`,
   };
 }

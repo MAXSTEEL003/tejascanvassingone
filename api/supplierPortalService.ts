@@ -1,15 +1,22 @@
 import crypto from "crypto";
 import { initializeApp, getApps, getApp } from "firebase/app";
-import { getFirestore, doc, getDoc, setDoc, updateDoc } from "firebase/firestore";
+import { getFirestore, doc, getDoc, getDocs, collection, setDoc, updateDoc } from "firebase/firestore";
 import firebaseConfig from "./firebaseAppletConfig.js";
 import {
   initSyncRecord,
   updateSyncRecord,
   getSyncRecord,
+  getAllSyncRecords,
+  setSyncRecord,
   SupplierPortalSyncRecord,
   PortalSyncStatus,
 } from "./supplierPortalSyncStore.js";
-import { resolveSubOrderNumber, resolveGroupedPoNumber } from "./orderNumbering.js";
+import {
+  resolveSubOrderNumber,
+  resolveGroupedPoNumber,
+  isBhagwatiSupplier,
+  canonicalizeSupplierName,
+} from "./orderNumbering.js";
 
 // Initialize Firebase client for backend Firestore access
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
@@ -56,11 +63,18 @@ export function buildSupplierPortalPayload(order: any): {
 } {
   const poNumber = resolveGroupedPoNumber(order);
   const idempotencyKey = `SYNC_PO_${poNumber}_V1`;
-  const supplierName = String(order.supplier || order.origin || "Supplier").trim();
 
   const rawSubOrders = Array.isArray(order.originalOrders) && order.originalOrders.length > 0
     ? order.originalOrders
     : [order];
+
+  const subSupplierFallback = rawSubOrders
+    .map((s: any) => String(s?.supplier || s?.seller || "").trim())
+    .find(Boolean);
+  const rawSupplierName = String(
+    order.supplier || subSupplierFallback || (order.origin && order.origin !== "Consolidated Hub" ? order.origin : "") || ""
+  ).trim();
+  const supplierName = canonicalizeSupplierName(rawSupplierName, "Unknown Supplier");
 
   // 1. Map individual sub-orders
   const mappedSubOrders = rawSubOrders.map((so: any, idx: number) => {
@@ -165,11 +179,105 @@ export function buildSupplierPortalPayload(order: any): {
 }
 
 /**
+ * Reads a PO's sync record from in-memory store or Firestore (recovering cleanly across Vercel cold starts).
+ */
+export async function getPersistedSyncRecord(poNumber: string): Promise<SupplierPortalSyncRecord | undefined> {
+  const normPo = String(poNumber || "").trim().replace(/^#/, "").toUpperCase();
+  if (!normPo) return undefined;
+
+  const local = getSyncRecord(normPo);
+  if (process.env.NODE_ENV === "test") {
+    return local;
+  }
+
+  try {
+    const snap = await getDoc(doc(db, "supplier_portal_sync", normPo));
+    if (snap.exists()) {
+      const cloud = snap.data() as SupplierPortalSyncRecord;
+      const cloudTs = new Date(cloud.lastUpdated || cloud.syncedAt || 0).getTime();
+      const localTs = local ? new Date(local.lastUpdated || local.syncedAt || 0).getTime() : -1;
+      if (!local || cloudTs >= localTs) {
+        return setSyncRecord({ ...cloud, poNumber: normPo });
+      }
+    }
+  } catch (err: any) {
+    console.warn(`[Supplier Portal Sync] Firestore getSyncRecord notice for ${normPo}:`, err?.message || err);
+  }
+  return local;
+}
+
+/**
+ * Lists all sync records merged across Firestore and local store.
+ */
+export async function getAllPersistedSyncRecords(): Promise<SupplierPortalSyncRecord[]> {
+  const localRecords = getAllSyncRecords();
+  if (process.env.NODE_ENV === "test") {
+    return localRecords;
+  }
+
+  const merged = new Map<string, SupplierPortalSyncRecord>();
+  for (const r of localRecords) {
+    if (r?.poNumber) merged.set(r.poNumber.toUpperCase(), r);
+  }
+
+  try {
+    const snap = await getDocs(collection(db, "supplier_portal_sync"));
+    snap.forEach((d) => {
+      const cloud = d.data() as SupplierPortalSyncRecord;
+      const key = String(cloud?.poNumber || d.id || "").trim().toUpperCase();
+      if (!key) return;
+      const prev = merged.get(key);
+      const cloudTs = new Date(cloud.lastUpdated || cloud.syncedAt || 0).getTime();
+      const prevTs = prev ? new Date(prev.lastUpdated || prev.syncedAt || 0).getTime() : -1;
+      if (!prev || cloudTs >= prevTs) {
+        const normalized = setSyncRecord({ ...cloud, poNumber: key });
+        merged.set(key, normalized);
+      }
+    });
+  } catch (err: any) {
+    console.warn("[Supplier Portal Sync] Firestore list sync records notice:", err?.message || err);
+  }
+
+  return Array.from(merged.values()).sort(
+    (a, b) => new Date(b.lastUpdated || 0).getTime() - new Date(a.lastUpdated || 0).getTime()
+  );
+}
+
+async function persistSyncOutcomeToFirestore(
+  normPo: string,
+  record: SupplierPortalSyncRecord,
+  placedOrderPatch?: Record<string, any>
+): Promise<string | null> {
+  if (process.env.NODE_ENV === "test") return null;
+
+  const errors: string[] = [];
+  try {
+    await setDoc(doc(db, "supplier_portal_sync", normPo), record, { merge: true });
+  } catch (err: any) {
+    errors.push(`supplier_portal_sync write failed: ${err?.message || err}`);
+  }
+
+  if (placedOrderPatch) {
+    try {
+      await updateDoc(doc(db, "placed_orders", normPo), placedOrderPatch);
+    } catch (err: any) {
+      errors.push(`placed_orders metadata write failed: ${err?.message || err}`);
+    }
+  }
+
+  return errors.length > 0 ? errors.join("; ") : null;
+}
+
+/**
  * Outbound integration executor transmitting PO to Application B with HMAC-SHA256 authentication
  */
 export async function syncPoToSupplierPortal(
   poNumber: string,
-  options?: { isManualRetry?: boolean }
+  options?: {
+    isManualRetry?: boolean;
+    orderDataOverride?: any;
+    fetchFn?: typeof fetch;
+  }
 ): Promise<{
   success: boolean;
   status: PortalSyncStatus;
@@ -179,13 +287,13 @@ export async function syncPoToSupplierPortal(
   error?: string;
   record?: SupplierPortalSyncRecord;
 }> {
-  const normPo = (poNumber || "").trim().toUpperCase();
+  const normPo = String(poNumber || "").trim().replace(/^#/, "").toUpperCase();
   if (!normPo) {
-    return { success: false, status: "Failed", poNumber: "", error: "Missing PO number" };
+    return { success: false, status: "Rejected", poNumber: "", error: "Missing PO number" };
   }
 
-  // 1. Check idempotency: if already synced and not a manual retry, return existing record
-  const existingRecord = getSyncRecord(normPo);
+  // 1. Check idempotency across memory + Firestore: if already synced and not a manual retry, return existing record
+  const existingRecord = await getPersistedSyncRecord(normPo);
   if (existingRecord && existingRecord.status === "Synced" && !options?.isManualRetry) {
     return {
       success: true,
@@ -197,32 +305,82 @@ export async function syncPoToSupplierPortal(
     };
   }
 
-  // 2. Load authentic persisted grouped PO from Firestore (Never trust browser payload)
-  let orderData: any = null;
-  try {
-    const snap = await getDoc(doc(db, "placed_orders", normPo));
-    if (snap.exists()) {
-      orderData = snap.data();
+  // 2. Load authentic persisted grouped PO from Firestore (Never trust unverified browser payload)
+  let orderData: any = options?.orderDataOverride || null;
+  let dbReadError: string | null = null;
+  if (!orderData) {
+    try {
+      const snap = await getDoc(doc(db, "placed_orders", normPo));
+      if (snap.exists()) {
+        orderData = snap.data();
+      } else {
+        const allPlaced = await getDocs(collection(db, "placed_orders"));
+        allPlaced.forEach((d) => {
+          if (orderData) return;
+          const dNorm = String(d.id || d.data()?.poNumber || "").trim().replace(/^#/, "").toUpperCase();
+          if (dNorm === normPo) {
+            orderData = d.data();
+          }
+        });
+      }
+    } catch (dbErr: any) {
+      dbReadError = dbErr?.message || String(dbErr);
+      console.error(`[Supplier Portal Sync] Error fetching Firestore placed_orders/${normPo}:`, dbErr);
     }
-  } catch (dbErr: any) {
-    console.error(`[Supplier Portal Sync] Error fetching Firestore placed_orders/${normPo}:`, dbErr);
   }
 
   if (!orderData) {
-    const errMsg = `Grouped PO ${normPo} not found in Firestore placed_orders. Ensure order is placed first.`;
+    const errMsg = dbReadError
+      ? `Failed to load grouped PO ${normPo} from Firestore placed_orders: ${dbReadError}`
+      : `Grouped PO ${normPo} not found in Firestore placed_orders. Ensure order is placed first.`;
     const record = updateSyncRecord(normPo, {
       status: "Failed",
       lastError: errMsg,
       lastAttemptAt: new Date().toISOString(),
     }, {
-      title: "Sync Aborted: Order Not Found",
+      title: dbReadError ? "Sync Failed: Firestore Read Error" : "Sync Aborted: Order Not Found",
       details: errMsg,
       source: "app_a",
     });
+    await persistSyncOutcomeToFirestore(normPo, record);
     return { success: false, status: "Failed", poNumber: normPo, error: errMsg, record };
   }
 
-  // 3. Construct receiving API payload
+  // 3. Enforce strict Bhagwati supplier identity check before transmitting to Keshar Kali portal
+  const rawSubs = Array.isArray(orderData.originalOrders) ? orderData.originalOrders : [];
+  const rawSupplierName = String(
+    orderData.supplier ||
+      rawSubs.map((s: any) => String(s?.supplier || s?.seller || "").trim()).find(Boolean) ||
+      (orderData.origin && orderData.origin !== "Consolidated Hub" ? orderData.origin : "") ||
+      ""
+  ).trim();
+  const hasNonBhagwatiSub = rawSubs.some((s: any) => {
+    const subSup = String(s?.supplier || s?.seller || "").trim();
+    return Boolean(subSup) && !isBhagwatiSupplier(subSup);
+  });
+
+  if (!isBhagwatiSupplier(rawSupplierName) || hasNonBhagwatiSub) {
+    const offendingSupplier = rawSupplierName || "Unknown Supplier";
+    const errMsg = `Rejected: Supplier Portal (Keshar Kali) only accepts orders for BHAGWATI RICE AND AGRO INDUSTRIES (found: "${offendingSupplier}").`;
+    const record = updateSyncRecord(normPo, {
+      status: "Rejected",
+      supplierName: offendingSupplier,
+      lastError: errMsg,
+      lastAttemptAt: new Date().toISOString(),
+    }, {
+      title: "Sync Rejected: Supplier Mismatch",
+      details: errMsg,
+      source: "app_a",
+    });
+    await persistSyncOutcomeToFirestore(normPo, record, {
+      supplierPortalSynced: false,
+      supplierPortalSyncStatus: "Rejected",
+      supplierPortalSyncError: errMsg,
+    });
+    return { success: false, status: "Rejected", poNumber: normPo, error: errMsg, record };
+  }
+
+  // 4. Construct receiving API payload
   const { payload, idempotencyKey } = buildSupplierPortalPayload(orderData);
   const supplierName = payload.supplierName;
 
@@ -234,7 +392,7 @@ export async function syncPoToSupplierPortal(
     supplierName,
   });
 
-  // 4. Configuration validation (Fail safely if secret missing; never expose or hardcode)
+  // 5. Configuration validation (Fail safely if secret missing; never expose or hardcode)
   const appBUrl = (process.env.APP_B_URL || "https://kesharkali.vercel.app").replace(/\/$/, "");
   const sharedSecret = (process.env.INTEGRATION_SHARED_SECRET || "").trim();
 
@@ -249,31 +407,39 @@ export async function syncPoToSupplierPortal(
       details: errMsg,
       source: "app_a",
     });
+    await persistSyncOutcomeToFirestore(normPo, record, {
+      supplierPortalSynced: false,
+      supplierPortalSyncStatus: "Failed",
+      supplierPortalSyncError: errMsg,
+    });
     return { success: false, status: "Failed", poNumber: normPo, error: errMsg, record };
   }
 
-  // 5. Generate HMAC-SHA256 signature
-  const timestamp = Date.now().toString();
+  // 6. Send POST request with per-attempt fresh timestamp + HMAC-SHA256 signature
   const bodyString = JSON.stringify(payload);
-  const signature = crypto
-    .createHmac("sha256", sharedSecret)
-    .update(`${timestamp}.${bodyString}`)
-    .digest("hex");
-
   const targetEndpoint = `${appBUrl}/api/integration/receive-po`;
+  const fetchImpl = options?.fetchFn || fetch;
   console.log(`[Supplier Portal Sync] Transmitting ${normPo} to ${targetEndpoint} (Key: ${idempotencyKey})...`);
 
-  // 6. Send POST request with transient retry
   let attempt = 0;
   const maxAttempts = 2;
   let lastErrorMsg = "";
   let resJson: any = null;
   let responseOk = false;
+  let wasRejected = false;
 
   while (attempt < maxAttempts) {
     attempt++;
+    const timestamp = Date.now().toString();
+    const signature = crypto
+      .createHmac("sha256", sharedSecret)
+      .update(`${timestamp}.${bodyString}`)
+      .digest("hex");
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
     try {
-      const response = await fetch(targetEndpoint, {
+      const response = await fetchImpl(targetEndpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -282,6 +448,7 @@ export async function syncPoToSupplierPortal(
           "x-idempotency-key": idempotencyKey,
         },
         body: bodyString,
+        signal: controller.signal,
       });
 
       const responseText = await response.text();
@@ -291,27 +458,40 @@ export async function syncPoToSupplierPortal(
         resJson = { raw: responseText };
       }
 
-      if (response.ok) {
+      if (response.ok && resJson?.success !== false && !resJson?.rejected) {
         responseOk = true;
         break;
       } else {
         lastErrorMsg = `HTTP ${response.status}: ${resJson?.error || resJson?.message || responseText || "Unknown portal error"}`;
-        // Permanent validation / auth error: do not retry
-        if (response.status === 400 || response.status === 401 || response.status === 403) {
+        if (
+          response.status === 400 ||
+          response.status === 401 ||
+          response.status === 403 ||
+          response.status === 422 ||
+          resJson?.rejected === true ||
+          resJson?.success === false
+        ) {
+          if (response.status === 400 || response.status === 422 || resJson?.rejected === true || resJson?.success === false) {
+            wasRejected = true;
+          }
           break;
         }
       }
     } catch (networkErr: any) {
-      lastErrorMsg = networkErr?.message || "Network connection failure to Application B";
+      lastErrorMsg =
+        networkErr?.name === "AbortError"
+          ? "Request timed out after 10000ms contacting Application B"
+          : (networkErr?.message || "Network connection failure to Application B");
+    } finally {
+      clearTimeout(timer);
     }
 
     if (attempt < maxAttempts) {
-      // Exponential backoff delay for transient failure
-      await new Promise(r => setTimeout(r, 1500 * attempt));
+      await new Promise((r) => setTimeout(r, 1000 * attempt));
     }
   }
 
-  // 7. Process response & record integration result
+  // 7. Process response & reliably persist integration result
   if (responseOk && resJson) {
     const portalPoId = resJson.poId || resJson.id || null;
     const isDuplicate = Boolean(resJson.duplicate);
@@ -328,19 +508,26 @@ export async function syncPoToSupplierPortal(
     }, {
       title: isDuplicate ? "Idempotent Re-sync Acknowledged" : "PO Transmitted & Accepted",
       details: successMsg,
-      source: "app_b",
+      source: "app_a",
     });
 
-    // Update Firestore sync status in dedicated collection & order document
-    try {
-      await setDoc(doc(db, "supplier_portal_sync", normPo), record, { merge: true });
-      await updateDoc(doc(db, "placed_orders", normPo), {
-        supplierPortalSynced: true,
-        supplierPortalSyncedAt: new Date().toISOString(),
-        supplierPortalPoId: portalPoId,
-      }).catch(() => {});
-    } catch (fsErr) {
-      console.warn(`[Supplier Portal Sync] Non-critical Firestore status notice:`, fsErr);
+    const persistErr = await persistSyncOutcomeToFirestore(normPo, record, {
+      supplierPortalSynced: true,
+      supplierPortalSyncedAt: record.syncedAt,
+      supplierPortalPoId: portalPoId,
+      supplierPortalSyncStatus: "Synced",
+      supplierPortalSyncError: null,
+    });
+    if (persistErr) {
+      console.error(`[Supplier Portal Sync Persistence Error] ${normPo}: ${persistErr}`);
+      return {
+        success: false,
+        status: "Failed",
+        poNumber: normPo,
+        portalPoId,
+        error: `PO accepted by Application B (PO ID: ${portalPoId || "N/A"}), but failed to persist tracking status in Firestore: ${persistErr}`,
+        record,
+      };
     }
 
     console.log(`[Supplier Portal Sync Success] ${normPo} -> Portal PO ID: ${portalPoId}`);
@@ -353,26 +540,28 @@ export async function syncPoToSupplierPortal(
       record,
     };
   } else {
-    console.error(`[Supplier Portal Sync Failure] ${normPo}: ${lastErrorMsg}`);
+    const finalStatus: PortalSyncStatus = wasRejected ? "Rejected" : "Failed";
+    console.error(`[Supplier Portal Sync ${finalStatus}] ${normPo}: ${lastErrorMsg}`);
 
     const record = updateSyncRecord(normPo, {
-      status: "Failed",
+      status: finalStatus,
       lastError: lastErrorMsg,
       lastResponse: resJson,
     }, {
-      title: "Transmission Failed",
+      title: wasRejected ? "Portal Rejected Transmission" : "Transmission Failed",
       details: `Failed after ${attempt} attempt(s): ${lastErrorMsg}`,
       source: "app_a",
     });
 
-    // Record failure in separate Firestore collection without altering original placed order
-    try {
-      await setDoc(doc(db, "supplier_portal_sync", normPo), record, { merge: true });
-    } catch {}
+    await persistSyncOutcomeToFirestore(normPo, record, {
+      supplierPortalSynced: false,
+      supplierPortalSyncStatus: finalStatus,
+      supplierPortalSyncError: lastErrorMsg,
+    });
 
     return {
       success: false,
-      status: "Failed",
+      status: finalStatus,
       poNumber: normPo,
       error: lastErrorMsg,
       record,

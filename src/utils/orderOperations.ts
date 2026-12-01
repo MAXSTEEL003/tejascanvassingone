@@ -199,11 +199,67 @@ export function isDateBeforeNov3(_val: any): boolean {
   return false;
 }
 
+export const BHAGWATI_CANONICAL_NAME = 'BHAGWATI RICE AND AGRO INDUSTRIES';
+
+const BHAGWATI_ALIAS_KEYS = new Set([
+  'BHAGWATI',
+  'BHAGWATHI',
+  'BHAGWATIRICE',
+  'BHAGWATHIRICE',
+  'BHAGWATIRICEMILL',
+  'BHAGWATHIRICEMILL',
+  'BHAGWATIRICEMILLS',
+  'BHAGWATHIRICEMILLS',
+  'BHAGWATIRICEINDUSTRIES',
+  'BHAGWATHIRICEINDUSTRIES',
+  'BHAGWATIAGRO',
+  'BHAGWATHIAGRO',
+  'BHAGWATIAGROINDUSTRIES',
+  'BHAGWATHIAGROINDUSTRIES',
+  'BHAGWATIRICEAGROINDUSTRIES',
+  'BHAGWATHIRICEAGROINDUSTRIES',
+  'BHAGWATIRICEANDAGROINDUSTRIES',
+  'BHAGWATHIRICEANDAGROINDUSTRIES',
+  'BHAGWATIRICEANDAGRO',
+  'BHAGWATHIRICEANDAGRO',
+  'BRI',
+]);
+
+function normalizeSupplierAliasKey(name?: string): string {
+  return String(name || '')
+    .trim()
+    .toUpperCase()
+    .replace(/&/g, ' AND ')
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+/**
+ * Strictly checks whether a supplier name belongs to Bhagwati/Bhagwathi Rice and Agro Industries.
+ */
+export function isBhagwatiSupplier(name?: string): boolean {
+  const key = normalizeSupplierAliasKey(name);
+  if (!key) return false;
+  return BHAGWATI_ALIAS_KEYS.has(key);
+}
+
+/**
+ * Resolves verified Bhagwati/Bhagwathi variants to canonical name without altering other suppliers.
+ */
+export function canonicalizeSupplierName(name?: string, fallback?: string): string {
+  const clean = String(name || '').trim();
+  if (!clean) return fallback || '';
+  if (isBhagwatiSupplier(clean)) return BHAGWATI_CANONICAL_NAME;
+  return clean;
+}
+
 /**
  * Known Default Supplier Codes
  */
 export const KNOWN_SUPPLIER_CODES: Record<string, string> = {
   'BHAGWATI RICE AND AGRO INDUSTRIES': 'BRI',
+  'BHAGWATHI RICE AND AGRO INDUSTRIES': 'BRI',
+  'BHAGWATI RICE & AGRO INDUSTRIES': 'BRI',
+  'BHAGWATHI RICE & AGRO INDUSTRIES': 'BRI',
   'RIDDHE SIDDHE RICE INDUSTRIES PVT LTD': 'RSR',
   'SRI LAKSHMI RICE INDUSTRIES': 'SLR',
   'SAI TEJA PARBOILED RICE MILLS (P) LTD': 'STP',
@@ -222,6 +278,10 @@ export const KNOWN_SUPPLIER_CODES: Record<string, string> = {
 export function deriveSupplierCode(supplierName: string, existingCodes?: Set<string>): string {
   if (!supplierName) return 'SUP';
   const clean = supplierName.trim().toUpperCase();
+
+  if (isBhagwatiSupplier(clean)) {
+    return 'BRI';
+  }
 
   // 1. Check known lookup
   if (KNOWN_SUPPLIER_CODES[clean]) {

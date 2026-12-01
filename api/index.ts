@@ -29,22 +29,21 @@ import {
 import {
   syncPoToSupplierPortal,
   buildSupplierPortalPayload,
+  getPersistedSyncRecord,
+  getAllPersistedSyncRecords,
 } from "./supplierPortalService.js";
-import {
-  getSyncRecord,
-  getAllSyncRecords,
-} from "./supplierPortalSyncStore.js";
 import {
   processSupplierUpdateWebhook,
   syncAcceptedOrdersFromAppB,
+  getPersistedMillerUpdates,
 } from "./millerUpdatesService.js";
 import {
   getAllMillerUpdates,
-  getUnreadUpdatesCount,
   markUpdateAsRead,
   markAllUpdatesAsRead,
   removeTestUpdates,
   clearAllMillerUpdates,
+  getUnreadUpdatesCount,
 } from "./millerUpdatesStore.js";
 import { verifyFirebaseIdToken } from "./firebaseTokenVerifier.js";
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64.js";
@@ -1908,7 +1907,8 @@ app.post(["/api/integration/sync-po", "/integration/sync-po"], async (req, res) 
     const result = await syncPoToSupplierPortal(poNumber, {
       isManualRetry: Boolean(isManualRetry),
     });
-    return res.status(result.success ? 200 : 502).json(result);
+    const statusCode = result.success ? 200 : (result.status === "Rejected" ? 400 : 502);
+    return res.status(statusCode).json(result);
   } catch (err: any) {
     console.error("[Supplier Portal Route Error]:", err);
     return res.status(500).json({
@@ -1923,9 +1923,9 @@ app.post(["/api/integration/sync-po", "/integration/sync-po"], async (req, res) 
 /**
  * Read-only status route for a specific PO's synchronization state
  */
-app.get(["/api/integration/sync-status/:poNumber", "/integration/sync-status/:poNumber"], (req, res) => {
+app.get(["/api/integration/sync-status/:poNumber", "/integration/sync-status/:poNumber"], async (req, res) => {
   const poNumber = req.params.poNumber;
-  const record = getSyncRecord(poNumber);
+  const record = await getPersistedSyncRecord(poNumber);
   return res.json({
     success: true,
     poNumber,
@@ -1936,8 +1936,8 @@ app.get(["/api/integration/sync-status/:poNumber", "/integration/sync-status/:po
 /**
  * List all synchronization records for integration monitoring
  */
-app.get(["/api/integration/sync-records", "/integration/sync-records"], (req, res) => {
-  const records = getAllSyncRecords();
+app.get(["/api/integration/sync-records", "/integration/sync-records"], async (_req, res) => {
+  const records = await getAllPersistedSyncRecords();
   return res.json({
     success: true,
     count: records.length,
@@ -1977,10 +1977,10 @@ app.post(
  */
 app.get(
   ["/api/integration/miller-updates", "/integration/miller-updates"],
-  (_req, res) => {
+  async (_req, res) => {
     try {
-      const updates = getAllMillerUpdates();
-      const unreadCount = getUnreadUpdatesCount();
+      const updates = await getPersistedMillerUpdates();
+      const unreadCount = updates.filter((u) => !u.read).length;
       return res.json({
         success: true,
         count: updates.length,
@@ -2028,7 +2028,7 @@ app.all(
   async (_req, res) => {
     try {
       const result = await syncAcceptedOrdersFromAppB();
-      return res.json(result);
+      return res.status(result.success ? 200 : 502).json(result);
     } catch (err: any) {
       console.error("[Sync App B Route Error]:", err);
       return res.status(500).json({

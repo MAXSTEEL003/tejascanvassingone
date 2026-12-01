@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 
-export type PortalSyncStatus = "Pending" | "Synced" | "Failed";
+export type PortalSyncStatus = "Pending" | "Synced" | "Failed" | "Rejected";
 
 export interface PortalSyncTimelineEvent {
   event: string;
@@ -75,13 +75,26 @@ loadFromDisk();
 
 export function getSyncRecord(poNumber: string): SupplierPortalSyncRecord | undefined {
   if (!poNumber) return undefined;
-  return syncStore.get(poNumber.toUpperCase());
+  return syncStore.get(poNumber.trim().toUpperCase());
+}
+
+export function setSyncRecord(record: SupplierPortalSyncRecord): SupplierPortalSyncRecord {
+  const normPo = record.poNumber.trim().toUpperCase();
+  const normalized = { ...record, poNumber: normPo };
+  syncStore.set(normPo, normalized);
+  persistToDisk();
+  return normalized;
 }
 
 export function getAllSyncRecords(): SupplierPortalSyncRecord[] {
   return Array.from(syncStore.values()).sort(
     (a, b) => new Date(b.lastUpdated).getTime() - new Date(a.lastUpdated).getTime()
   );
+}
+
+export function clearAllSyncRecords(): void {
+  syncStore.clear();
+  persistToDisk();
 }
 
 export function isPoAlreadySynced(poNumber: string): boolean {

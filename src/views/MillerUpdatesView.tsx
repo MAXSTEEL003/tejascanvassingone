@@ -40,7 +40,13 @@ import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR, getRegisteredSuppliers } from '../lib/utils';
 import { getCollectionDocs, setCollectionDoc, subscribeCollectionDocs } from '../lib/firebase';
 import { resolveSupplierProfile, printPoDocument } from '../utils/poEmailTemplate';
-import { resolveSubOrderNumber, resolveGroupedPoNumber } from '../utils/orderOperations';
+import {
+  resolveSubOrderNumber,
+  resolveGroupedPoNumber,
+  isBhagwatiSupplier,
+  canonicalizeSupplierName,
+  BHAGWATI_CANONICAL_NAME,
+} from '../utils/orderOperations';
 
 export interface MillerUpdateItem {
   id: string;
@@ -328,7 +334,15 @@ export default function MillerUpdatesView() {
       if (cached) {
         const parsed = JSON.parse(cached);
         const filtered = (parsed || []).filter(
-          (u: any) => u && u.poNumber !== 'TC-5693' && !u.poNumber?.includes('5693')
+          (u: any) =>
+            u &&
+            !String(u.poNumber || '').toUpperCase().startsWith('TEST-') &&
+            !(
+              String(u.id || '').startsWith('upd_17954') &&
+              u.type === 'TRUCK_LOADED' &&
+              String(u.vehicleNumber || '').toUpperCase() === 'KA-01-AB-1234' &&
+              String(u.weighbridgeSlip || '').toUpperCase() === 'WB-1002'
+            )
         );
         return filtered.sort((a: any, b: any) => {
           const timeA = getPlacedDateInfo(a).timestampMs;
@@ -392,21 +406,74 @@ export default function MillerUpdatesView() {
     setTimeout(() => setToastMsg(null), 3000);
   };
 
-  // Helper: Normalize supplier name for reliable matching
+  // Helper: Normalize supplier name for reliable matching (maps verified Bhagwati/Bhagwathi variants only)
   const normalizeSupplier = (name: string) => {
+    if (isBhagwatiSupplier(name)) {
+      return 'BHAGWATIRICEANDAGROINDUSTRIES';
+    }
     return (name || '')
       .trim()
       .toUpperCase()
+      .replace(/&/g, ' AND ')
       .replace(/\s*\(LLC\)/gi, '')
-      .replace(/RICE\s*(MILL|MILLS|AND|AGRO|INDUSTRIES|ENTERPRISES|PVT|LTD|CORP)*/gi, '')
+      .replace(/\b(PVT|LTD|PRIVATE|LIMITED|CORP)\b/gi, '')
       .replace(/[^A-Z0-9]/g, '');
   };
 
-  // Helper to filter out synthetic test data (e.g., test order TC-5693)
+  // Helper: Exclude only explicit synthetic test artifacts, historical duplicate floods, and quarantined disputed bill 1300 on TC-5693
+  const isSyntheticTestRecord = (u: any): boolean => {
+    if (!u || !u.poNumber) return true;
+    const po = String(u.poNumber).trim().replace(/^#/, '').toUpperCase();
+    if (po.startsWith('TEST-') || u.rawPayload?.isTest === true) return true;
+    if (
+      String(u.id || '').startsWith('upd_17954') &&
+      u.type === 'TRUCK_LOADED' &&
+      String(u.vehicleNumber || '').trim().toUpperCase() === 'KA-01-AB-1234' &&
+      String(u.weighbridgeSlip || '').trim().toUpperCase() === 'WB-1002'
+    ) {
+      return true;
+    }
+    // Quarantine disputed bill 1300 on TC-5693 / BRI-0003 until manually verified
+    if (po === 'TC-5693' && u.type === 'BILL_UPLOADED' && String(u.billNo || '').trim() === '1300') {
+      const sub = String(u.subOrderNo || '').trim().toUpperCase();
+      const buyer = String(u.buyerName || '').trim().toUpperCase();
+      if (!sub || sub === 'BRI-0003' || sub === 'MA-4482' || buyer === 'MUDIT AGRO FOODS') {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const filterOutTestData = (list: MillerUpdateItem[]): MillerUpdateItem[] => {
-    return (list || []).filter(
-      u => u && u.poNumber !== 'TC-5693' && !u.poNumber?.includes('5693') && !u.id?.includes('5693')
-    );
+    const deduped = new Map<string, MillerUpdateItem>();
+    for (const rawItem of list || []) {
+      if (isSyntheticTestRecord(rawItem)) continue;
+      const canonicalMiller = canonicalizeSupplierName(rawItem.millerName, '');
+      const u: MillerUpdateItem = canonicalMiller ? { ...rawItem, millerName: canonicalMiller } : rawItem;
+      const po = String(u.poNumber).trim().toUpperCase();
+      const sub = String(u.subOrderNo || u.buyerName || '').trim().toUpperCase();
+      let logicalKey = u.id;
+      if (u.type === 'PO_ACCEPTED') {
+        logicalKey = `PO_ACCEPTED|${po}`;
+      } else if (u.type === 'BILL_UPLOADED') {
+        logicalKey = `BILL_UPLOADED|${po}|${sub}|${String(u.billNo || u.billUrl || u.id).trim().toUpperCase()}`;
+      } else if (u.type === 'TRUCK_LOADED') {
+        logicalKey = `TRUCK_LOADED|${po}|${sub}|${String(u.loadingId || u.vehicleNumber || u.id).trim().toUpperCase()}|${String(u.loadingDate || '').trim()}`;
+      }
+      const existing = deduped.get(logicalKey);
+      if (!existing) {
+        deduped.set(logicalKey, u);
+      } else {
+        const uIsCanonical = u.id.startsWith('appb_') || u.id.startsWith('wh_');
+        const exIsCanonical = existing.id.startsWith('appb_') || existing.id.startsWith('wh_');
+        const uTs = new Date(u.timestamp || u.createdAt || 0).getTime();
+        const exTs = new Date(existing.timestamp || existing.createdAt || 0).getTime();
+        if ((uIsCanonical && !exIsCanonical) || (uIsCanonical === exIsCanonical && uTs >= exTs)) {
+          deduped.set(logicalKey, { ...u, read: existing.read || u.read });
+        }
+      }
+    }
+    return Array.from(deduped.values());
   };
 
   // Fetch updates from backend API & local cache
@@ -443,183 +510,34 @@ export default function MillerUpdatesView() {
     }
   };
 
-  // Sync accepted orders, loadings, and bills from App B (Keshar Kali Supplier Portal)
-  // Implements dual-channel sync (Server endpoint + Direct CORS client fallback)
+  // Sync accepted orders, loadings, and bills from App B via authoritative server integration
   const triggerAppBSync = async (isManual = false) => {
     try {
       if (isManual) setIsSyncingAppB(true);
 
-      let syncedCount = 0;
-      let loadingsCount = 0;
-      let billsCount = 0;
+      const res = await fetch('/api/integration/sync-app-b', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
 
-      // 1. Attempt backend proxy sync first
-      try {
-        const res = await fetch('/api/integration/sync-app-b', { method: 'POST' });
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.success) {
-            syncedCount = data.countAccepted || 0;
-            loadingsCount = data.countLoadings || 0;
-            billsCount = data.countBills || 0;
-            await fetchBackendUpdates();
-          }
+      if (!res.ok || !data?.success) {
+        const errMsg = data?.error || data?.message || `HTTP ${res.status} from /api/integration/sync-app-b`;
+        console.error('[Sync App B] Authoritative server synchronization failed:', errMsg);
+        if (isManual) {
+          showToast(`⚠️ App B server sync failed: ${errMsg}`);
         }
-      } catch (e) {
-        console.warn('Backend sync route notice, proceeding with direct client-side sync:', e);
+        return;
       }
 
-      // 2. Direct client-side sync (App B kesharkali.vercel.app has Access-Control-Allow-Origin: *)
-      try {
-        const appBUrl = 'https://kesharkali.vercel.app';
-        const poRes = await fetch(`${appBUrl}/api/purchase-orders`);
-        if (poRes.ok) {
-          const poData = await poRes.json();
-          const pos = (poData?.purchaseOrders || []).filter(
-            (p: any) => p && p.po_number && p.po_number !== 'TC-5693' && !p.po_number.includes('5693')
-          );
-
-          const clientUpdates: MillerUpdateItem[] = [];
-          for (const po of pos) {
-            if (po.is_accepted === 1) {
-              const poNumber = String(po.po_number).trim();
-              const updateId = `appb_accept_${poNumber}`;
-              const millerName =
-                po.notes && po.notes.includes('Supplier:')
-                  ? po.notes.split('Supplier:')[1].trim()
-                  : 'Bhagwathi Rice and Agro Industries';
-              const buyerName = po.customer_name || po.customer_name_text || 'Authorized Consignee';
-              const updateRecord: MillerUpdateItem = {
-                id: updateId,
-                type: 'PO_ACCEPTED',
-                poNumber,
-                subOrderNo: po.sub_order_no || undefined,
-                buyerName,
-                millerName,
-                status: 'Accepted',
-                timestamp: po.accepted_at || po.updated_at || po.created_at || new Date().toISOString(),
-                read: false,
-                createdAt: new Date().toISOString(),
-                rawPayload: {
-                  source: 'APP_B_DIRECT_SYNC',
-                  appB_poId: po.id,
-                  customerName: buyerName,
-                  orderedQuantity: po.ordered_quantity,
-                  productName: po.product_name,
-                  subOrders: po.sub_orders || [],
-                },
-              };
-              clientUpdates.push(updateRecord);
-
-              // Non-blocking Firestore persistence
-              setCollectionDoc('miller_updates', updateRecord.id, updateRecord).catch(() => {});
-            }
-          }
-
-          if (clientUpdates.length > 0) {
-            syncedCount = Math.max(syncedCount, clientUpdates.length);
-            setRawUpdates(prev => {
-              const map = new Map<string, MillerUpdateItem>();
-              prev.forEach(u => map.set(u.id, u));
-              clientUpdates.forEach(u => map.set(u.id, u));
-              const merged = filterOutTestData(Array.from(map.values())).sort((a, b) => {
-                const timeA = getPlacedDateInfo(a).timestampMs;
-                const timeB = getPlacedDateInfo(b).timestampMs;
-                if (timeB !== timeA) return timeB - timeA;
-                return new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime();
-              });
-              localStorage.setItem('miller_updates', JSON.stringify(merged));
-              return merged;
-            });
-            window.dispatchEvent(new CustomEvent('miller-updates-changed'));
-          }
-        }
-      } catch (clientErr) {
-        console.warn('Direct client-side PO fetch notice:', clientErr);
-      }
-
-      // 3. Direct client-side fetch for loadings from App B
-      try {
-        const loadRes = await fetch('https://kesharkali.vercel.app/api/loading-register');
-        if (loadRes.ok) {
-          const loadData = await loadRes.json();
-          const loadings = loadData?.loadingEntries || [];
-          for (const item of loadings) {
-            const poNumber = String(item.po_number || item.poNumber || '').trim();
-            if (!poNumber || poNumber === 'TC-5693' || poNumber.includes('5693')) continue;
-            loadingsCount++;
-            const updateRecord: MillerUpdateItem = {
-              id: `appb_load_${item.id || Date.now()}`,
-              type: 'TRUCK_LOADED',
-              poNumber,
-              subOrderNo: item.sub_order_no || item.subOrderNo,
-              vehicleNumber: item.vehicle_number || item.vehicleNumber,
-              driverPhone: item.driver_phone || item.driverPhone,
-              weighbridgeSlip: item.weighbridge_slip || item.weighbridgeSlip,
-              loadedQuantity: parseFloat(item.loaded_quantity || item.quantity) || 0,
-              loadingDate: item.loading_date,
-              loadingNumber: item.loading_number,
-              millerName: item.supplier_name || 'Bhagwathi Rice and Agro Industries',
-              buyerName: item.customer_name || item.buyer_name,
-              timestamp: item.created_at || new Date().toISOString(),
-              read: false,
-              createdAt: new Date().toISOString(),
-              rawPayload: item,
-            };
-            setRawUpdates(prev => {
-              const map = new Map(prev.map(u => [u.id, u]));
-              map.set(updateRecord.id, updateRecord);
-              return Array.from(map.values());
-            });
-            setCollectionDoc('miller_updates', updateRecord.id, updateRecord).catch(() => {});
-          }
-        }
-      } catch {}
-
-      // 4. Direct client-side fetch for documents / bills from App B
-      try {
-        const docRes = await fetch('https://kesharkali.vercel.app/api/documents');
-        if (docRes.ok) {
-          const docData = await docRes.json();
-          const docs = docData?.documents || [];
-          for (const d of docs) {
-            const poNumber = String(d.po_number || d.poNumber || '').trim();
-            if (!poNumber || poNumber === 'TC-5693' || poNumber.includes('5693')) continue;
-            billsCount++;
-            const updateRecord: MillerUpdateItem = {
-              id: `appb_bill_${d.id || Date.now()}`,
-              type: 'BILL_UPLOADED',
-              poNumber,
-              subOrderNo: d.sub_order_no || d.subOrderNo,
-              billNo: d.bill_no || d.billNo,
-              billUrl: d.file_url || d.billUrl || d.url,
-              fileName: d.file_name || d.fileName || `mill_bill_${d.bill_no || 'doc'}.pdf`,
-              buyerName: d.customer_name || d.buyerName,
-              millerName: d.supplier_name || 'Bhagwathi Rice and Agro Industries',
-              timestamp: d.uploaded_at || d.created_at || new Date().toISOString(),
-              read: false,
-              createdAt: new Date().toISOString(),
-              rawPayload: d,
-            };
-            setRawUpdates(prev => {
-              const map = new Map(prev.map(u => [u.id, u]));
-              map.set(updateRecord.id, updateRecord);
-              return Array.from(map.values());
-            });
-            setCollectionDoc('miller_updates', updateRecord.id, updateRecord).catch(() => {});
-          }
-        }
-      } catch {}
+      await fetchBackendUpdates();
 
       if (isManual) {
         showToast(
-          `✓ App B Synced: ${syncedCount} accepted POs, ${loadingsCount} loadings, ${billsCount} bills.`
+          `✓ App B Synced: ${data.countAccepted || 0} accepted POs, ${data.countLoadings || 0} loadings, ${data.countBills || 0} bills.`
         );
       }
-    } catch (e) {
-      console.warn('App B sync error:', e);
+    } catch (e: any) {
+      console.error('[Sync App B] Server sync request error:', e);
       if (isManual) {
-        showToast('App B sync completed with local cached updates.');
+        showToast(`⚠️ App B sync failed: ${e?.message || 'Network or server error'}`);
       }
     } finally {
       if (isManual) setIsSyncingAppB(false);
@@ -960,7 +878,7 @@ export default function MillerUpdatesView() {
       if (!supplier) return;
       const normSup = normalizeSupplier(supplier);
       for (const [key, millObj] of millsMap.entries()) {
-        if (normalizeSupplier(key) === normSup || key.includes(normSup) || normSup.includes(key)) {
+        if (normalizeSupplier(key) === normSup) {
           millObj.orders.push(order);
           const oTime = new Date(order.date || order.createdAt || Date.now()).getTime();
           if (oTime > millObj.lastActivityTime) {
@@ -981,7 +899,7 @@ export default function MillerUpdatesView() {
       if (!millName) return;
       const normMill = normalizeSupplier(millName);
       for (const [key, millObj] of millsMap.entries()) {
-        if (normalizeSupplier(key) === normMill || key.includes(normMill) || normMill.includes(key)) {
+        if (normalizeSupplier(key) === normMill) {
           const uTime = new Date(update.timestamp).getTime();
           if (uTime > millObj.lastActivityTime) {
             millObj.lastActivityTime = uTime;
@@ -1104,7 +1022,7 @@ export default function MillerUpdatesView() {
     // 2. Timeline messages from App B updates
     rawUpdates.forEach(update => {
       const normMill = normalizeSupplier(update.millerName || '');
-      if (normMill === normSelected || currentMill.name.toUpperCase().includes(normMill) || normMill.includes(currentMill.name.toUpperCase())) {
+      if (normMill && normMill === normSelected) {
         if (update.type === 'PO_ACCEPTED') {
           messages.push({
             id: `upd-ack-${update.id}`,
@@ -1956,7 +1874,7 @@ export default function MillerUpdatesView() {
                               </div>
                               <div>
                                 <p className="font-bold text-slate-900 dark:text-white leading-tight">
-                                  {item.millerName || 'Bhagwathi Rice'}
+                                  {item.millerName || BHAGWATI_CANONICAL_NAME}
                                 </p>
                                 <span className="text-[10px] text-slate-400 dark:text-secondary uppercase tracking-wider font-semibold">
                                   Milling Unit

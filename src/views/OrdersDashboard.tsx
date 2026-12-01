@@ -21,7 +21,8 @@ import {
   parseOperationalDate,
   getPlacedOrderVolume,
   getValidDeduplicatedPlacedOrders,
-  reconcilePlacedOrdersWithCloud
+  reconcilePlacedOrdersWithCloud,
+  isBhagwatiSupplier
 } from '../utils/orderOperations';
 import { getAuthToken, getAuthUser, getValidAuthToken } from '../lib/auth';
 import merchantsDirectory from '../data/merchants_directory.json';
@@ -2290,22 +2291,31 @@ export default function OrdersDashboard() {
 
     // 2. Persist to Firestore placed_orders & mark as approved and clean procurement_requests across all devices
     addDeletedProcurementIds(selectedOrders);
-    setCollectionDoc('placed_orders', batchId, groupedOrder).then(() => {
-      // Step 10: Trigger outbound API integration to Application B (Keshar Kali Supplier Portal)
+    setCollectionDoc('placed_orders', batchId, groupedOrder).then(async () => {
+      // Step 10: Trigger outbound API integration to Application B ONLY for Bhagwati/Bhagwathi POs
+      if (!isBhagwatiSupplier(effectiveSupplier)) {
+        return;
+      }
       try {
-        const authToken = getAuthToken();
+        const portalToken = await getValidAuthToken();
         const adminUser = getAuthUser();
-        fetch('/api/integration/sync-po', {
+        const res = await fetch('/api/integration/sync-po', {
           method: 'POST',
+          keepalive: true,
           headers: {
             'Content-Type': 'application/json',
-            ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {}),
+            ...(portalToken ? { 'Authorization': `Bearer ${portalToken}` } : {}),
             'x-admin-email': adminUser?.email || 'nani@tejasc.in',
           },
           body: JSON.stringify({ poNumber: batchId }),
-        }).catch(err => {
-          console.warn('[Supplier Portal Sync] Outbound dispatch notice:', err?.message || err);
         });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          console.warn(
+            `[Supplier Portal Sync] Failed for ${batchId} (HTTP ${res.status}):`,
+            errBody?.error || errBody?.message || res.statusText
+          );
+        }
       } catch (syncErr) {
         console.warn('[Supplier Portal Sync] Dispatch error:', syncErr);
       }
