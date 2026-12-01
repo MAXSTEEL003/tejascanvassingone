@@ -42,8 +42,11 @@ import {
 import { 
   getCollectionDocs, 
   setCollectionDoc, 
-  markLedgerEntriesAsArrived 
+  markLedgerEntriesAsArrived,
+  runPlacedOrderTransaction
 } from '../lib/firebase';
+import { applySubOrderArrivalUpdate, getSubOrderCompositeKey, type SubOrderArrivalSpec } from '../utils/arrivalOrderMerge';
+import { getSubOrderStableKey } from '../utils/orderNotificationMerge';
 import { 
   getMonthYearFromDate, 
   getCurrentMonthYearSheetName 
@@ -585,80 +588,67 @@ export default function PendingLoadings() {
         createdAt: Date.now()
       }).catch(() => {});
 
-      // 3. Update placed_orders in localStorage & Firestore
+      // 3. Update placed_orders in localStorage & Firestore safely via transaction
       let updatedTargetOrder: any = null;
       try {
         const localPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
         if (Array.isArray(localPlaced)) {
-          const updatedPlaced = localPlaced.map((ord: any) => {
+          const normPo = po.poNumber.toUpperCase().replace(/^#/, '');
+          const matchedOrd = localPlaced.find((ord: any) => {
             const normParent = (ord.purchaseOrderNo || ord.id || '').toUpperCase().replace(/^#/, '');
-            const normPo = po.poNumber.toUpperCase().replace(/^#/, '');
-            const isTargetOrder = normParent === normPo || ord.id === po.id || ord.id === (po.rawOrder?.parentOrderId || po.rawOrder?.id);
-
-            if (ord.originalOrders && Array.isArray(ord.originalOrders)) {
-              let matchedSub = false;
-              const updatedSubs = ord.originalOrders.map((sub: any, sIdx: number) => {
-                const subId = sub.id || sub.supplierSubOrderNo || `sub-${sIdx}`;
-                const isSubMatch = (po.subOrderId && (subId === po.subOrderId || sub.id === po.subOrderId)) ||
-                                  (isTargetOrder && sub.buyer && String(sub.buyer).toLowerCase() === String(po.buyer).toLowerCase());
-                if (isSubMatch) {
-                  matchedSub = true;
-                  const priorArrived = Number(sub.arrivedQty) || 0;
-                  const newTotalArrived = priorArrived + qtyNum;
-                  const subTargetQty = Number(sub.qty || sub.totalQty) || po.poQtl;
-                  const isFull = newTotalArrived >= subTargetQty;
-                  return {
-                    ...sub,
-                    arrivedQty: newTotalArrived,
-                    isArrived: isFull,
-                    status: isFull ? 'Arrived' : 'Partial Arrival',
-                    actualSupplierBillNo: manualBillNo.trim() || sub.actualSupplierBillNo,
-                    vehicleNo: manualVehicleNo.trim() || sub.vehicleNo,
-                    arrivedAt: arrivalDate
-                  };
-                }
-                return sub;
-              });
-
-              if (matchedSub || isTargetOrder) {
-                const allArrived = updatedSubs.every((s: any) => s.isArrived === true || s.status === 'Arrived');
-                const anyArrived = updatedSubs.some((s: any) => (Number(s.arrivedQty) || 0) > 0 || s.isArrived === true);
-                const updated = {
-                  ...ord,
-                  originalOrders: updatedSubs,
-                  status: allArrived ? 'Arrived' : (anyArrived ? 'Partial Arrival' : ord.status),
-                  isArrived: allArrived,
-                  actualSupplierBillNo: manualBillNo.trim() || ord.actualSupplierBillNo,
-                  vehicleNo: manualVehicleNo.trim() || ord.vehicleNo,
-                  lastUpdated: new Date().toISOString()
-                };
-                updatedTargetOrder = updated;
-                setCollectionDoc('placed_orders', ord.id, updated).catch(() => {});
-                return updated;
-              }
-            } else if (isTargetOrder) {
-              const priorArrived = Number(ord.arrivedQty) || 0;
-              const newTotalArrived = priorArrived + qtyNum;
-              const ordTargetQty = Number(ord.qty || ord.totalQty) || po.poQtl;
-              const isFull = newTotalArrived >= ordTargetQty;
-              const updated = {
-                ...ord,
-                arrivedQty: newTotalArrived,
-                isArrived: isFull,
-                status: isFull ? 'Arrived' : 'Partial Arrival',
-                actualSupplierBillNo: manualBillNo.trim() || ord.actualSupplierBillNo,
-                vehicleNo: manualVehicleNo.trim() || ord.vehicleNo,
-                arrivedAt: arrivalDate,
-                lastUpdated: new Date().toISOString()
-              };
-              updatedTargetOrder = updated;
-              setCollectionDoc('placed_orders', ord.id, updated).catch(() => {});
-              return updated;
-            }
-            return ord;
+            return normParent === normPo || ord.id === po.id || ord.id === (po.rawOrder?.parentOrderId || po.rawOrder?.id);
           });
 
-          localStorage.setItem('placed_orders', JSON.stringify(updatedPlaced));
+          if (matchedOrd) {
+            const rawSub = po.rawOrder || {};
+            const spec: SubOrderArrivalSpec = {
+              targetKey: po.subOrderId || getSubOrderStableKey(rawSub),
+              id: rawSub.id,
+              supplierSubOrderNo: rawSub.supplierSubOrderNo || po.subOrderId,
+              subOrderNo: rawSub.subOrderNo,
+              buyerRequestNo: rawSub.buyerRequestNo,
+              orderNo: rawSub.orderNo,
+              compositeKey: getSubOrderCompositeKey(rawSub),
+              arrivedQty: qtyNum,
+              settledRate: rateNum,
+              billNo: manualBillNo.trim(),
+              vehicleNo: manualVehicleNo.trim() || undefined,
+              arrivedAt: arrivalDate,
+              accumulatePartial: true
+            };
+
+            const mergeOpts = {
+              updates: [spec],
+              fallbackOrderBillNo: manualBillNo.trim(),
+              defaultArrivedAt: arrivalDate
+            };
+
+            const localOutcome = applySubOrderArrivalUpdate(matchedOrd, mergeOpts);
+            if (!localOutcome.shouldAbort && localOutcome.data) {
+              let canonicalUpdated = localOutcome.data;
+              let aborted = false;
+              try {
+                const txnRes = await runPlacedOrderTransaction(matchedOrd.id, (currentDoc) => {
+                  return applySubOrderArrivalUpdate(currentDoc, mergeOpts);
+                });
+                if (txnRes?.aborted) {
+                  aborted = true;
+                } else if (txnRes?.data) {
+                  canonicalUpdated = txnRes.data;
+                } else if (txnRes === null) {
+                  await setCollectionDoc('placed_orders', matchedOrd.id, canonicalUpdated).catch(() => {});
+                }
+              } catch {}
+
+              if (!aborted) {
+                updatedTargetOrder = canonicalUpdated;
+                const updatedPlaced = localPlaced.map((ord: any) =>
+                  ord.id === matchedOrd.id ? canonicalUpdated : ord
+                );
+                localStorage.setItem('placed_orders', JSON.stringify(updatedPlaced));
+              }
+            }
+          }
         }
       } catch (e) {
         console.error('Failed to update placed_orders:', e);
@@ -787,80 +777,66 @@ export default function PendingLoadings() {
         }).catch(() => {});
       }
 
-      // 2. Update placed_orders with newly linked arrived qty
+      // 2. Update placed_orders with newly linked arrived qty safely via transaction
       let updatedTargetOrder: any = null;
       try {
         const localPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
         if (Array.isArray(localPlaced)) {
-          const updatedPlaced = localPlaced.map((ord: any) => {
+          const normPo = po.poNumber.toUpperCase().replace(/^#/, '');
+          const matchedOrd = localPlaced.find((ord: any) => {
             const normParent = (ord.purchaseOrderNo || ord.id || '').toUpperCase().replace(/^#/, '');
-            const normPo = po.poNumber.toUpperCase().replace(/^#/, '');
-            const isTargetOrder = normParent === normPo || ord.id === po.id || ord.id === (po.rawOrder?.parentOrderId || po.rawOrder?.id);
-
-            if (ord.originalOrders && Array.isArray(ord.originalOrders)) {
-              let matchedSub = false;
-              const updatedSubs = ord.originalOrders.map((sub: any, sIdx: number) => {
-                const subId = sub.id || sub.supplierSubOrderNo || `sub-${sIdx}`;
-                const isSubMatch = (po.subOrderId && (subId === po.subOrderId || sub.id === po.subOrderId)) ||
-                                  (isTargetOrder && sub.buyer && String(sub.buyer).toLowerCase() === String(po.buyer).toLowerCase());
-                if (isSubMatch) {
-                  matchedSub = true;
-                  const priorArrived = Number(sub.arrivedQty) || 0;
-                  const newTotalArrived = priorArrived + arrivedQty;
-                  const subTargetQty = Number(sub.qty || sub.totalQty) || po.poQtl;
-                  const isFull = newTotalArrived >= subTargetQty;
-                  return {
-                    ...sub,
-                    arrivedQty: newTotalArrived,
-                    isArrived: isFull,
-                    status: isFull ? 'Arrived' : 'Partial Arrival',
-                    actualSupplierBillNo: billNo || sub.actualSupplierBillNo,
-                    vehicleNo: vehicleNo || sub.vehicleNo,
-                    arrivedAt: arrivalDate
-                  };
-                }
-                return sub;
-              });
-
-              if (matchedSub || isTargetOrder) {
-                const allArrived = updatedSubs.every((s: any) => s.isArrived === true || s.status === 'Arrived');
-                const anyArrived = updatedSubs.some((s: any) => (Number(s.arrivedQty) || 0) > 0 || s.isArrived === true);
-                const updated = {
-                  ...ord,
-                  originalOrders: updatedSubs,
-                  status: allArrived ? 'Arrived' : (anyArrived ? 'Partial Arrival' : ord.status),
-                  isArrived: allArrived,
-                  actualSupplierBillNo: billNo || ord.actualSupplierBillNo,
-                  vehicleNo: vehicleNo || ord.vehicleNo,
-                  lastUpdated: new Date().toISOString()
-                };
-                updatedTargetOrder = updated;
-                setCollectionDoc('placed_orders', ord.id, updated).catch(() => {});
-                return updated;
-              }
-            } else if (isTargetOrder) {
-              const priorArrived = Number(ord.arrivedQty) || 0;
-              const newTotalArrived = priorArrived + arrivedQty;
-              const ordTargetQty = Number(ord.qty || ord.totalQty) || po.poQtl;
-              const isFull = newTotalArrived >= ordTargetQty;
-              const updated = {
-                ...ord,
-                arrivedQty: newTotalArrived,
-                isArrived: isFull,
-                status: isFull ? 'Arrived' : 'Partial Arrival',
-                actualSupplierBillNo: billNo || ord.actualSupplierBillNo,
-                vehicleNo: vehicleNo || ord.vehicleNo,
-                arrivedAt: arrivalDate,
-                lastUpdated: new Date().toISOString()
-              };
-              updatedTargetOrder = updated;
-              setCollectionDoc('placed_orders', ord.id, updated).catch(() => {});
-              return updated;
-            }
-            return ord;
+            return normParent === normPo || ord.id === po.id || ord.id === (po.rawOrder?.parentOrderId || po.rawOrder?.id);
           });
 
-          localStorage.setItem('placed_orders', JSON.stringify(updatedPlaced));
+          if (matchedOrd) {
+            const rawSub = po.rawOrder || {};
+            const spec: SubOrderArrivalSpec = {
+              targetKey: po.subOrderId || getSubOrderStableKey(rawSub),
+              id: rawSub.id,
+              supplierSubOrderNo: rawSub.supplierSubOrderNo || po.subOrderId,
+              subOrderNo: rawSub.subOrderNo,
+              buyerRequestNo: rawSub.buyerRequestNo,
+              orderNo: rawSub.orderNo,
+              compositeKey: getSubOrderCompositeKey(rawSub),
+              arrivedQty,
+              billNo: billNo || undefined,
+              vehicleNo: vehicleNo || undefined,
+              arrivedAt: arrivalDate,
+              accumulatePartial: true
+            };
+
+            const mergeOpts = {
+              updates: [spec],
+              fallbackOrderBillNo: billNo,
+              defaultArrivedAt: arrivalDate
+            };
+
+            const localOutcome = applySubOrderArrivalUpdate(matchedOrd, mergeOpts);
+            if (!localOutcome.shouldAbort && localOutcome.data) {
+              let canonicalUpdated = localOutcome.data;
+              let aborted = false;
+              try {
+                const txnRes = await runPlacedOrderTransaction(matchedOrd.id, (currentDoc) => {
+                  return applySubOrderArrivalUpdate(currentDoc, mergeOpts);
+                });
+                if (txnRes?.aborted) {
+                  aborted = true;
+                } else if (txnRes?.data) {
+                  canonicalUpdated = txnRes.data;
+                } else if (txnRes === null) {
+                  await setCollectionDoc('placed_orders', matchedOrd.id, canonicalUpdated).catch(() => {});
+                }
+              } catch {}
+
+              if (!aborted) {
+                updatedTargetOrder = canonicalUpdated;
+                const updatedPlaced = localPlaced.map((ord: any) =>
+                  ord.id === matchedOrd.id ? canonicalUpdated : ord
+                );
+                localStorage.setItem('placed_orders', JSON.stringify(updatedPlaced));
+              }
+            }
+          }
         }
       } catch (e) {
         console.error('Failed to update placed_orders for linked arrival:', e);

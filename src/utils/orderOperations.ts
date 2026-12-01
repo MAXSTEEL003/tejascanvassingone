@@ -6,7 +6,8 @@
  * Provides unified, single-row-per-PO representation for Ledger and Pending Loadings.
  */
 
-import { getCollectionDocs, deleteCollectionDoc, setCollectionDoc } from '../lib/firebase';
+import { getCollectionDocs, deleteCollectionDoc, setCollectionDoc, runPlacedOrderTransaction } from '../lib/firebase';
+import { applySubOrderArrivalRevert } from './arrivalOrderMerge';
 import { sanitizeSupplierName, getDeletedPlacedOrderIds, getRegisteredSuppliers, getDeletedArrivalIds } from '../lib/utils';
 
 export interface OperationalPO {
@@ -794,7 +795,7 @@ export async function revertArrivalInPlacedOrders(opts: {
     const normParty = (opts.partyName || '').trim().toLowerCase();
 
     let modified = false;
-    const updatedOrders = placedOrders.map((order: any) => {
+    const updatedOrders = await Promise.all(placedOrders.map(async (order: any) => {
       if (!order) return order;
       const orderId = String(order.id || '').trim().toLowerCase().replace(/^#/, '');
       const orderPo = String(order.purchaseOrderNo || '').trim().toLowerCase().replace(/^#/, '');
@@ -805,80 +806,59 @@ export async function revertArrivalInPlacedOrders(opts: {
       const isTargetOrder = (normPo && (orderId === normPo || orderPo === normPo)) ||
                             (normBill && orderBill === normBill);
 
-      if (hasSubs) {
-        let subModified = false;
-        const updatedSubs = order.originalOrders.map((sub: any, sIdx: number) => {
-          const subId = String(sub.id || '').trim().toLowerCase();
-          const subSeq = String(sub.supplierSubOrderNo || '').trim().toLowerCase();
-          const subIdxStr = `sub-${sIdx}`;
-          const subBill = String(sub.actualSupplierBillNo || sub.billNo || '').trim().toLowerCase();
-          const subParty = String(sub.buyer || '').trim().toLowerCase();
-
-          // Does this sub-order match the deleted arrival?
-          const matchSubId = normSub && (subId === normSub || subSeq === normSub || subIdxStr === normSub);
-          const matchBill = normBill && (subBill === normBill || (order.supplierBillNos && Object.values(order.supplierBillNos).some(b => String(b).trim().toLowerCase() === normBill)));
-          const matchPartyAndPo = (isTargetOrder || (!normPo && normParty && subParty === normParty)) && normParty && (subParty === normParty);
-
-          if (matchSubId || matchBill || matchPartyAndPo) {
-            subModified = true;
-            modified = true;
-            const { actualSupplierBillNo, billNo, arrivedAt, arrivedQty, settledRate, lh, lhPerQtl, lhAccepted, ...rest } = sub;
-            return {
-              ...rest,
-              isArrived: false,
-              status: 'Approved'
-            };
-          }
-          return sub;
-        });
-
-        if (subModified) {
-          const remainingArrivedCount = updatedSubs.filter((s: any) => s.isArrived === true || s.status === 'Arrived').length;
-          const totalCount = updatedSubs.length;
-          const isFullyArrived = totalCount > 0 && remainingArrivedCount === totalCount;
-          const calculatedProgress = remainingArrivedCount === 0 ? 50 : Math.round((remainingArrivedCount / totalCount) * 100);
-
-          const remainingBills: { [k: string]: string } = { ...(order.supplierBillNos || {}) };
-          if (normSub) {
-            delete remainingBills[normSub];
-            delete remainingBills[normSub.toUpperCase()];
-          }
-          if (normBill) {
-            Object.keys(remainingBills).forEach(k => {
-              if (String(remainingBills[k] || '').trim().toLowerCase() === normBill) {
-                delete remainingBills[k];
-              }
+      if (hasSubs && (isTargetOrder || !normPo)) {
+        // Check if this grouped PO is the target (by PO number or sub-order ID/bill)
+        const revertOpts = {
+          subOrderId: opts.subOrderId,
+          billNo: opts.billNo,
+          partyName: opts.partyName
+        };
+        const localOutcome = applySubOrderArrivalRevert(order, revertOpts);
+        if (!localOutcome.shouldAbort && localOutcome.data) {
+          let canonicalUpdated = localOutcome.data;
+          let aborted = false;
+          try {
+            const txnRes = await runPlacedOrderTransaction(order.id, (currentDoc) => {
+              return applySubOrderArrivalRevert(currentDoc, revertOpts);
             });
+            if (txnRes?.aborted) {
+              aborted = true;
+            } else if (txnRes?.data) {
+              canonicalUpdated = txnRes.data;
+            } else if (txnRes === null) {
+              setCollectionDoc('placed_orders', order.id, canonicalUpdated).catch(() => {});
+            }
+          } catch {
+            // Fallback to local validated data; do NOT replace cloud array with stale local if txn errored
           }
-
-          const updated = {
-            ...order,
-            status: isFullyArrived ? 'Arrived' : (remainingArrivedCount > 0 ? 'In Transit' : 'Approved'),
-            progress: calculatedProgress,
-            supplierBillNos: remainingBills,
-            originalOrders: updatedSubs
-          };
-
-          // Update in Firestore
-          setCollectionDoc('placed_orders', order.id, updated).catch(() => {});
-          return updated;
+          if (!aborted) {
+            modified = true;
+            return canonicalUpdated;
+          }
         }
       } else if (isTargetOrder) {
         modified = true;
-        const { actualSupplierBillNo, billNo, arrivedAt, arrivedQty, ...rest } = order;
-        const updated = {
-          ...rest,
+        const localOutcome = applySubOrderArrivalRevert(order, {
+          subOrderId: opts.subOrderId,
+          billNo: opts.billNo,
+          partyName: opts.partyName
+        });
+        const updated = localOutcome.data || {
+          ...order,
           isArrived: false,
           status: 'Approved',
           progress: 50
         };
-        // Update in Firestore
-        setCollectionDoc('placed_orders', order.id, updated).catch(() => {});
+        runPlacedOrderTransaction(order.id, (currentDoc) => applySubOrderArrivalRevert(currentDoc, {
+          subOrderId: opts.subOrderId,
+          billNo: opts.billNo,
+          partyName: opts.partyName
+        })).catch(() => {});
         return updated;
       }
 
       return order;
-    });
+    }));
 
     if (modified) {
       localStorage.setItem('placed_orders', JSON.stringify(updatedOrders));

@@ -51,6 +51,14 @@ import autoTable from 'jspdf-autotable';
 import { cn, formatINR, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds, addDeletedPlacedOrderIds, removeDeletedPlacedOrderId, addDeletedProcurementIds, resolveBuyerProfile as resolveActiveBuyerProfile } from '../lib/utils';
 import { getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, markLedgerEntriesAsArrived, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, removeArrivalEntryForSubOrder, db, runPlacedOrderTransaction } from '../lib/firebase';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard, applyWhatsAppFailureGuard } from '../utils/orderNotificationMerge';
+import {
+  applySubOrderArrivalUpdate,
+  applySubOrderArrivalRevert,
+  calculateGroupedPoTotalAmount,
+  getSubOrderCompositeKey,
+  resolveUniqueSubOrderIndex,
+  type SubOrderArrivalSpec
+} from '../utils/arrivalOrderMerge';
 import { collection, onSnapshot } from 'firebase/firestore';
 import { verifyActionWithServer } from '../lib/auth';
 import { generateSupplierPOEmailHtml, generateSupplierPOA4PrintHtml, printPoDocument, resolveBuyerProfile, formatPoDate, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
@@ -1275,11 +1283,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
 
   const totalValueAll = React.useMemo(() => {
     return currentPlacedOrders.reduce((sum, ord) => {
-      if (ord.originalOrders && ord.originalOrders.length > 0) {
-        return sum + ord.originalOrders.reduce((s: number, sub: any) => s + ((parseFloat(sub.qty) || 0) * (parseFloat(sub.rate) || 4200)), 0);
-      }
-      const raw = Number(ord.totalAmount) || (typeof ord.total === 'number' ? ord.total : parseFloat(String(ord.total || '').replace(/[^0-9.]/g, ''))) || 0;
-      return sum + raw;
+      return sum + calculateGroupedPoTotalAmount(ord);
     }, 0);
   }, [currentPlacedOrders]);
 
@@ -2166,10 +2170,8 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     e.stopPropagation();
     setShareOrder(order);
     
-    const calculatedAmt = order.originalOrders && order.originalOrders.length > 0 
-      ? order.originalOrders.reduce((sum: number, sub: any) => sum + ((parseFloat(sub.qty) || 0) * (parseFloat(sub.rate) || 4200)), 0)
-      : null;
-    const finalTotal = calculatedAmt !== null ? `₹ ${formatINR(calculatedAmt)}` : (typeof order.total === 'number' ? `₹ ${formatINR(order.total)}` : order.total);
+    const finalTotalAmt = calculateGroupedPoTotalAmount(order);
+    const finalTotal = finalTotalAmt > 0 ? `₹ ${formatINR(finalTotalAmt)}` : (typeof order.total === 'number' ? `₹ ${formatINR(order.total)}` : (order.total || '₹ 0'));
 
     const buyerName = order.buyer || 'Vision stores';
 
@@ -2609,99 +2611,151 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         ? customLhAccepted 
         : vehicleLhAccepted;
 
-      let totalVehicleLh = 0;
-      let allSubOrdersArrived = true;
-      let updatedOriginalOrders = targetOrder.originalOrders;
+      const arrivalNowIso = new Date().toISOString();
+      const specs: SubOrderArrivalSpec[] = [];
 
-      if (targetOrder.originalOrders && targetOrder.originalOrders.length > 0) {
-        updatedOriginalOrders = targetOrder.originalOrders.map((sub: any, sIdx: number) => {
-          const subId = sub.id || sub.supplierSubOrderNo || `sub-${sIdx}`;
-          const subKeys = [subId, sub.id, sub.supplierSubOrderNo, `sub-${sIdx}`, sub.buyer].filter(Boolean).map(k => String(k).trim().toLowerCase());
+      const lookupSubMapValue = <T,>(map: {[k: string]: T} | undefined, sub: any, stableKey: string): T | undefined => {
+        if (!map || !sub) return undefined;
+        const candidates = [
+          stableKey,
+          sub.id,
+          sub.supplierSubOrderNo,
+          sub.subOrderNo,
+          sub.buyerRequestNo,
+          sub.orderNo,
+          getSubOrderCompositeKey(sub)
+        ].filter(Boolean) as string[];
+        for (const k of candidates) {
+          if (map[k] !== undefined) return map[k];
+        }
+        return undefined;
+      };
 
-          // Target only the specific sub-order if targetSubId is specified; otherwise check inclusion map
-          const isTarget = targetSubId 
-            ? subKeys.includes(String(targetSubId).trim().toLowerCase())
-            : Boolean(arrivalIncludedSubIds[subId] ?? arrivalIncludedSubIds[sub.id] ?? arrivalIncludedSubIds[sub.supplierSubOrderNo] ?? arrivalIncludedSubIds[`sub-${sIdx}`] ?? false);
-
-          if (isTarget) {
-            const q = (customQtys && (customQtys[subId] !== undefined || (sub.id && customQtys[sub.id] !== undefined) || (sub.supplierSubOrderNo && customQtys[sub.supplierSubOrderNo] !== undefined) || customQtys[`sub-${sIdx}`] !== undefined))
-              ? (customQtys[subId] ?? customQtys[sub.id] ?? customQtys[sub.supplierSubOrderNo] ?? customQtys[`sub-${sIdx}`])
-              : (parseFloat(sub.qty) || parseFloat(sub.totalQty) || 0);
-            const subLh = isLhAccepted ? Math.round(q * lhRateToUse) : 0;
-            totalVehicleLh += subLh;
-            // CRITICAL FIX: Sub-order uses its own entered bill number; NEVER auto-generate BIL-XXXX!
-            const enteredBill = (
-              billMapToUse[subId] || 
-              (sub.id && billMapToUse[sub.id]) || 
-              (sub.supplierSubOrderNo && billMapToUse[sub.supplierSubOrderNo]) || 
-              billMapToUse[`sub-${sIdx}`] || 
-              ''
-            ).trim();
-            const subBill = enteredBill || (sub.actualSupplierBillNo || sub.billNo || '').trim();
-            const settledR = (customRates && (customRates[subId] !== undefined || (sub.id && customRates[sub.id] !== undefined) || (sub.supplierSubOrderNo && customRates[sub.supplierSubOrderNo] !== undefined) || customRates[`sub-${sIdx}`] !== undefined))
-              ? (customRates[subId] ?? customRates[sub.id] ?? customRates[sub.supplierSubOrderNo] ?? customRates[`sub-${sIdx}`])
-              : (parseFloat(sub.rate) || 4200);
-            return {
-              ...sub,
-              isArrived: true,
-              status: 'Arrived',
-              arrivedAt: new Date().toISOString(),
-              arrivedQty: q,
-              settledRate: settledR,
-              actualSupplierBillNo: subBill,
-              billNo: subBill,
-              lhPerQtl: lhRateToUse,
-              lh: subLh,
-              lhAccepted: isLhAccepted
-            };
-          } else {
-            const alreadyArrived = Boolean(sub.isArrived === true || sub.status === 'Arrived');
-            if (!alreadyArrived) {
-              allSubOrdersArrived = false;
-            }
-            if (sub.lh) {
-              totalVehicleLh += Number(sub.lh) || 0;
-            }
-            return sub;
+      if (Array.isArray(targetOrder.originalOrders) && targetOrder.originalOrders.length > 0) {
+        if (targetSubId) {
+          // Resolve targeted sub-order strictly without positional or buyer-only ambiguity
+          const resolved = resolveUniqueSubOrderIndex(targetOrder.originalOrders, targetSubId);
+          if (resolved.index === -1) {
+            setToastMessage(resolved.error || 'Cannot uniquely identify target buyer sub-order for Arrival Entry.');
+            setTimeout(() => setToastMessage(null), 5000);
+            return;
           }
-        });
+          const sub = targetOrder.originalOrders[resolved.index];
+          const stableKey = getSubOrderStableKey(sub);
+          const customQ = lookupSubMapValue(customQtys, sub, stableKey);
+          const customR = lookupSubMapValue(customRates, sub, stableKey);
+          const customB = lookupSubMapValue(billMapToUse, sub, stableKey);
+
+          specs.push({
+            targetKey: stableKey,
+            id: sub.id,
+            supplierSubOrderNo: sub.supplierSubOrderNo,
+            subOrderNo: sub.subOrderNo,
+            buyerRequestNo: sub.buyerRequestNo,
+            orderNo: sub.orderNo,
+            compositeKey: getSubOrderCompositeKey(sub),
+            arrivedQty: customQ !== undefined ? customQ : (parseFloat(sub.qty) || parseFloat(sub.totalQty) || 0),
+            settledRate: customR !== undefined ? customR : (parseFloat(sub.rate) || parseFloat(targetOrder.rate) || 4200),
+            billNo: customB !== undefined ? String(customB) : '',
+            lhPerQtl: lhRateToUse,
+            lhAccepted: isLhAccepted,
+            arrivedAt: arrivalNowIso
+          });
+        } else {
+          targetOrder.originalOrders.forEach((sub: any) => {
+            if (!sub || typeof sub !== 'object') return;
+            const stableKey = getSubOrderStableKey(sub);
+            const isIncluded = Boolean(lookupSubMapValue(arrivalIncludedSubIds, sub, stableKey) ?? false);
+            if (!isIncluded) return;
+
+            const customQ = lookupSubMapValue(customQtys, sub, stableKey);
+            const customR = lookupSubMapValue(customRates, sub, stableKey);
+            const customB = lookupSubMapValue(billMapToUse, sub, stableKey);
+
+            specs.push({
+              targetKey: stableKey,
+              id: sub.id,
+              supplierSubOrderNo: sub.supplierSubOrderNo,
+              subOrderNo: sub.subOrderNo,
+              buyerRequestNo: sub.buyerRequestNo,
+              orderNo: sub.orderNo,
+              compositeKey: getSubOrderCompositeKey(sub),
+              arrivedQty: customQ !== undefined ? customQ : (parseFloat(sub.qty) || parseFloat(sub.totalQty) || 0),
+              settledRate: customR !== undefined ? customR : (parseFloat(sub.rate) || parseFloat(targetOrder.rate) || 4200),
+              billNo: customB !== undefined ? String(customB) : '',
+              lhPerQtl: lhRateToUse,
+              lhAccepted: isLhAccepted,
+              arrivedAt: arrivalNowIso
+            });
+          });
+        }
       } else {
         const totalQty = (customQtys && customQtys[orderId] !== undefined)
           ? customQtys[orderId]
           : parseFloat(targetOrder.items?.match(/\d+(\.\d+)?/)?.[0] || targetOrder.totalQty || targetOrder.qty || "10");
-        totalVehicleLh = isLhAccepted ? Math.round(totalQty * lhRateToUse) : 0;
+        const settledR = (customRates && customRates[orderId] !== undefined)
+          ? customRates[orderId]
+          : (parseFloat(targetOrder.rate) || 4200);
+        const singleBill = (billMapToUse[orderId] || fallbackBillNo).trim();
+        specs.push({
+          targetKey: String(targetOrder.id || orderId),
+          arrivedQty: totalQty,
+          settledRate: settledR,
+          billNo: singleBill,
+          lhPerQtl: lhRateToUse,
+          lhAccepted: isLhAccepted,
+          arrivedAt: arrivalNowIso
+        });
       }
 
-      const isFullyArrived = (updatedOriginalOrders && updatedOriginalOrders.length > 0)
-        ? allSubOrdersArrived
-        : true;
+      if (specs.length === 0) {
+        setToastMessage('No sub-orders selected for Arrival Entry.');
+        setTimeout(() => setToastMessage(null), 4000);
+        return;
+      }
 
-      const singleBill = (billMapToUse[orderId] || fallbackBillNo).trim();
-      const primaryBillNo = singleBill || fallbackBillNo || targetOrder.billNo || '';
-
-      const arrivedSubCount = (updatedOriginalOrders && updatedOriginalOrders.length > 0)
-        ? updatedOriginalOrders.filter((s: any) => s.isArrived === true || s.status === 'Arrived').length
-        : 1;
-      const totalSubCount = (updatedOriginalOrders && updatedOriginalOrders.length > 0) ? updatedOriginalOrders.length : 1;
-      const calculatedProgress = isFullyArrived 
-        ? 100 
-        : Math.max(50, Math.round((arrivedSubCount / totalSubCount) * 100));
-
-      const updatedOrder = {
-        ...targetOrder,
-        status: isFullyArrived ? 'Arrived' : (arrivedSubCount > 0 ? 'In Transit' : targetOrder.status || 'Approved'),
-        progress: calculatedProgress,
-        billNo: isFullyArrived ? primaryBillNo : (targetOrder.billNo || primaryBillNo),
-        actualSupplierBillNo: isFullyArrived ? primaryBillNo : (targetOrder.actualSupplierBillNo || primaryBillNo),
-        supplierBillNos: billMapToUse,
-        originalOrders: updatedOriginalOrders,
-        lhPerQtl: lhRateToUse,
-        totalLh: totalVehicleLh,
+      const mergeOptions = {
+        updates: specs,
+        lhRate: lhRateToUse,
         lhAccepted: isLhAccepted,
-        arrivedAt: isFullyArrived ? new Date().toISOString() : (targetOrder.arrivedAt || new Date().toISOString())
+        fallbackOrderBillNo: fallbackBillNo,
+        defaultArrivedAt: arrivalNowIso
       };
 
-      // 1. Update React state IMMEDIATELY (0ms latency)
+      // Validate update against local snapshot first so ambiguous targets reject cleanly
+      const localOutcome = applySubOrderArrivalUpdate(targetOrder, mergeOptions);
+      if (localOutcome.shouldAbort || !localOutcome.data) {
+        setToastMessage(localOutcome.abortReason || 'Unable to update arrival safely.');
+        setTimeout(() => setToastMessage(null), 5000);
+        return;
+      }
+
+      // Perform concurrency-safe Firestore transaction BEFORE finalizing local cache so stale state never overwrites other buyers
+      let canonicalUpdatedOrder = localOutcome.data;
+      try {
+        const txnRes = await runPlacedOrderTransaction(orderId, (currentDoc) => {
+          return applySubOrderArrivalUpdate(currentDoc, mergeOptions);
+        });
+        if (txnRes?.aborted) {
+          setToastMessage(txnRes.abortReason || 'Arrival update aborted to prevent overwriting conflicting order data.');
+          setTimeout(() => setToastMessage(null), 5000);
+          return;
+        }
+        if (txnRes?.data) {
+          canonicalUpdatedOrder = txnRes.data;
+        } else if (txnRes === null) {
+          // Order exists locally but not yet in Firestore; persist the validated update
+          await setCollectionDoc('placed_orders', orderId, canonicalUpdatedOrder).catch(() => {});
+        }
+      } catch (txnErr) {
+        console.warn('Firestore arrival transaction notice (falling back to validated local state):', txnErr);
+      }
+
+      const resolvedTargetSubId = specs.length === 1 && targetSubId
+        ? (specs[0].id || specs[0].supplierSubOrderNo || specs[0].targetKey || targetSubId)
+        : undefined;
+
+      // 1. Update React state with the reconciled transaction result
       setCurrentPlacedOrders(prev => {
         const exists = prev.some(o => {
           const oId = String(o?.id || '').trim().toLowerCase().replace(/^#/, '');
@@ -2712,13 +2766,13 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           return prev.map(o => {
             const oId = String(o?.id || '').trim().toLowerCase().replace(/^#/, '');
             const oPo = String(o?.purchaseOrderNo || o?.poNumber || '').trim().toLowerCase().replace(/^#/, '');
-            return (oId === normOrderId || (oPo && oPo === normOrderId)) ? updatedOrder : o;
+            return (oId === normOrderId || (oPo && oPo === normOrderId)) ? canonicalUpdatedOrder : o;
           });
         }
-        return [updatedOrder, ...prev];
+        return [canonicalUpdatedOrder, ...prev];
       });
-      
-      // 2. Update localStorage IMMEDIATELY
+
+      // 2. Update localStorage IMMEDIATELY with the reconciled order
       const saved = JSON.parse(localStorage.getItem('placed_orders') || '[]');
       let matched = false;
       const updatedSaved = saved.map((o: any) => {
@@ -2726,18 +2780,23 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         const oPo = String(o?.purchaseOrderNo || o?.poNumber || '').trim().toLowerCase().replace(/^#/, '');
         if (oId === normOrderId || (oPo && oPo === normOrderId)) {
           matched = true;
-          return updatedOrder;
+          return canonicalUpdatedOrder;
         }
         return o;
       });
       if (!matched) {
-        updatedSaved.unshift(updatedOrder);
+        updatedSaved.unshift(canonicalUpdatedOrder);
       }
       localStorage.setItem('placed_orders', JSON.stringify(updatedSaved));
 
-      // 3. Ensure local Arrival Entry logs and sheets are updated FIRST with calculated L.H and sub-order bill numbers
-      await autoCreateArrivalEntryForIncomingLog(orderId, updatedOrder, customQtys, customRates, billMapToUse, lhRateToUse, targetSubId).catch(err => {
+      // 3. Ensure local Arrival Entry logs and sheets are updated with calculated L.H and sub-order bill numbers
+      await autoCreateArrivalEntryForIncomingLog(orderId, canonicalUpdatedOrder, customQtys, customRates, billMapToUse, lhRateToUse, resolvedTargetSubId).catch(err => {
         console.error("Arrival Registry automatic auto-creation error:", err);
+      });
+
+      // 4. Sync ledger entries in background
+      markLedgerEntriesAsArrived(orderId, canonicalUpdatedOrder, customQtys, customRates, resolvedTargetSubId).catch(err => {
+        console.error("Ledger automatic arrival sync error:", err);
       });
 
       // Invalidate operational orders cache and notify ledger views
@@ -2746,18 +2805,6 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
 
       setToastMessage(targetSubId ? "Arrival Entry recorded for sub-order!" : "Order marked as Arrived!");
       setTimeout(() => setToastMessage(null), 4000);
-
-      // 4. Fire-and-forget background cloud updates
-      (async () => {
-        try {
-          await setCollectionDoc('placed_orders', orderId, updatedOrder);
-          await markLedgerEntriesAsArrived(orderId, updatedOrder, customQtys, customRates, targetSubId).catch(err => {
-            console.error("Ledger automatic arrival sync error:", err);
-          });
-        } catch (err) {
-          console.error("Background arrival cloud sync failed:", err);
-        }
-      })();
     } catch (err) {
       console.error("Failed to mark order as arrived:", err);
     }
@@ -2772,67 +2819,58 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     e.stopPropagation();
     try {
       const orderId = order.id;
-      const subId = sub.id || sub.supplierSubOrderNo || `sub-${sIdx}`;
+      const stableKey = getSubOrderStableKey(sub) || sub.id || sub.supplierSubOrderNo;
       const subParty = sub.buyer || 'Sub-Order';
       const subBill = (sub.actualSupplierBillNo || sub.billNo || '').trim();
 
-      // 1. Update sub-order inside originalOrders
-      const updatedOriginalOrders = (order.originalOrders || []).map((s: any, idx: number) => {
-        const thisSubId = s.id || s.supplierSubOrderNo || `sub-${idx}`;
-        const isMatch = thisSubId === subId || 
-                        s.id === sub.id || 
-                        (s.supplierSubOrderNo && sub.supplierSubOrderNo && s.supplierSubOrderNo === sub.supplierSubOrderNo) || 
-                        idx === sIdx;
-        if (isMatch) {
-          const { actualSupplierBillNo, billNo, arrivedAt, arrivedQty, settledRate, lh, lhPerQtl, lhAccepted, ...rest } = s;
-          return {
-            ...rest,
-            isArrived: false,
-            status: 'Approved'
-          };
-        }
-        return s;
-      });
-
-      // 2. Re-calculate order-level status and progress
-      const remainingArrivedCount = updatedOriginalOrders.filter((s: any) => s.isArrived === true || s.status === 'Arrived').length;
-      const totalCount = updatedOriginalOrders.length;
-      const isFullyArrived = totalCount > 0 && remainingArrivedCount === totalCount;
-      const calculatedProgress = remainingArrivedCount === 0 ? 50 : Math.round((remainingArrivedCount / totalCount) * 100);
-
-      // Remaining bill numbers map
-      const remainingBills: {[k: string]: string} = { ...(order.supplierBillNos || {}) };
-      delete remainingBills[subId];
-      if (sub.id) delete remainingBills[sub.id];
-      if (sub.supplierSubOrderNo) delete remainingBills[sub.supplierSubOrderNo];
-      delete remainingBills[`sub-${sIdx}`];
-
-      const updatedOrder = {
-        ...order,
-        status: isFullyArrived ? 'Arrived' : (remainingArrivedCount > 0 ? 'In Transit' : 'Approved'),
-        progress: calculatedProgress,
-        supplierBillNos: remainingBills,
-        originalOrders: updatedOriginalOrders
+      const revertOpts = {
+        subOrderId: sub.id || stableKey,
+        supplierSubOrderNo: sub.supplierSubOrderNo,
+        subOrderNo: sub.subOrderNo,
+        compositeKey: getSubOrderCompositeKey(sub),
+        billNo: subBill,
+        partyName: subParty
       };
 
+      const localOutcome = applySubOrderArrivalRevert(order, revertOpts);
+      if (localOutcome.shouldAbort || !localOutcome.data) {
+        setToastMessage(localOutcome.abortReason || 'Cannot uniquely identify sub-order to revert.');
+        setTimeout(() => setToastMessage(null), 4000);
+        return;
+      }
+
+      let canonicalUpdatedOrder = localOutcome.data;
+      try {
+        const txnRes = await runPlacedOrderTransaction(orderId, (currentDoc) => {
+          return applySubOrderArrivalRevert(currentDoc, revertOpts);
+        });
+        if (txnRes?.aborted) {
+          setToastMessage(txnRes.abortReason || 'Revert aborted to prevent modifying wrong sub-order.');
+          setTimeout(() => setToastMessage(null), 4000);
+          return;
+        }
+        if (txnRes?.data) {
+          canonicalUpdatedOrder = txnRes.data;
+        } else if (txnRes === null) {
+          await setCollectionDoc('placed_orders', orderId, canonicalUpdatedOrder).catch(() => {});
+        }
+      } catch (err) {
+        console.error("Cloud revert placed_order transaction error:", err);
+      }
+
       // 3. Update React state immediately
-      setCurrentPlacedOrders(prev => prev.map(o => o.id === orderId ? updatedOrder : o));
+      setCurrentPlacedOrders(prev => prev.map(o => o.id === orderId ? canonicalUpdatedOrder : o));
 
       // 4. Update localStorage
       const saved = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-      const updatedSaved = saved.map((o: any) => o.id === orderId ? updatedOrder : o);
+      const updatedSaved = saved.map((o: any) => o.id === orderId ? canonicalUpdatedOrder : o);
       localStorage.setItem('placed_orders', JSON.stringify(updatedSaved));
 
       // 5. Remove the arrival row from sheets and Firestore
-      await removeArrivalEntryForSubOrder(orderId, subId, subBill, subParty);
+      await removeArrivalEntryForSubOrder(orderId, stableKey || sub.id, subBill, subParty);
 
       // Invalidate operational orders cache and notify ledger views
       invalidateOperationalOrdersCache();
-
-      // 6. Dual-write to Firestore
-      setCollectionDoc('placed_orders', orderId, updatedOrder).catch(err => {
-        console.error("Cloud revert placed_order error:", err);
-      });
 
       // 7. Dispatch storage and show toast
       window.dispatchEvent(new Event('storage'));
@@ -2862,15 +2900,42 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     setVehicleLhAccepted(true);
 
     if (order.originalOrders && order.originalOrders.length > 0) {
+      const targetIdx = targetSubId
+        ? resolveUniqueSubOrderIndex(order.originalOrders, targetSubId).index
+        : -1;
+
+      // Track ID frequencies so duplicate IDs do not silently overwrite sibling form fields
+      const idCounts = new Map<string, number>();
+      order.originalOrders.forEach((s: any) => {
+        [getSubOrderStableKey(s), s?.id, s?.supplierSubOrderNo, s?.subOrderNo, s?.buyerRequestNo, s?.orderNo]
+          .filter(Boolean)
+          .forEach((k: string) => {
+            idCounts.set(k, (idCounts.get(k) || 0) + 1);
+          });
+      });
+
       order.originalOrders.forEach((sub: any, sIdx: number) => {
-        const subId = sub.id || sub.supplierSubOrderNo || `sub-${sIdx}`;
+        const subId = getSubOrderStableKey(sub) || sub.id || sub.supplierSubOrderNo || getSubOrderCompositeKey(sub);
         const alreadyArrived = Boolean(sub.isArrived === true || sub.status === 'Arrived');
         const q = parseFloat(sub.arrivedQty || sub.qty) || parseFloat(sub.totalQty) || 0;
-        const r = parseFloat(sub.settledRate || sub.rate) || 4200;
-        const b = (sub.actualSupplierBillNo || sub.billNo || '').trim();
+        const r = parseFloat(sub.settledRate || sub.rate) || parseFloat(order.rate) || 4200;
+        const mappedBill = (order.supplierBillNos && (
+          (subId && order.supplierBillNos[subId]) ||
+          (sub.id && order.supplierBillNos[sub.id]) ||
+          (sub.supplierSubOrderNo && order.supplierBillNos[sub.supplierSubOrderNo])
+        )) || '';
+        const b = String(sub.actualSupplierBillNo || sub.billNo || mappedBill || '').trim();
 
-        const keys = Array.from(new Set([subId, sub.id, sub.supplierSubOrderNo, `sub-${sIdx}`, sub.buyer])).filter(Boolean) as string[];
-        const isMatchedTarget = Boolean(targetSubId && keys.some(k => String(k).trim().toLowerCase() === String(targetSubId).trim().toLowerCase()));
+        const isMatchedTarget = Boolean(targetSubId && targetIdx === sIdx);
+
+        // NEVER key by sub.buyer or positional sub-${sIdx} when unique identifiers exist
+        const keys = Array.from(new Set(
+          [subId, sub.id, sub.supplierSubOrderNo, sub.subOrderNo, sub.buyerRequestNo, sub.orderNo]
+            .filter((k): k is string => Boolean(k) && (idCounts.get(k) || 0) === 1)
+        ));
+        if (keys.length === 0 && subId) {
+          keys.push(subId);
+        }
 
         keys.forEach(k => {
           qtyMap[k] = q;
@@ -3521,10 +3586,8 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
             </div>
           ) : (
             filteredPlacedOrders.map((order: any, idx: number) => {
-              const calculatedAmt = order.originalOrders && order.originalOrders.length > 0 
-                ? order.originalOrders.reduce((sum: number, sub: any) => sum + ((parseFloat(sub.qty) || 0) * (parseFloat(sub.rate) || 4200)), 0)
-                : null;
-              const displayTotalStr = calculatedAmt !== null ? `₹ ${formatINR(calculatedAmt)}` : (typeof order.total === 'number' ? `₹ ${formatINR(order.total)}` : order.total);
+              const calculatedAmt = calculateGroupedPoTotalAmount(order);
+              const displayTotalStr = calculatedAmt > 0 ? `₹ ${formatINR(calculatedAmt)}` : (typeof order.total === 'number' ? `₹ ${formatINR(order.total)}` : (order.total || '₹ 0'));
 
               return (
                 <motion.div 
@@ -4188,7 +4251,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                           <>
                             {displaySubOrders.map((sub: any, sIdx: number) => {
                               const subQty = parseFloat(sub.qty) || parseFloat(sub.totalQty) || 0;
-                              const subRate = parseFloat(sub.rate) || 4200;
+                              const subRate = parseFloat(sub.rate) || parseFloat(order.rate) || 4200;
                               const subAmount = subQty * subRate;
                               const subProduct = sub.product || sub.items?.replace(/\(\d+.*$/, '').trim() || "1121 Sella Rice";
                               const subBrand = sub.brand || sub.product || sub.items?.replace(/\(\d+.*$/, '').trim() || order.brand || order.product || "Standard Rice";
@@ -4339,7 +4402,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                                             ) : (
                                               <button
                                                 type="button"
-                                                onClick={(e) => handleOpenArrivalConfirm(order, e, sub.id || sub.supplierSubOrderNo || `sub-${sIdx}`)}
+                                                onClick={(e) => handleOpenArrivalConfirm(order, e, getSubOrderStableKey(sub) || sub.id || sub.supplierSubOrderNo || getSubOrderCompositeKey(sub))}
                                                 className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all shadow-xs cursor-pointer hover:shadow"
                                                 title="Record Arrival Entry for this specific sub-order (arriving separately)"
                                               >
@@ -4498,10 +4561,8 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           const rawSupplierName = poOrder.supplier || (poOrder.originalOrders && poOrder.originalOrders[0]?.supplier) || poOrder.origin;
           const supplierName = sanitizeSupplierName(rawSupplierName, 'DIRECT MILL');
 
-          const poOrderCalculatedAmt = poOrder.originalOrders && poOrder.originalOrders.length > 0
-            ? poOrder.originalOrders.reduce((sum: number, sub: any) => sum + ((parseFloat(sub.qty) || 0) * (parseFloat(sub.rate) || 4200)), 0)
-            : null;
-          const poOrderDisplayTotal = poOrderCalculatedAmt !== null ? `₹ ${formatINR(poOrderCalculatedAmt)}` : (typeof poOrder.total === 'number' ? `₹ ${formatINR(poOrder.total)}` : poOrder.total);
+          const poOrderCalculatedAmt = calculateGroupedPoTotalAmount(poOrder);
+          const poOrderDisplayTotal = poOrderCalculatedAmt > 0 ? `₹ ${formatINR(poOrderCalculatedAmt)}` : (typeof poOrder.total === 'number' ? `₹ ${formatINR(poOrder.total)}` : (poOrder.total || '₹ 0'));
 
           const subOrders = poOrder.originalOrders && poOrder.originalOrders.length > 0
             ? poOrder.originalOrders
@@ -5103,19 +5164,18 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                   {/* Whole Vehicle L.H Section (Applied to entire order/truck or sub-order portion) */}
                   {(() => {
                     const isTargetingSub = Boolean(arrivalTargetSubId);
-                    const targetSub = isTargetingSub && arrivalConfirmOrder.originalOrders 
-                      ? arrivalConfirmOrder.originalOrders.find((s: any, idx: number) => {
-                          const sid = s.id || s.supplierSubOrderNo || `sub-${idx}`;
-                          return sid === arrivalTargetSubId || s.id === arrivalTargetSubId || s.supplierSubOrderNo === arrivalTargetSubId || `sub-${idx}` === arrivalTargetSubId || s.buyer === arrivalTargetSubId;
-                        })
-                      : null;
+                    const targetSubIdx = isTargetingSub && arrivalConfirmOrder.originalOrders
+                      ? resolveUniqueSubOrderIndex(arrivalConfirmOrder.originalOrders, arrivalTargetSubId!).index
+                      : -1;
+                    const targetSub = targetSubIdx !== -1 ? arrivalConfirmOrder.originalOrders[targetSubIdx] : null;
+                    const targetSubKey = targetSub ? (getSubOrderStableKey(targetSub) || targetSub.id || targetSub.supplierSubOrderNo || getSubOrderCompositeKey(targetSub)) : '';
                     const isBatch = arrivalConfirmOrder.originalOrders && arrivalConfirmOrder.originalOrders.length > 0;
                     const totalVehicleArrivedQty = isTargetingSub && targetSub
-                      ? (arrivalQuantities[arrivalTargetSubId!] !== undefined ? arrivalQuantities[arrivalTargetSubId!] : (parseFloat(targetSub.qty) || parseFloat(targetSub.totalQty) || 0))
+                      ? (arrivalQuantities[targetSubKey] ?? arrivalQuantities[arrivalTargetSubId!] ?? (parseFloat(targetSub.qty) || parseFloat(targetSub.totalQty) || 0))
                       : (isBatch
-                          ? arrivalConfirmOrder.originalOrders.reduce((sum: number, sub: any, sIdx: number) => {
-                              const subId = sub.id || `sub-${sIdx}`;
-                              const q = arrivalQuantities[subId] !== undefined ? arrivalQuantities[subId] : (parseFloat(sub.qty) || parseFloat(sub.totalQty) || 0);
+                          ? arrivalConfirmOrder.originalOrders.reduce((sum: number, sub: any) => {
+                              const subId = getSubOrderStableKey(sub) || sub.id || sub.supplierSubOrderNo || getSubOrderCompositeKey(sub);
+                              const q = arrivalQuantities[subId] ?? (sub.id ? arrivalQuantities[sub.id] : undefined) ?? (parseFloat(sub.qty) || parseFloat(sub.totalQty) || 0);
                               return sum + q;
                             }, 0)
                           : (arrivalQuantities[arrivalConfirmOrder.id] !== undefined 
@@ -5193,14 +5253,12 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                   <div className="space-y-4">
                     {(() => {
                       const isTargetingSub = Boolean(arrivalTargetSubId);
+                      const resolvedTargetIdx = isTargetingSub && arrivalConfirmOrder.originalOrders
+                        ? resolveUniqueSubOrderIndex(arrivalConfirmOrder.originalOrders, arrivalTargetSubId!).index
+                        : -1;
                       const subOrdersToRender = (arrivalConfirmOrder.originalOrders && arrivalConfirmOrder.originalOrders.length > 0)
                         ? (isTargetingSub 
-                            ? arrivalConfirmOrder.originalOrders.filter((sub: any, sIdx: number) => {
-                                const origIdx = arrivalConfirmOrder.originalOrders.indexOf(sub);
-                                const subId = sub.id || sub.supplierSubOrderNo || (origIdx !== -1 ? `sub-${origIdx}` : `sub-${sIdx}`);
-                                const keys = [subId, sub.id, sub.supplierSubOrderNo, `sub-${origIdx !== -1 ? origIdx : sIdx}`, sub.buyer].filter(Boolean).map(x => String(x).trim().toLowerCase());
-                                return keys.includes(String(arrivalTargetSubId).trim().toLowerCase());
-                              })
+                            ? (resolvedTargetIdx !== -1 ? [arrivalConfirmOrder.originalOrders[resolvedTargetIdx]] : [])
                             : arrivalConfirmOrder.originalOrders)
                         : [];
 
@@ -5208,32 +5266,40 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                         return subOrdersToRender.map((sub: any, renderIdx: number) => {
                           const origIdx = arrivalConfirmOrder.originalOrders.indexOf(sub);
                           const sIdx = origIdx !== -1 ? origIdx : renderIdx;
-                          const subId = sub.id || sub.supplierSubOrderNo || `sub-${sIdx}`;
+                          const subId = getSubOrderStableKey(sub) || sub.id || sub.supplierSubOrderNo || getSubOrderCompositeKey(sub);
                           const origQty = parseFloat(sub.qty) || parseFloat(sub.totalQty) || 0;
-                          const origRate = parseFloat(sub.rate) || 4200;
+                          const origRate = parseFloat(sub.rate) || parseFloat(arrivalConfirmOrder.rate) || 4200;
                           const subProduct = sub.product || "Premium Rice";
-                          const currentQty = (arrivalQuantities[subId] !== undefined || (sub.id && arrivalQuantities[sub.id] !== undefined) || (sub.supplierSubOrderNo && arrivalQuantities[sub.supplierSubOrderNo] !== undefined) || arrivalQuantities[`sub-${sIdx}`] !== undefined)
-                            ? (arrivalQuantities[subId] ?? arrivalQuantities[sub.id] ?? arrivalQuantities[sub.supplierSubOrderNo] ?? arrivalQuantities[`sub-${sIdx}`])
-                            : origQty;
-                          const currentRate = (arrivalRates[subId] !== undefined || (sub.id && arrivalRates[sub.id] !== undefined) || (sub.supplierSubOrderNo && arrivalRates[sub.supplierSubOrderNo] !== undefined) || arrivalRates[`sub-${sIdx}`] !== undefined)
-                            ? (arrivalRates[subId] ?? arrivalRates[sub.id] ?? arrivalRates[sub.supplierSubOrderNo] ?? arrivalRates[`sub-${sIdx}`])
-                            : origRate;
+                          const currentQty = arrivalQuantities[subId]
+                            ?? (sub.id ? arrivalQuantities[sub.id] : undefined)
+                            ?? (sub.supplierSubOrderNo ? arrivalQuantities[sub.supplierSubOrderNo] : undefined)
+                            ?? origQty;
+                          const currentRate = arrivalRates[subId]
+                            ?? (sub.id ? arrivalRates[sub.id] : undefined)
+                            ?? (sub.supplierSubOrderNo ? arrivalRates[sub.supplierSubOrderNo] : undefined)
+                            ?? origRate;
                           const lhRateNum = parseFloat(vehicleLhRate) || 0;
                           const subGross = Math.round(currentQty * currentRate);
                           const subTotalLh = Math.round(currentQty * lhRateNum);
                           const subNetAmt = Math.max(0, subGross - subTotalLh);
-                          const subBillNo = (arrivalSupplierBillNos[subId] !== undefined || (sub.id && arrivalSupplierBillNos[sub.id] !== undefined) || (sub.supplierSubOrderNo && arrivalSupplierBillNos[sub.supplierSubOrderNo] !== undefined) || arrivalSupplierBillNos[`sub-${sIdx}`] !== undefined)
-                            ? (arrivalSupplierBillNos[subId] ?? arrivalSupplierBillNos[sub.id] ?? arrivalSupplierBillNos[sub.supplierSubOrderNo] ?? arrivalSupplierBillNos[`sub-${sIdx}`])
-                            : '';
+                          const subBillNo = arrivalSupplierBillNos[subId]
+                            ?? (sub.id ? arrivalSupplierBillNos[sub.id] : undefined)
+                            ?? (sub.supplierSubOrderNo ? arrivalSupplierBillNos[sub.supplierSubOrderNo] : undefined)
+                            ?? '';
 
                           const subSupplier = sub.supplier || arrivalConfirmOrder.supplier || "Supplier";
                           const subOrderNo = sub.supplierSubOrderNo || resolveSubOrderNumber(sub, sIdx, subSupplier);
                           const isAlreadyArrived = Boolean(sub.isArrived === true || sub.status === 'Arrived');
-                          const isIncluded = isTargetingSub || Boolean(arrivalIncludedSubIds[subId] ?? arrivalIncludedSubIds[sub.id] ?? arrivalIncludedSubIds[sub.supplierSubOrderNo] ?? arrivalIncludedSubIds[`sub-${sIdx}`] ?? !isAlreadyArrived);
+                          const isIncluded = isTargetingSub || Boolean(
+                            arrivalIncludedSubIds[subId]
+                            ?? (sub.id ? arrivalIncludedSubIds[sub.id] : undefined)
+                            ?? (sub.supplierSubOrderNo ? arrivalIncludedSubIds[sub.supplierSubOrderNo] : undefined)
+                            ?? !isAlreadyArrived
+                          );
 
                           return (
                             <div 
-                              key={subId} 
+                              key={`${subId}-${sIdx}`} 
                               className={cn(
                                 "p-4 rounded-xl border transition-all space-y-3 shadow-2xs",
                                 isIncluded 
@@ -5276,8 +5342,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                                             ...prev, 
                                             [subId]: val,
                                             ...(sub.id ? { [sub.id]: val } : {}),
-                                            ...(sub.supplierSubOrderNo ? { [sub.supplierSubOrderNo]: val } : {}),
-                                            [`sub-${sIdx}`]: val
+                                            ...(sub.supplierSubOrderNo ? { [sub.supplierSubOrderNo]: val } : {})
                                           }));
                                         }}
                                         className="w-3.5 h-3.5 text-emerald-600 rounded border-outline-variant focus:ring-emerald-500 cursor-pointer"
@@ -5314,8 +5379,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                                         ...prev, 
                                         [subId]: finalVal,
                                         ...(sub.id ? { [sub.id]: finalVal } : {}),
-                                        ...(sub.supplierSubOrderNo ? { [sub.supplierSubOrderNo]: finalVal } : {}),
-                                        [`sub-${sIdx}`]: finalVal
+                                        ...(sub.supplierSubOrderNo ? { [sub.supplierSubOrderNo]: finalVal } : {})
                                       }));
                                     }}
                                     className="w-full px-3 py-2 bg-surface border border-outline-variant rounded-lg text-xs font-mono font-bold outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/10 text-on-surface"
@@ -5344,8 +5408,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                                         ...prev, 
                                         [subId]: finalVal,
                                         ...(sub.id ? { [sub.id]: finalVal } : {}),
-                                        ...(sub.supplierSubOrderNo ? { [sub.supplierSubOrderNo]: finalVal } : {}),
-                                        [`sub-${sIdx}`]: finalVal
+                                        ...(sub.supplierSubOrderNo ? { [sub.supplierSubOrderNo]: finalVal } : {})
                                       }));
                                     }}
                                     className="w-full px-3 py-2 bg-surface border border-outline-variant rounded-lg text-xs font-mono font-bold outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/10 text-on-surface"
@@ -5365,12 +5428,11 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                                           const firstBill = arrivalSupplierBillNos[subId] || '';
                                           if (!firstBill.trim()) return;
                                           const updated: {[k: string]: string} = {};
-                                          arrivalConfirmOrder.originalOrders.forEach((so: any, idx: number) => {
-                                            const id = so.id || so.supplierSubOrderNo || `sub-${idx}`;
-                                            updated[id] = firstBill;
+                                          arrivalConfirmOrder.originalOrders.forEach((so: any) => {
+                                            const id = getSubOrderStableKey(so) || so.id || so.supplierSubOrderNo;
+                                            if (id) updated[id] = firstBill;
                                             if (so.id) updated[so.id] = firstBill;
                                             if (so.supplierSubOrderNo) updated[so.supplierSubOrderNo] = firstBill;
-                                            updated[`sub-${idx}`] = firstBill;
                                           });
                                           setArrivalSupplierBillNos(prev => ({ ...prev, ...updated }));
                                         }}
@@ -5383,15 +5445,14 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                                   </div>
                                   <input 
                                     type="text"
-                                    value={arrivalSupplierBillNos[subId] !== undefined ? arrivalSupplierBillNos[subId] : ''}
+                                    value={subBillNo}
                                     onChange={(e) => {
                                       const val = e.target.value;
                                       setArrivalSupplierBillNos(prev => ({ 
                                         ...prev, 
                                         [subId]: val,
                                         ...(sub.id ? { [sub.id]: val } : {}),
-                                        ...(sub.supplierSubOrderNo ? { [sub.supplierSubOrderNo]: val } : {}),
-                                        [`sub-${sIdx}`]: val
+                                        ...(sub.supplierSubOrderNo ? { [sub.supplierSubOrderNo]: val } : {})
                                       }));
                                     }}
                                     placeholder="e.g. BIL-9842 (or blank)"

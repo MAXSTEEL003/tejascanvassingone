@@ -7,6 +7,7 @@ import {
   setDoc,
   collection,
   getDocs,
+  runTransaction,
 } from "firebase/firestore";
 import firebaseConfig from "./firebaseAppletConfig.js";
 import {
@@ -218,12 +219,14 @@ export async function processSupplierUpdateWebhook(
     const loadedQuantity = parseFloat(eventPayload.loadingQuantity) || 0;
     const loadingDate = String(eventPayload.loadingDate || nowIso.split("T")[0]).trim();
     const subOrderNo = String(eventPayload.subOrderNo || "").trim();
+    const buyerName = String(eventPayload.buyerName || eventPayload.customerName || "").trim() || undefined;
 
     updateRecord = {
       id: updateId,
       type: "TRUCK_LOADED",
       poNumber,
       subOrderNo,
+      buyerName,
       vehicleNumber,
       driverPhone,
       weighbridgeSlip,
@@ -267,24 +270,26 @@ export async function processSupplierUpdateWebhook(
   // 3. Persist update in Memory/Disk store
   addMillerUpdate(updateRecord);
 
-  // 4. Persist update in Firestore collection 'miller_updates'
-  try {
-    await withTimeout(
-      setDoc(doc(db, "miller_updates", updateRecord.id), updateRecord, { merge: true }),
-      1200
-    );
-  } catch (fsErr: any) {
-    console.warn(`[Supplier Webhook] Non-critical error saving to firestore miller_updates:`, fsErr?.message || fsErr);
-  }
+  // 4. Persist update in Firestore collection 'miller_updates' (skip during automated tests)
+  if (process.env.NODE_ENV !== "test") {
+    try {
+      await withTimeout(
+        setDoc(doc(db, "miller_updates", updateRecord.id), updateRecord, { merge: true }),
+        1200
+      );
+    } catch (fsErr: any) {
+      console.warn(`[Supplier Webhook] Non-critical error saving to firestore miller_updates:`, fsErr?.message || fsErr);
+    }
 
-  // 5. Update corresponding order in 'placed_orders'
-  try {
-    await withTimeout(
-      updatePlacedOrderFromWebhook(poNumber, updateRecord, eventPayload),
-      1500
-    );
-  } catch (poErr: any) {
-    console.warn(`[Supplier Webhook] Non-critical error updating placed_orders document ${poNumber}:`, poErr?.message || poErr);
+    // 5. Update corresponding order in 'placed_orders'
+    try {
+      await withTimeout(
+        updatePlacedOrderFromWebhook(poNumber, updateRecord, eventPayload),
+        2500
+      );
+    } catch (poErr: any) {
+      console.warn(`[Supplier Webhook] Non-critical error updating placed_orders document ${poNumber}:`, poErr?.message || poErr);
+    }
   }
 
   return {
@@ -297,26 +302,266 @@ export async function processSupplierUpdateWebhook(
 }
 
 /**
- * Updates the Firestore placed_orders document to reflect mill bills, lorry dispatches, or acceptances
+ * Computes transaction-safe patch fields for an existing placed_orders document.
+ * Strictly rejects ambiguous or unmatched sub-order webhooks on grouped POs
+ * so buyer-specific bill/loading data never leaks onto wrong sub-orders or root maps.
+ */
+export function buildWebhookPlacedOrderPatch(
+  orderData: any,
+  updateRecord: MillerUpdateRecord
+): Record<string, any> | null {
+  if (!orderData || typeof orderData !== "object") return null;
+
+  const patchFields: Record<string, any> = {};
+  const existingSubs: any[] = Array.isArray(orderData.originalOrders)
+    ? orderData.originalOrders.map((s: any) => (s ? { ...s } : s))
+    : [];
+
+  const findSubMatches = (subOrderNo?: string, buyerName?: string): number[] => {
+    if (existingSubs.length === 0) return [];
+    const normSub = String(subOrderNo || "").trim().toLowerCase();
+    const normBuyer = String(buyerName || "").trim().toLowerCase();
+
+    if (normSub) {
+      const idMatches: number[] = [];
+      existingSubs.forEach((sub: any, idx: number) => {
+        if (!sub) return;
+        const resolvedNo = resolveSubOrderNumber(sub, idx, orderData.supplier);
+        const candidates = [
+          resolvedNo,
+          sub.supplierSubOrderNo,
+          sub.subOrderNo,
+          sub.id,
+          sub.orderNo,
+          sub.buyerRequestNo,
+        ]
+          .filter(Boolean)
+          .map((v) => String(v).trim().toLowerCase());
+        if (candidates.includes(normSub)) {
+          idMatches.push(idx);
+        }
+      });
+      return idMatches;
+    }
+
+    if (!normSub && normBuyer) {
+      const buyerMatches: number[] = [];
+      existingSubs.forEach((sub: any, idx: number) => {
+        if (sub && String(sub.buyer || "").trim().toLowerCase() === normBuyer) {
+          buyerMatches.push(idx);
+        }
+      });
+      return buyerMatches;
+    }
+    return [];
+  };
+
+  if (updateRecord.type === "BILL_UPLOADED") {
+    const billNo = updateRecord.billNo;
+    const billUrl = updateRecord.billUrl;
+    const subOrderNo = updateRecord.subOrderNo;
+    const buyerName = updateRecord.buyerName;
+
+    if (existingSubs.length > 0) {
+      const matchedIndices = findSubMatches(subOrderNo, buyerName);
+      if (matchedIndices.length !== 1) {
+        console.warn(
+          `[Supplier Webhook] Rejecting BILL_UPLOADED for ${updateRecord.poNumber}: sub-order target (${subOrderNo || buyerName || "none"}) matched ${matchedIndices.length} entries.`
+        );
+        return null;
+      }
+
+      const targetIdx = matchedIndices[0];
+      const targetSub = existingSubs[targetIdx];
+
+      const mergedBillNos = { ...(orderData.supplierBillNos || {}) };
+      const mergedBillPhotos = { ...(orderData.supplierBillPhotos || {}) };
+      const uniqueTargetKeys = Array.from(
+        new Set(
+          [
+            subOrderNo,
+            targetSub?.id,
+            targetSub?.supplierSubOrderNo,
+            targetSub?.subOrderNo,
+            targetSub?.buyerRequestNo,
+          ].filter(Boolean)
+        )
+      ) as string[];
+
+      uniqueTargetKeys.forEach((k) => {
+        if (billNo) mergedBillNos[k] = billNo;
+        if (billUrl) mergedBillPhotos[k] = billUrl;
+      });
+      if (billNo) patchFields.supplierBillNos = mergedBillNos;
+      if (billUrl) patchFields.supplierBillPhotos = mergedBillPhotos;
+
+      patchFields.originalOrders = existingSubs.map((sub: any, idx: number) => {
+        if (idx !== targetIdx) return sub;
+        return {
+          ...sub,
+          billNo: billNo || sub.billNo,
+          actualSupplierBillNo: billNo || sub.actualSupplierBillNo,
+          billUrl: billUrl || sub.billUrl,
+          billPhotoUrl: billUrl || sub.billPhotoUrl,
+          status: sub.isArrived || sub.status === "Arrived" ? sub.status : "Billed",
+          billedAt: new Date().toISOString(),
+        };
+      });
+
+      // Only mirror bill fields onto root PO when it is a single-buyer order
+      if (existingSubs.length === 1) {
+        if (billNo) {
+          patchFields.billNo = billNo;
+          patchFields.actualSupplierBillNo = billNo;
+        }
+        if (billUrl) {
+          patchFields.billUrl = billUrl;
+          patchFields.billPhotoUrl = billUrl;
+          patchFields.billPhoto = billUrl;
+        }
+      }
+    } else {
+      if (billNo) {
+        patchFields.billNo = billNo;
+        patchFields.actualSupplierBillNo = billNo;
+      }
+      if (billUrl) {
+        patchFields.billUrl = billUrl;
+        patchFields.billPhotoUrl = billUrl;
+        patchFields.billPhoto = billUrl;
+      }
+      if (subOrderNo) {
+        if (billNo) {
+          patchFields.supplierBillNos = {
+            ...(orderData.supplierBillNos || {}),
+            [subOrderNo]: billNo,
+          };
+        }
+        if (billUrl) {
+          patchFields.supplierBillPhotos = {
+            ...(orderData.supplierBillPhotos || {}),
+            [subOrderNo]: billUrl,
+          };
+        }
+      }
+    }
+  } else if (updateRecord.type === "TRUCK_LOADED") {
+    const vNo = updateRecord.vehicleNumber;
+    const phone = updateRecord.driverPhone;
+    const slip = updateRecord.weighbridgeSlip;
+
+    if (existingSubs.length > 0) {
+      const matchedIndices = findSubMatches(updateRecord.subOrderNo, updateRecord.buyerName);
+      if (matchedIndices.length !== 1) {
+        console.warn(
+          `[Supplier Webhook] Rejecting TRUCK_LOADED for ${updateRecord.poNumber}: sub-order target (${updateRecord.subOrderNo || updateRecord.buyerName || "none"}) matched ${matchedIndices.length} entries.`
+        );
+        return null;
+      }
+
+      const targetIdx = matchedIndices[0];
+      patchFields.originalOrders = existingSubs.map((sub: any, idx: number) => {
+        if (idx !== targetIdx) return sub;
+        return {
+          ...sub,
+          vehicleNumber: vNo || sub.vehicleNumber,
+          truckNo: vNo || sub.truckNo,
+          driverPhone: phone || sub.driverPhone,
+          weighbridgeSlip: slip || sub.weighbridgeSlip,
+          loadedQuantity: updateRecord.loadedQuantity || sub.loadedQuantity,
+          loadingDate: updateRecord.loadingDate || sub.loadingDate,
+          status: sub.isArrived || sub.status === "Arrived" ? sub.status : "Loaded",
+        };
+      });
+
+      if (existingSubs.length === 1) {
+        if (vNo) {
+          patchFields.vehicleNumber = vNo;
+          patchFields.truckNo = vNo;
+          patchFields.vehicleNo = vNo;
+          patchFields.lorryNo = vNo;
+        }
+        if (phone) patchFields.driverPhone = phone;
+        if (slip) patchFields.weighbridgeSlip = slip;
+        if (updateRecord.loadedQuantity) patchFields.loadedQuantity = updateRecord.loadedQuantity;
+        if (updateRecord.loadingDate) patchFields.loadingDate = updateRecord.loadingDate;
+      }
+      if (
+        orderData.status !== "Arrived" &&
+        orderData.status !== "Partial Arrival" &&
+        orderData.status !== "Partially Arrived" &&
+        orderData.status !== "Delivered"
+      ) {
+        patchFields.status = existingSubs.length === 1 ? "Loaded" : orderData.status || "Accepted";
+      }
+      patchFields.dispatchedAt = new Date().toISOString();
+    } else {
+      if (vNo) {
+        patchFields.vehicleNumber = vNo;
+        patchFields.truckNo = vNo;
+        patchFields.vehicleNo = vNo;
+        patchFields.lorryNo = vNo;
+      }
+      if (phone) patchFields.driverPhone = phone;
+      if (slip) patchFields.weighbridgeSlip = slip;
+      if (updateRecord.loadedQuantity) patchFields.loadedQuantity = updateRecord.loadedQuantity;
+      if (updateRecord.loadingDate) patchFields.loadingDate = updateRecord.loadingDate;
+      if (orderData.status !== "Arrived") {
+        patchFields.status = "Loaded";
+      }
+      patchFields.dispatchedAt = new Date().toISOString();
+    }
+  } else if (updateRecord.type === "PO_ACCEPTED") {
+    if (
+      orderData.status !== "Arrived" &&
+      orderData.status !== "Loaded" &&
+      orderData.status !== "Partial Arrival" &&
+      orderData.status !== "Partially Arrived"
+    ) {
+      patchFields.status = "Accepted";
+    }
+    patchFields.isAcknowledged = true;
+    patchFields.acknowledgedAt = new Date().toISOString();
+
+    if (existingSubs.length > 0) {
+      patchFields.originalOrders = existingSubs.map((sub: any) => ({
+        ...sub,
+        status:
+          sub.isArrived || sub.status === "Arrived" || sub.status === "Billed" || sub.status === "Loaded"
+            ? sub.status
+            : "Accepted",
+      }));
+    }
+  }
+
+  return Object.keys(patchFields).length > 0 ? patchFields : null;
+}
+
+/**
+ * Updates the Firestore placed_orders document atomically via Firestore transaction
+ * to reflect mill bills, lorry dispatches, or acceptances without ever overwriting
+ * originalOrders with an incomplete stub or modifying sibling buyers.
  */
 async function updatePlacedOrderFromWebhook(
   poNumber: string,
   updateRecord: MillerUpdateRecord,
-  eventPayload: any
+  _eventPayload: any
 ) {
+  if (process.env.NODE_ENV === "test") {
+    return;
+  }
+
   const normPo = poNumber.trim();
   const cleanPo = normPo.replace(/^#/, "");
 
-  let targetDocId = cleanPo;
-  let orderData: any = null;
+  let targetDocId: string | null = null;
 
   // 1. Try finding doc directly by standard IDs
   const idCandidates = [cleanPo, normPo, `#${cleanPo}`];
   for (const cId of idCandidates) {
     try {
-      const snap = await withTimeout(getDoc(doc(db, "placed_orders", cId)), 600);
+      const snap = await withTimeout(getDoc(doc(db, "placed_orders", cId)), 1500);
       if (snap.exists()) {
-        orderData = snap.data();
         targetDocId = snap.id;
         break;
       }
@@ -324,15 +569,14 @@ async function updatePlacedOrderFromWebhook(
   }
 
   // 2. If not found by ID, query collection
-  if (!orderData) {
+  if (!targetDocId) {
     try {
-      const allDocs = await withTimeout(getDocs(collection(db, "placed_orders")), 800);
+      const allDocs = await withTimeout(getDocs(collection(db, "placed_orders")), 1800);
       allDocs.forEach((d) => {
-        if (!orderData) {
+        if (!targetDocId) {
           const data = d.data();
           const p = String(data.poNumber || data.id || d.id || "").replace(/^#/, "");
           if (p.toUpperCase() === cleanPo.toUpperCase()) {
-            orderData = data;
             targetDocId = d.id;
           }
         }
@@ -340,139 +584,25 @@ async function updatePlacedOrderFromWebhook(
     } catch {}
   }
 
-  // 3. If order not yet in placed_orders, create initial stub so it's recorded
-  if (!orderData) {
-    orderData = {
-      id: cleanPo,
-      poNumber: cleanPo,
-      supplier: updateRecord.millerName,
-      date: new Date().toISOString().split("T")[0],
-      status: "Approved",
-      originalOrders: [],
-    };
+  // 3. Never fabricate an empty stub with originalOrders: [] if lookup failed or PO isn't in placed_orders
+  if (!targetDocId) {
+    console.warn(`[Supplier Webhook] Skipping placed_orders update for ${cleanPo}: existing document not found or lookup timed out.`);
+    return;
   }
 
-  // 4. Apply updates based on event type
-  if (updateRecord.type === "BILL_UPLOADED") {
-    const billNo = updateRecord.billNo;
-    const billUrl = updateRecord.billUrl;
-    const subOrderNo = updateRecord.subOrderNo;
-    const buyerName = updateRecord.buyerName;
+  const docRef = doc(db, "placed_orders", targetDocId);
 
-    if (billNo) {
-      orderData.billNo = billNo;
-      orderData.actualSupplierBillNo = billNo;
-    }
-    if (billUrl) {
-      orderData.billUrl = billUrl;
-      orderData.billPhotoUrl = billUrl;
-      orderData.billPhoto = billUrl;
-    }
-
-    orderData.supplierBillNos = orderData.supplierBillNos || {};
-    orderData.supplierBillPhotos = orderData.supplierBillPhotos || {};
-
-    if (subOrderNo) {
-      if (billNo) orderData.supplierBillNos[subOrderNo] = billNo;
-      if (billUrl) orderData.supplierBillPhotos[subOrderNo] = billUrl;
-    }
-
-    // Update constituent sub-order in originalOrders
-    if (Array.isArray(orderData.originalOrders) && orderData.originalOrders.length > 0) {
-      let matched = false;
-      orderData.originalOrders = orderData.originalOrders.map((sub: any, idx: number) => {
-        const subNo = resolveSubOrderNumber(sub, idx, orderData.supplier);
-        const isMatch =
-          (subOrderNo && (subNo === subOrderNo || sub.id === subOrderNo || sub.orderNo === subOrderNo || sub.subOrderNo === subOrderNo)) ||
-          (buyerName && String(sub.buyer || "").trim().toLowerCase() === buyerName.toLowerCase());
-
-        if (isMatch) {
-          matched = true;
-          return {
-            ...sub,
-            billNo: billNo || sub.billNo,
-            actualSupplierBillNo: billNo || sub.actualSupplierBillNo,
-            billUrl: billUrl || sub.billUrl,
-            billPhotoUrl: billUrl || sub.billPhotoUrl,
-            status: "Billed",
-            billedAt: new Date().toISOString(),
-          };
-        }
-        return sub;
-      });
-
-      // If no specific sub-order matched, mark the first one
-      if (!matched && orderData.originalOrders.length > 0) {
-        orderData.originalOrders[0] = {
-          ...orderData.originalOrders[0],
-          billNo: billNo || orderData.originalOrders[0].billNo,
-          actualSupplierBillNo: billNo || orderData.originalOrders[0].actualSupplierBillNo,
-          billUrl: billUrl || orderData.originalOrders[0].billUrl,
-          billPhotoUrl: billUrl || orderData.originalOrders[0].billPhotoUrl,
-          status: "Billed",
-          billedAt: new Date().toISOString(),
-        };
-      }
-    } else {
-      orderData.originalOrders = [
-        {
-          id: subOrderNo || `SUB-${cleanPo}-01`,
-          subOrderNo: subOrderNo || `SUB-${cleanPo}-01`,
-          buyer: buyerName || orderData.buyer || "Consignee",
-          billNo,
-          actualSupplierBillNo: billNo,
-          billUrl,
-          billPhotoUrl: billUrl,
-          status: "Billed",
-          billedAt: new Date().toISOString(),
-        },
-      ];
-    }
-  } else if (updateRecord.type === "TRUCK_LOADED") {
-    const vNo = updateRecord.vehicleNumber;
-    const phone = updateRecord.driverPhone;
-    const slip = updateRecord.weighbridgeSlip;
-
-    if (vNo) {
-      orderData.vehicleNumber = vNo;
-      orderData.truckNo = vNo;
-      orderData.vehicleNo = vNo;
-      orderData.lorryNo = vNo;
-    }
-    if (phone) orderData.driverPhone = phone;
-    if (slip) orderData.weighbridgeSlip = slip;
-    if (updateRecord.loadedQuantity) orderData.loadedQuantity = updateRecord.loadedQuantity;
-    if (updateRecord.loadingDate) orderData.loadingDate = updateRecord.loadingDate;
-
-    orderData.status = "Loaded";
-    orderData.dispatchedAt = new Date().toISOString();
-
-    if (Array.isArray(orderData.originalOrders)) {
-      orderData.originalOrders = orderData.originalOrders.map((sub: any) => ({
-        ...sub,
-        vehicleNumber: vNo || sub.vehicleNumber,
-        truckNo: vNo || sub.truckNo,
-        driverPhone: phone || sub.driverPhone,
-        weighbridgeSlip: slip || sub.weighbridgeSlip,
-        status: "Loaded",
-      }));
-    }
-  } else if (updateRecord.type === "PO_ACCEPTED") {
-    orderData.status = "Accepted";
-    orderData.isAcknowledged = true;
-    orderData.acknowledgedAt = new Date().toISOString();
-
-    if (Array.isArray(orderData.originalOrders)) {
-      orderData.originalOrders = orderData.originalOrders.map((sub: any) => ({
-        ...sub,
-        status: "Accepted",
-      }));
-    }
-  }
-
-  // 5. Commit updated placed order back to Firestore
   try {
-    await withTimeout(setDoc(doc(db, "placed_orders", targetDocId), orderData, { merge: true }), 1000);
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(docRef);
+      if (!snap.exists()) return;
+
+      const orderData = snap.data() || {};
+      const patchFields = buildWebhookPlacedOrderPatch(orderData, updateRecord);
+      if (patchFields && Object.keys(patchFields).length > 0) {
+        tx.set(docRef, patchFields, { merge: true });
+      }
+    });
     console.log(`[Supplier Webhook] Successfully updated placed_orders/${targetDocId} for event ${updateRecord.type}`);
   } catch (fsErr: any) {
     console.warn(`[Supplier Webhook] Non-critical notice writing placed_orders/${targetDocId}:`, fsErr?.message || fsErr);

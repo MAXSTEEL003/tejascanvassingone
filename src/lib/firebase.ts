@@ -1057,19 +1057,20 @@ export async function markLedgerEntriesAsArrived(
 
       if (targetOrder && targetOrder.originalOrders && targetOrder.originalOrders.length > 0) {
         const matchingSub = targetOrder.originalOrders.find((sub: any, sIdx: number) => {
-          const sId = sub.id || sub.subOrderId || `sub-${sIdx}`;
-          if (l.subOrderId) {
-            return l.subOrderId === sId || l.subOrderId === sub.id;
-          }
-          if (targetSubId && sId !== targetSubId && sub.id !== targetSubId) {
+          const sId = sub.id || sub.subOrderId || sub.supplierSubOrderNo || sub.subOrderNo || `sub-${sIdx}`;
+          const subAllIds = [sId, sub.id, sub.subOrderId, sub.supplierSubOrderNo, sub.subOrderNo, sub.buyerRequestNo, sub.orderNo].filter(Boolean);
+          if (targetSubId && !subAllIds.includes(targetSubId)) {
             return false;
+          }
+          if (l.subOrderId) {
+            return subAllIds.includes(l.subOrderId);
+          }
+          if (targetSubId) {
+            return subAllIds.includes(targetSubId);
           }
           if (l.partyType === 'Buyer') {
             return sub.buyer === l.partyName;
           } else {
-            if (targetSubId) {
-              return sId === targetSubId || sub.id === targetSubId;
-            }
             return (sub.supplier || sub.seller || targetOrder.origin) === l.partyName && (Number(sub.qty) === Number(l.qty));
           }
         });
@@ -1217,12 +1218,15 @@ export async function autoCreateArrivalEntryForIncomingLog(
 
     if (targetOrder.originalOrders && targetOrder.originalOrders.length > 0) {
       targetOrder.originalOrders.forEach((sub: any, sIdx: number) => {
-        const subId = sub.id || sub.supplierSubOrderNo || `sub-${sIdx}`;
+        const subId = sub.id || sub.supplierSubOrderNo || sub.subOrderNo || `sub-${sIdx}`;
         // If an individual sub-order was targeted, skip non-matching sub-orders
         if (targetSubId) {
           const isMatch = subId === targetSubId || 
                           sub.id === targetSubId || 
                           sub.supplierSubOrderNo === targetSubId || 
+                          sub.subOrderNo === targetSubId ||
+                          sub.buyerRequestNo === targetSubId ||
+                          sub.orderNo === targetSubId ||
                           `sub-${sIdx}` === targetSubId;
           if (!isMatch) return;
         }
