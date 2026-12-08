@@ -13,29 +13,79 @@ export interface AuthenticatedUser {
 
 const TOKEN_KEY = 'tejas_auth_token_v1';
 const SESSION_USER_KEY = 'tejas_auth_user_v1';
+const AUTH_METHOD_KEY = 'tejas_auth_method_v1';
+const SESSION_EXPIRED_NOTICE_KEY = 'tejas_session_expired_notice_v1';
+
+const DEFAULT_AUTHORIZED_ADMIN_EMAILS = [
+  'nani@tejasc.in',
+  'tejasadinarayan@gmail.com',
+  'tejascanvassing@gmail.com',
+];
+
+const FIREBASE_REFRESH_BUFFER_SECONDS = 120;
+const HMAC_EXPIRY_BUFFER_SECONDS = 60;
+const HMAC_SLIDING_REFRESH_WINDOW_SECONDS = 24 * 60 * 60;
+const AUTH_STATE_READY_TIMEOUT_MS = 2500;
+
+export type AdminAuthMethod = 'google' | 'password';
+
+let firebaseAuthOverrideForTesting: any = null;
+let tokenResolutionInFlight: Promise<string | null> | null = null;
+
+/**
+ * Test-only hook to supply a mock Firebase Auth instance when verifying
+ * Google Admin session recovery in automated Node.js test suites.
+ */
+export function _setFirebaseAuthForTesting(mockAuth: any | null): void {
+  if (typeof process !== 'undefined' && process.env?.NODE_ENV === 'test') {
+    firebaseAuthOverrideForTesting = mockAuth;
+    tokenResolutionInFlight = null;
+  }
+}
+
+export function setSessionExpiredNotice(message: string): void {
+  try {
+    if (typeof window !== 'undefined' && typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(SESSION_EXPIRED_NOTICE_KEY, message);
+    }
+  } catch { }
+}
+
+export function consumeSessionExpiredNotice(): string | null {
+  try {
+    if (typeof window !== 'undefined' && typeof sessionStorage !== 'undefined') {
+      const msg = sessionStorage.getItem(SESSION_EXPIRED_NOTICE_KEY);
+      if (msg) {
+        sessionStorage.removeItem(SESSION_EXPIRED_NOTICE_KEY);
+        return msg;
+      }
+    }
+  } catch { }
+  return null;
+}
 
 // Authorized Google accounts allowed to access the full Admin portal
 export function getAuthorizedAdminGoogleEmails(): string[] {
   const envEmail1 = (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_ADMIN_GOOGLE_EMAIL_1) || '';
   const envEmail2 = (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_ADMIN_GOOGLE_EMAIL_2) || '';
-  
+
   let storedTrusted: string | null = null;
   try {
     if (typeof window !== 'undefined') {
       storedTrusted = localStorage.getItem('admin_trusted_employee_email');
     }
-  } catch {}
+  } catch { }
 
-  // Account 1: Owner's primary account
-  const ownerAccount = (envEmail1 || 'nani@tejasc.in').toLowerCase().trim();
+  const candidates = [
+    ...DEFAULT_AUTHORIZED_ADMIN_EMAILS,
+    envEmail1,
+    envEmail2,
+    storedTrusted || '',
+  ]
+    .map(email => String(email || '').toLowerCase().trim())
+    .filter(Boolean);
 
-  // Account 2: Trusted employee account
-  const trustedAccount = (storedTrusted || envEmail2 || 'nani@tejasc.in').toLowerCase().trim();
-
-  // Account 3: Active company admin account
-  const activeAdminAccount = 'nani@tejasc.in';
-
-  return [ownerAccount, trustedAccount, activeAdminAccount].filter(Boolean);
+  return Array.from(new Set(candidates));
 }
 
 export function isAuthorizedAdminGoogleAccount(email?: string | null): boolean {
@@ -45,14 +95,60 @@ export function isAuthorizedAdminGoogleAccount(email?: string | null): boolean {
   return allowed.includes(clean);
 }
 
-// Read raw token
-export function getAuthToken(): string | null {
+function getRawStorageTokens(): string[] {
+  const tokens: string[] = [];
   try {
-    if (typeof window !== 'undefined') {
-      return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY);
+    if (typeof sessionStorage !== 'undefined') {
+      const s = sessionStorage.getItem(TOKEN_KEY);
+      if (s) tokens.push(s);
     }
-  } catch {}
+  } catch { }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const l = localStorage.getItem(TOKEN_KEY);
+      if (l && !tokens.includes(l)) tokens.push(l);
+    }
+  } catch { }
+  return tokens;
+}
+
+export function getExplicitAuthMethod(): AdminAuthMethod | null {
+  try {
+    const stored =
+      (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(AUTH_METHOD_KEY)) ||
+      (typeof localStorage !== 'undefined' && localStorage.getItem(AUTH_METHOD_KEY));
+    if (stored === 'google' || stored === 'password') return stored;
+  } catch { }
   return null;
+}
+
+// Read raw token (prefers a usable unexpired non-mock token matching active auth method)
+export function getAuthToken(): string | null {
+  const candidates = getRawStorageTokens();
+  if (candidates.length === 0) return null;
+
+  const explicitMethod = getExplicitAuthMethod();
+  if (explicitMethod === 'google') {
+    for (const tok of candidates) {
+      if (isUsableGoogleAdminIdToken(tok, 0)) return tok;
+    }
+    for (const tok of candidates) {
+      if (parseJwtSections(tok)?.header?.alg === 'RS256') return tok;
+    }
+  } else {
+    for (const tok of candidates) {
+      if (isServerSignedAdminToken(tok) && getTokenRemainingSeconds(tok) > 0) {
+        return tok;
+      }
+    }
+  }
+
+  for (const tok of candidates) {
+    if (!isClientMockToken(tok) && parseTokenPayload(tok, 0)) {
+      return tok;
+    }
+  }
+  return candidates[0];
 }
 
 /**
@@ -67,7 +163,7 @@ function safeBase64Decode(str: string): string {
     if (typeof Buffer !== 'undefined') {
       return Buffer.from(normalized, 'base64').toString('utf8');
     }
-  } catch {}
+  } catch { }
   return '';
 }
 
@@ -83,8 +179,60 @@ export function isClientMockToken(token?: string | null): boolean {
     const sig = parts[2];
     const decodedSig = safeBase64Decode(sig);
     if (decodedSig.startsWith('sig_')) return true;
-  } catch {}
+  } catch { }
   return false;
+}
+
+function parseJwtSections(token?: string | null): { header: any; payload: any } | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const headerStr = safeBase64Decode(parts[0]);
+    const payloadStr = safeBase64Decode(parts[1]);
+    if (!headerStr || !payloadStr) return null;
+    return {
+      header: JSON.parse(headerStr),
+      payload: JSON.parse(payloadStr),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function getTokenRemainingSeconds(token?: string | null): number {
+  const sections = parseJwtSections(token);
+  if (!sections) return -Infinity;
+  const exp = sections.payload?.exp;
+  if (typeof exp !== 'number' || !Number.isFinite(exp)) return Infinity;
+  return exp - Math.floor(Date.now() / 1000);
+}
+
+function persistAuthToken(token: string, method?: AdminAuthMethod): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(TOKEN_KEY, token);
+      if (method) sessionStorage.setItem(AUTH_METHOD_KEY, method);
+    }
+  } catch { }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(TOKEN_KEY, token);
+      if (method) localStorage.setItem(AUTH_METHOD_KEY, method);
+    }
+  } catch { }
+}
+
+export function getAuthMethod(): AdminAuthMethod | null {
+  const explicit = getExplicitAuthMethod();
+  if (explicit) return explicit;
+
+  const token = getAuthToken();
+  const sections = parseJwtSections(token);
+  if (!sections) return null;
+  if (sections.header?.alg === 'RS256') return 'google';
+  if (sections.header?.alg === 'HS256' && !isClientMockToken(token)) return 'password';
+  return null;
 }
 
 /**
@@ -93,117 +241,277 @@ export function isClientMockToken(token?: string | null): boolean {
  */
 export function isServerSignedAdminToken(token?: string | null): boolean {
   if (!token || typeof token !== 'string') return false;
-  const parts = token.split('.');
-  if (parts.length !== 3) return false;
+  if (isClientMockToken(token)) return false;
+  const sections = parseJwtSections(token);
+  if (!sections || sections.header?.alg !== 'HS256') return false;
+
+  const { payload } = sections;
+  const now = Math.floor(Date.now() / 1000);
+  if (payload?.role !== 'admin') return false;
+  if (typeof payload?.exp === 'number' && payload.exp <= now) return false;
+
+  return true;
+}
+
+function isUsableGoogleAdminIdToken(token?: string | null, minRemainingSeconds = 30): boolean {
+  if (!token || typeof token !== 'string' || isClientMockToken(token)) return false;
+  const sections = parseJwtSections(token);
+  if (!sections || sections.header?.alg !== 'RS256') return false;
+  const { payload } = sections;
+  if (payload?.email_verified !== true) return false;
+  if (!isAuthorizedAdminGoogleAccount(payload?.email)) return false;
+  return getTokenRemainingSeconds(token) > minRemainingSeconds;
+}
+
+async function getFirebaseAuthInstance(): Promise<any | null> {
+  if (firebaseAuthOverrideForTesting) {
+    return firebaseAuthOverrideForTesting;
+  }
+  if (typeof window === 'undefined') return null;
+  const { auth } = await import('./firebase');
+  return auth;
+}
+
+async function waitForFirebaseAuthReady(auth: any): Promise<void> {
+  if (!auth || auth.currentUser || typeof auth.authStateReady !== 'function') return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const headerStr = safeBase64Decode(parts[0]);
-    if (!headerStr) return false;
-    const header = JSON.parse(headerStr);
-    if (header.alg !== 'HS256') return false;
-
-    if (isClientMockToken(token)) return false;
-
-    const payloadStr = safeBase64Decode(parts[1]);
-    if (!payloadStr) return false;
-    const payload = JSON.parse(payloadStr);
-    const now = Math.floor(Date.now() / 1000);
-
-    if (payload.role !== 'admin') return false;
-    if (payload.exp && payload.exp < now) return false;
-
-    return true;
-  } catch {
-    return false;
+    await Promise.race([
+      auth.authStateReady(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Auth ready timeout')), AUTH_STATE_READY_TIMEOUT_MS);
+      }),
+    ]);
+  } catch (e) {
+    console.warn('[Auth] authStateReady wait notice:', e);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
-/**
- * Retrieves a valid auth token for API dispatch requests:
- * 1. Priority: Existing valid server-signed HMAC Admin token in session/localStorage.
- *    When an admin signs in with username/password (e.g. admintejas1679), /api/auth/login
- *    generates an HMAC token. This token is verified directly by verifySignedToken()
- *    on the Express backend and must NEVER be shadowed, delayed, or overwritten by an
- *    unverified Firebase Auth user.
- * 2. Live Firebase ID token from currently signed-in Google Admin user (only if authorized
- *    Google account with isAuthorizedAdminGoogleAccount).
- * 3. Fallback: Any stored non-mock token whose payload has role === 'admin' and is unexpired.
- * 4. Never returns a client-only mock token to administrative dispatch endpoints.
- */
-export async function getValidAuthToken(forceRefresh = true): Promise<string | null> {
-  // 1. Priority: Existing valid server-signed HMAC Admin token in session/localStorage
-  const storedToken = getAuthToken();
-  if (storedToken && isServerSignedAdminToken(storedToken)) {
-    return storedToken;
-  }
+const TERMINAL_FIREBASE_ERROR_CODES = new Set([
+  'auth/user-disabled',
+  'auth/user-token-expired',
+  'auth/id-token-revoked',
+  'auth/invalid-user-token',
+  'auth/user-not-found',
+]);
 
-  // 2. Live Firebase ID token from currently signed-in Google Admin user
+function isTerminalFirebaseAuthError(err: any): boolean {
+  const code = String(err?.code || '').toLowerCase().trim();
+  if (TERMINAL_FIREBASE_ERROR_CODES.has(code)) return true;
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    msg.includes('user-disabled') ||
+    msg.includes('id-token-revoked') ||
+    msg.includes('user-token-expired') ||
+    msg.includes('invalid-user-token')
+  );
+}
+
+interface TokenResolutionOutcome {
+  token: string | null;
+  recoverableError: boolean;
+  terminalError: boolean;
+}
+
+let lastTokenResolutionOutcome: TokenResolutionOutcome = {
+  token: null,
+  recoverableError: false,
+  terminalError: false,
+};
+
+async function refreshServerSignedAdminToken(
+  currentToken: string
+): Promise<{ token: string | null; explicitUnauthorized: boolean; transientError: boolean }> {
   try {
-    if (typeof window !== 'undefined') {
-      const { auth } = await import('./firebase');
+    if (typeof fetch !== 'function') {
+      return { token: null, explicitUnauthorized: false, transientError: true };
+    }
+    const res = await fetch('/api/auth/refresh', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${currentToken}`,
+        'Content-Type': 'application/json',
+      },
+    });
 
-      // Check currently signed-in Firebase user
-      if (auth.currentUser) {
-        const userEmail = (auth.currentUser.email || '').toLowerCase().trim();
-        const isGoogleAdmin = isAuthorizedAdminGoogleAccount(userEmail);
+    if (res.status === 401 || res.status === 403) {
+      return { token: null, explicitUnauthorized: true, transientError: false };
+    }
+    if (!res.ok) {
+      return { token: null, explicitUnauthorized: false, transientError: true };
+    }
 
-        // Only mint and return a Firebase ID token if this is an authorized Google Admin account
-        if (isGoogleAdmin) {
-          try {
-            const idToken = await auth.currentUser.getIdToken(forceRefresh);
-            if (idToken) {
-              try {
-                sessionStorage.setItem(TOKEN_KEY, idToken);
-                localStorage.setItem(TOKEN_KEY, idToken);
-              } catch {}
-              return idToken;
-            }
-          } catch (tokenErr) {
-            console.warn('[Auth] Error getting fresh Firebase ID token:', tokenErr);
-            try {
-              const cachedIdToken = await auth.currentUser.getIdToken(false);
-              if (cachedIdToken) return cachedIdToken;
-            } catch {}
-          }
-        }
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { token: null, explicitUnauthorized: false, transientError: true };
+    }
+
+    const data = await res.json().catch(() => null);
+    if (data?.success && data?.token && isServerSignedAdminToken(data.token)) {
+      // Never allow background HMAC refresh to overwrite an active Google session
+      if (getExplicitAuthMethod() === 'google') {
+        return { token: null, explicitUnauthorized: false, transientError: false };
       }
-
-      // If no currentUser and no stored token, wait for Firebase authStateReady (up to 1500ms)
-      if (!auth.currentUser && !storedToken && typeof auth.authStateReady === 'function') {
-        try {
-          await Promise.race([
-            auth.authStateReady(),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Auth ready timeout')), 1500))
-          ]);
-          if (auth.currentUser && isAuthorizedAdminGoogleAccount(auth.currentUser.email)) {
-            const idToken = await auth.currentUser.getIdToken(forceRefresh);
-            if (idToken) {
-              try {
-                sessionStorage.setItem(TOKEN_KEY, idToken);
-                localStorage.setItem(TOKEN_KEY, idToken);
-              } catch {}
-              return idToken;
-            }
-          }
-        } catch (e) {
-          console.warn('[Auth] authStateReady wait notice:', e);
-        }
-      }
+      const existingUser = getAuthUser();
+      const updatedUser: AuthenticatedUser = data.user || existingUser || {
+        sub: 'admin-tejas-01',
+        username: 'tejasadinarayan',
+        role: 'admin',
+        name: 'Tejas Adinarayan (Admin)',
+        email: 'nani@tejasc.in',
+      };
+      setAuthSession(data.token, updatedUser, 'password');
+      return { token: data.token, explicitUnauthorized: false, transientError: false };
     }
   } catch (err) {
-    console.warn('[Auth] Firebase Auth error in getValidAuthToken:', err);
+    console.warn('[Auth] Sliding server token refresh error:', err);
+    return { token: null, explicitUnauthorized: false, transientError: true };
   }
+  return { token: null, explicitUnauthorized: false, transientError: true };
+}
 
-  // 3. Fallback: Any stored non-mock token whose payload has role === 'admin' and is unexpired
-  if (storedToken && !isClientMockToken(storedToken)) {
-    const payload = parseTokenPayload(storedToken);
-    if (payload && payload.role === 'admin') {
-      return storedToken;
+async function resolveValidAuthTokenWithStatus(forceRefresh = true): Promise<TokenResolutionOutcome> {
+  const candidates = getRawStorageTokens();
+  const explicitMethod = getExplicitAuthMethod();
+
+  // 1. Server-signed HMAC Admin token path (strictly skipped if active session method is 'google')
+  if (explicitMethod !== 'google') {
+    const hmacToken = candidates.find(tok => isServerSignedAdminToken(tok));
+    if (hmacToken) {
+      const remaining = getTokenRemainingSeconds(hmacToken);
+      if (remaining > HMAC_SLIDING_REFRESH_WINDOW_SECONDS) {
+        persistAuthToken(hmacToken, 'password');
+        return { token: hmacToken, recoverableError: false, terminalError: false };
+      }
+
+      const refreshed = await refreshServerSignedAdminToken(hmacToken);
+      if (refreshed.token) {
+        return { token: refreshed.token, recoverableError: false, terminalError: false };
+      }
+      if (refreshed.explicitUnauthorized) {
+        clearAuthSession();
+        return { token: null, recoverableError: false, terminalError: true };
+      }
+      if (remaining > HMAC_EXPIRY_BUFFER_SECONDS) {
+        persistAuthToken(hmacToken, 'password');
+        return { token: hmacToken, recoverableError: false, terminalError: false };
+      }
+      if (refreshed.transientError && remaining > 0) {
+        persistAuthToken(hmacToken, 'password');
+        return { token: hmacToken, recoverableError: true, terminalError: false };
+      }
+      if (explicitMethod === 'password') {
+        return { token: null, recoverableError: refreshed.transientError, terminalError: !refreshed.transientError };
+      }
+    } else if (explicitMethod === 'password') {
+      // Active password session has no valid unexpired HMAC token; do NOT silently swap to Google Auth
+      return { token: null, recoverableError: false, terminalError: true };
     }
   }
 
-  // Do NOT return a mock client token with fake signature. Returning a mock token
-  // to administrative dispatch endpoints guarantees an HTTP 401 error from the backend.
-  return null;
+  // 2. Live Firebase ID token path for Google Admin sessions (strictly skipped when method === 'password')
+  const currentMethodForFirebase = getExplicitAuthMethod();
+  if (currentMethodForFirebase !== 'password') {
+    let firebaseTransientError = false;
+    let firebaseTerminalError = false;
+    try {
+      const auth = await getFirebaseAuthInstance();
+      if (auth) {
+        await waitForFirebaseAuthReady(auth);
+
+        if (auth.currentUser) {
+          const userEmail = (auth.currentUser.email || '').toLowerCase().trim();
+          if (isAuthorizedAdminGoogleAccount(userEmail)) {
+            const matchingCached = candidates.find(tok => {
+              if (!isUsableGoogleAdminIdToken(tok, FIREBASE_REFRESH_BUFFER_SECONDS)) return false;
+              const payload = parseJwtSections(tok)?.payload;
+              return String(payload?.email || '').toLowerCase().trim() === userEmail;
+            });
+
+            if (!forceRefresh && matchingCached) {
+              persistAuthToken(matchingCached, 'google');
+              return { token: matchingCached, recoverableError: false, terminalError: false };
+            }
+
+            try {
+              const idToken = await auth.currentUser.getIdToken(true);
+              if (idToken && !isClientMockToken(idToken) && getTokenRemainingSeconds(idToken) > 30) {
+                persistAuthToken(idToken, 'google');
+                return { token: idToken, recoverableError: false, terminalError: false };
+              }
+            } catch (tokenErr) {
+              console.warn('[Auth] Error forcing fresh Firebase ID token:', tokenErr);
+              if (isTerminalFirebaseAuthError(tokenErr)) {
+                firebaseTerminalError = true;
+              } else {
+                firebaseTransientError = true;
+                try {
+                  const cachedIdToken = await auth.currentUser.getIdToken(false);
+                  if (cachedIdToken && !isClientMockToken(cachedIdToken) && getTokenRemainingSeconds(cachedIdToken) > 30) {
+                    persistAuthToken(cachedIdToken, 'google');
+                    return { token: cachedIdToken, recoverableError: false, terminalError: false };
+                  }
+                } catch { }
+              }
+            }
+          } else {
+            firebaseTerminalError = true;
+          }
+        } else if (explicitMethod === 'google') {
+          firebaseTerminalError = true;
+        }
+      }
+    } catch (err) {
+      console.warn('[Auth] Firebase Auth error in getValidAuthToken:', err);
+      firebaseTransientError = true;
+    }
+
+    if (firebaseTerminalError) {
+      clearAuthSession();
+      return { token: null, recoverableError: false, terminalError: true };
+    }
+    if (firebaseTransientError) {
+      return { token: null, recoverableError: true, terminalError: false };
+    }
+  }
+
+  // 3. Fallback: Stored unexpired non-mock token consistent with active auth method
+  const currentMethodFallback = getExplicitAuthMethod();
+  for (const tok of candidates) {
+    if (currentMethodFallback !== 'google' && isServerSignedAdminToken(tok) && getTokenRemainingSeconds(tok) > HMAC_EXPIRY_BUFFER_SECONDS) {
+      return { token: tok, recoverableError: false, terminalError: false };
+    }
+    if (currentMethodFallback !== 'password' && isUsableGoogleAdminIdToken(tok, 60)) {
+      return { token: tok, recoverableError: false, terminalError: false };
+    }
+  }
+
+  // Do NOT return expired tokens or client-only mock tokens to dispatch endpoints.
+  return { token: null, recoverableError: false, terminalError: candidates.length > 0 };
+}
+
+async function resolveValidAuthToken(forceRefresh = true): Promise<string | null> {
+  const outcome = await resolveValidAuthTokenWithStatus(forceRefresh);
+  lastTokenResolutionOutcome = outcome;
+  return outcome.token;
+}
+
+/**
+ * Retrieves a valid, unexpired admin auth token for API dispatch requests:
+ * - Renews near-expiry server-signed HMAC Admin tokens via /api/auth/refresh.
+ * - Awaits Firebase authStateReady() even when an expired token exists in storage,
+ *   and mints a fresh Firebase ID token for authorized Google Admin accounts.
+ * - Deduplicates concurrent callers (e.g. parallel PO Email + WhatsApp dispatches).
+ */
+export async function getValidAuthToken(forceRefresh = true): Promise<string | null> {
+  if (!tokenResolutionInFlight) {
+    tokenResolutionInFlight = resolveValidAuthToken(forceRefresh).finally(() => {
+      tokenResolutionInFlight = null;
+    });
+  }
+  return tokenResolutionInFlight;
 }
 
 // Retrieve currently authenticated user payload
@@ -227,7 +535,7 @@ export function getAuthUser(): AuthenticatedUser | null {
         return u;
       }
     }
-  } catch {}
+  } catch { }
   return null;
 }
 
@@ -254,14 +562,13 @@ export function createClientAuthToken(user: AuthenticatedUser, expiresInSeconds 
 }
 
 // Decode payload from token without full signature check (fast UI check; server verifies cryptographic HMAC)
-export function parseTokenPayload(token: string): AuthenticatedUser | null {
+export function parseTokenPayload(token: string, minRemainingSeconds = 0): AuthenticatedUser | null {
   try {
-    const parts = token.split('.');
-    if (parts.length !== 3) return null;
-    const jsonStr = atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'));
-    const parsed = JSON.parse(jsonStr);
+    const sections = parseJwtSections(token);
+    if (!sections) return null;
+    const parsed = sections.payload;
     const now = Math.floor(Date.now() / 1000);
-    if (parsed.exp && parsed.exp < now) {
+    if (typeof parsed.exp === 'number' && parsed.exp <= now + minRemainingSeconds) {
       return null;
     }
     const email = parsed.email ? String(parsed.email).toLowerCase().trim() : '';
@@ -284,16 +591,19 @@ export function parseTokenPayload(token: string): AuthenticatedUser | null {
 // Get the verified role from the signed token or verified session.
 // In accordance with Prompt 3, raw localStorage strings cannot bypass authorization.
 export function getVerifiedUserRole(): 'admin' | 'employee' | 'merchant' | 'miller' | null {
-  // 1. Check signed token
-  const token = getAuthToken();
-  if (token) {
-    const user = parseTokenPayload(token);
+  // 1. Check valid unexpired token
+  const candidates = getRawStorageTokens();
+  for (const tok of candidates) {
+    const user = parseTokenPayload(tok);
     if (user && user.role) {
+      if (user.role === 'admin' && isClientMockToken(tok)) {
+        continue;
+      }
       return user.role;
     }
   }
 
-  // 2. Check cryptographically structured session payload
+  // 2. Check structured session payload while async Firebase authStateReady() or refresh completes
   try {
     if (typeof window !== 'undefined') {
       const storedUser = localStorage.getItem(SESSION_USER_KEY) || sessionStorage.getItem(SESSION_USER_KEY);
@@ -302,31 +612,45 @@ export function getVerifiedUserRole(): 'admin' | 'employee' | 'merchant' | 'mill
           const parsed = JSON.parse(storedUser);
           if (parsed && (parsed.role === 'admin' || parsed.role === 'employee' || parsed.role === 'merchant' || parsed.role === 'miller')) {
             if (parsed.role === 'admin') {
+              // Reject sessions backed solely by a client mock token
+              if (candidates.length > 0 && candidates.every(tok => isClientMockToken(tok))) {
+                return null;
+              }
               if (parsed.email && isAuthorizedAdminGoogleAccount(parsed.email)) {
                 return 'admin';
               }
-              if (parsed.username === 'tejasadinarayan' || parsed.username === 'admin') {
+              const uname = String(parsed.username || '').toLowerCase().trim();
+              if (['tejasadinarayan', 'admin', 'admintejas', 'admintejas1679', 'owner', 'adinarayan', 'nani'].includes(uname)) {
                 return 'admin';
               }
             } else {
               return parsed.role;
             }
           }
-        } catch {}
+        } catch { }
       }
     }
-  } catch {}
+  } catch { }
 
   return null;
 }
 
 // Store session upon successful login
-export function setAuthSession(token: string, user: AuthenticatedUser): void {
+export function setAuthSession(token: string, user: AuthenticatedUser, authMethod?: AdminAuthMethod): void {
   try {
+    const resolvedMethod = authMethod || (
+      parseJwtSections(token)?.header?.alg === 'RS256'
+        ? 'google'
+        : (user.role === 'admin' && !isClientMockToken(token) ? 'password' : undefined)
+    );
     sessionStorage.setItem(TOKEN_KEY, token);
     localStorage.setItem(TOKEN_KEY, token);
     sessionStorage.setItem(SESSION_USER_KEY, JSON.stringify(user));
     localStorage.setItem(SESSION_USER_KEY, JSON.stringify(user));
+    if (resolvedMethod) {
+      sessionStorage.setItem(AUTH_METHOD_KEY, resolvedMethod);
+      localStorage.setItem(AUTH_METHOD_KEY, resolvedMethod);
+    }
 
     // Also set display variables for UI headers while role verification is strictly checked against token
     localStorage.setItem('userRole', user.role);
@@ -348,6 +672,8 @@ export function clearAuthSession(): void {
     localStorage.removeItem(TOKEN_KEY);
     sessionStorage.removeItem(SESSION_USER_KEY);
     localStorage.removeItem(SESSION_USER_KEY);
+    sessionStorage.removeItem(AUTH_METHOD_KEY);
+    localStorage.removeItem(AUTH_METHOD_KEY);
     localStorage.removeItem('userRole');
     localStorage.removeItem('userName');
     localStorage.removeItem('userEmail');
@@ -360,12 +686,24 @@ export function clearAuthSession(): void {
 
 // Perform complete secure logout resetting all role-specific state and caches
 export async function performSecureLogout(): Promise<void> {
+  // 0. Best-effort server-side HMAC session revocation before clearing local storage
+  try {
+    const serverTok = getRawStorageTokens().find(tok => isServerSignedAdminToken(tok));
+    if (serverTok && typeof fetch === 'function') {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${serverTok}` },
+        keepalive: true,
+      }).catch(() => { });
+    }
+  } catch { }
+
   // 1. Firebase Auth Sign-Out
   try {
     const { auth } = await import('./firebase');
     const { signOut } = await import('firebase/auth');
-    await signOut(auth).catch(() => {});
-  } catch {}
+    await signOut(auth).catch(() => { });
+  } catch { }
 
   // 2. Clear Auth Tokens & Sessions
   clearAuthSession();
@@ -403,7 +741,7 @@ export async function performSecureLogout(): Promise<void> {
     adminStaffKeys.forEach(k => {
       try {
         localStorage.removeItem(k);
-      } catch {}
+      } catch { }
     });
 
     // 4. Clear Merchant Cached Shopping & Profile Data
@@ -426,13 +764,13 @@ export async function performSecureLogout(): Promise<void> {
     merchantKeys.forEach(k => {
       try {
         localStorage.removeItem(k);
-      } catch {}
+      } catch { }
     });
 
     // 5. Clear entire sessionStorage
     try {
       sessionStorage.clear();
-    } catch {}
+    } catch { }
 
     // 6. Broadcast role change and storage events
     window.dispatchEvent(new Event('role-changed'));
@@ -442,7 +780,7 @@ export async function performSecureLogout(): Promise<void> {
 
 // Verify session with the server
 export async function verifyServerSession(): Promise<AuthenticatedUser | null> {
-  const token = getAuthToken();
+  const token = (await getValidAuthToken(false)) || getAuthToken();
   if (!token) return null;
 
   try {
@@ -490,7 +828,7 @@ export function getCurrentMillerName(): string {
       const name = localStorage.getItem('userName');
       if (name) return name;
     }
-  } catch {}
+  } catch { }
   return '';
 }
 
@@ -615,7 +953,8 @@ export async function loginWithServer(
     }
 
     if (res.ok && data && data.success && data.token) {
-      setAuthSession(data.token, data.user);
+      const authMethod: AdminAuthMethod | undefined = data.user?.role === 'admin' ? 'password' : undefined;
+      setAuthSession(data.token, data.user, authMethod);
       return { success: true, token: data.token, user: data.user };
     }
 
@@ -623,7 +962,7 @@ export async function loginWithServer(
       return { success: false, error: data.error };
     }
   } catch (err: any) {
-    console.warn('Network error reaching /api/auth/login, using client fallback:', err);
+    console.warn('Network error reaching /api/auth/login:', err);
   }
 
   // Check local assigned employee credentials only on network hiccup or offline
@@ -634,7 +973,7 @@ export async function loginWithServer(
     return { success: true, token, user: matchedEmpOffline };
   }
 
-  // Admin fallback when server route is unreachable (offline, static hosting, or server process inactive)
+  // Admin authentication requires cryptographic server verification (never create client mock tokens)
   const validAdminUsers = [
     'tejasadinarayan',
     'admin',
@@ -643,30 +982,16 @@ export async function loginWithServer(
     'owner',
     'adinarayan',
     'nani@tejasc.in',
-    'nani@tejasc.in',
     'nani'
   ];
   const lowerUser = cleanUser.toLowerCase();
   const isAdminTarget = roleHint === 'admin' || validAdminUsers.includes(lowerUser);
 
   if (isAdminTarget) {
-    const validAdminOfflinePasswords = [
-      'adinarayan1977',
-      'tejas1679'
-    ];
-    if (validAdminOfflinePasswords.includes(cleanPass)) {
-      const adminUser: AuthenticatedUser = {
-        sub: 'admin-tejas-01',
-        username: cleanUser || 'admintejas1679',
-        role: 'admin',
-        name: 'Tejas Adinarayan (Admin)',
-        email: 'nani@tejasc.in',
-      };
-      const token = createClientAuthToken(adminUser);
-      setAuthSession(token, adminUser);
-      return { success: true, token, user: adminUser };
-    }
-    return { success: false, error: 'Invalid Admin Password. Access Denied.' };
+    return {
+      success: false,
+      error: 'Unable to verify Admin credentials with the authentication server. Please check your connection and try again.',
+    };
   }
 
   if (roleHint === 'employee') {
@@ -692,7 +1017,7 @@ export async function loginWithServer(
             suppliers = Array.from(dedup.values());
           }
         }
-      } catch {}
+      } catch { }
 
       const lower = cleanUser.toLowerCase();
       const digits = cleanUser.replace(/\D/g, '');
@@ -706,17 +1031,17 @@ export async function loginWithServer(
         const sPhone = (s.phone || '').replace(/\D/g, '');
         const sEmail = (s.email || '').toLowerCase();
         return (sUser && sUser === lower) ||
-               (sCode && sCode === lower) ||
-               (sId && sId === lower) ||
-               (sName && (sName === lower || sName.includes(lower) || lower.includes(sName))) ||
-               (digits.length >= 7 && sPhone.includes(digits)) ||
-               (sEmail && sEmail === lower);
+          (sCode && sCode === lower) ||
+          (sId && sId === lower) ||
+          (sName && (sName === lower || sName.includes(lower) || lower.includes(sName))) ||
+          (digits.length >= 7 && sPhone.includes(digits)) ||
+          (sEmail && sEmail === lower);
       });
 
       if (!matched) {
-        return { 
-          success: false, 
-          error: `Miller username or code "${cleanUser}" not recognized. Please verify the credentials assigned in your User Profile.` 
+        return {
+          success: false,
+          error: `Miller username or code "${cleanUser}" not recognized. Please verify the credentials assigned in your User Profile.`
         };
       }
 
@@ -820,8 +1145,8 @@ export async function loginWithServer(
 
   // Merchant fallback - accept phone/email/username registration without crashing
   const isPhone = /^[0-9+\s-]{8,15}$/.test(cleanUser);
-  const resolvedEmail = isPhone 
-    ? `${cleanUser.replace(/\D/g, '')}@tejasc.in` 
+  const resolvedEmail = isPhone
+    ? `${cleanUser.replace(/\D/g, '')}@tejasc.in`
     : (cleanUser.includes('@') ? cleanUser : `${cleanUser.toLowerCase().replace(/[^a-z0-9]/g, '') || 'buyer'}@tejasc.in`);
   const cleanName = cleanUser.includes('@') ? cleanUser.split('@')[0].toUpperCase() : cleanUser.toUpperCase();
   const resolvedName = cleanName || 'AUTHORIZED MERCHANT';
@@ -840,7 +1165,7 @@ export async function loginWithServer(
 // Verify sensitive admin action
 export async function verifyAdminActionServer(password?: string, action = 'admin_action'): Promise<boolean> {
   try {
-    const token = getAuthToken();
+    const token = (await getValidAuthToken(false)) || getAuthToken();
     const res = await fetch('/api/auth/verify-action', {
       method: 'POST',
       headers: {
@@ -859,11 +1184,11 @@ export async function verifyAdminActionServer(password?: string, action = 'admin
 
 // Alias with (action, password) signature for sensitive data purge/deletion requests
 export async function verifyActionWithServer(
-  action: string, 
+  action: string,
   password?: string
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    const token = getAuthToken();
+    const token = (await getValidAuthToken(false)) || getAuthToken();
     const res = await fetch('/api/auth/verify-action', {
       method: 'POST',
       headers: {
@@ -923,7 +1248,7 @@ export async function manageEmployeeServer(action: 'create' | 'update' | 'delete
 
   // 2. Sync to server backend
   try {
-    const token = getAuthToken();
+    const token = (await getValidAuthToken(false)) || getAuthToken();
     const res = await fetch('/api/auth/manage-employee', {
       method: 'POST',
       headers: {
@@ -936,4 +1261,128 @@ export async function manageEmployeeServer(action: 'create' | 'update' | 'delete
   } catch {
     return { success: true };
   }
+}
+
+/**
+ * Verifies the active administrator session, proactively refreshing Firebase Google ID tokens
+ * or near-expiry server-signed HMAC tokens. If the session is definitively unrecoverable while
+ * online (e.g. expired >7d token with no live Firebase user, or client mock token), clears stale
+ * session state cleanly so the UI prompts re-authentication instead of failing notifications silently.
+ */
+export async function verifyAndRefreshAdminSession(): Promise<{
+  authenticated: boolean;
+  expired: boolean;
+}> {
+  if (getVerifiedUserRole() !== 'admin') {
+    return { authenticated: false, expired: false };
+  }
+
+  const rawTokens = getRawStorageTokens();
+  const hasNearExpiryGoogleToken =
+    getExplicitAuthMethod() !== 'password' &&
+    rawTokens.some(
+      tok => parseJwtSections(tok)?.header?.alg === 'RS256' && getTokenRemainingSeconds(tok) <= 300
+    );
+
+  const token = await getValidAuthToken(hasNearExpiryGoogleToken);
+  if (token) {
+    return { authenticated: true, expired: false };
+  }
+
+  // Preserve recoverable sessions during temporary network/server outages
+  if (lastTokenResolutionOutcome.recoverableError) {
+    return { authenticated: false, expired: false };
+  }
+
+  // Expire the UI session only when online and confirmed expired/revoked/unrecoverable
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (isOnline && lastTokenResolutionOutcome.terminalError) {
+    clearAuthSession();
+    setSessionExpiredNotice(
+      'Your Administrator session has expired or been revoked. Please sign in again to continue sending PO Email & WhatsApp notifications.'
+    );
+    return { authenticated: false, expired: true };
+  }
+
+  return { authenticated: false, expired: false };
+}
+
+/**
+ * Subscribes to Firebase token rotations, window focus, tab visibility resume,
+ * and a periodic interval to keep active Admin sessions authenticated continuously.
+ */
+export function initAdminAuthSessionManager(): () => void {
+  if (typeof window === 'undefined') {
+    return () => { };
+  }
+
+  let disposed = false;
+  let unsubscribeIdToken: (() => void) | null = null;
+
+  const handleResumeRefresh = () => {
+    if (disposed || getVerifiedUserRole() !== 'admin') return;
+    verifyAndRefreshAdminSession().catch(() => { });
+  };
+
+  const handleVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      handleResumeRefresh();
+    }
+  };
+
+  window.addEventListener('focus', handleResumeRefresh);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
+
+  const intervalId = setInterval(handleResumeRefresh, 10 * 60 * 1000);
+
+  (async () => {
+    try {
+      const [{ auth }, { onIdTokenChanged }] = await Promise.all([
+        import('./firebase'),
+        import('firebase/auth'),
+      ]);
+      if (disposed) return;
+
+      unsubscribeIdToken = onIdTokenChanged(auth, async (user) => {
+        if (disposed || !user) return;
+        const email = (user.email || '').toLowerCase().trim();
+        if (!isAuthorizedAdminGoogleAccount(email)) return;
+
+        // Strictly preserve active Username/Password sessions; only sync Google sessions
+        if (getExplicitAuthMethod() !== 'google') {
+          return;
+        }
+
+        if (getVerifiedUserRole() === 'admin' || getExplicitAuthMethod() === 'google') {
+          try {
+            const freshToken = await user.getIdToken(false);
+            if (freshToken && !isClientMockToken(freshToken) && getTokenRemainingSeconds(freshToken) > 30) {
+              persistAuthToken(freshToken, 'google');
+            }
+          } catch { }
+        }
+      });
+
+      // Perform initial session check once mounted
+      if (getVerifiedUserRole() === 'admin') {
+        handleResumeRefresh();
+      }
+    } catch (err) {
+      console.warn('[Auth] Failed to attach Firebase ID token listener:', err);
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    clearInterval(intervalId);
+    window.removeEventListener('focus', handleResumeRefresh);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (unsubscribeIdToken) {
+      unsubscribeIdToken();
+    }
+  };
 }

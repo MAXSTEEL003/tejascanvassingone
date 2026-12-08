@@ -1,6 +1,6 @@
 import React, { useEffect, useState, lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import { getVerifiedUserRole } from './lib/auth';
+import { getVerifiedUserRole, initAdminAuthSessionManager } from './lib/auth';
 import { AdminRoute, StaffRoute, MerchantRoute, MillerRoute } from './components/RouteGuards';
 import { CartProvider } from './context/CartContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -96,6 +96,9 @@ function AdminPortalRoute() {
 }
 
 export default function App() {
+  // Keep Admin authentication tokens refreshed across long sessions and tab resumes
+  useEffect(() => initAdminAuthSessionManager(), []);
+
   // Auto-migrate legacy placeholder email in localStorage to official nani@tejasc.in
   useEffect(() => {
     try {

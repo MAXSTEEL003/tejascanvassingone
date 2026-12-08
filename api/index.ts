@@ -200,12 +200,60 @@ export interface AuthTokenPayload {
   name: string;
   exp: number;
   iat: number;
+  jti?: string;
+  sessionStartedAt?: number;
+  credVer?: string;
 }
 
-export function createSignedToken(payload: Omit<AuthTokenPayload, "iat" | "exp">, expiresInSeconds = 7 * 24 * 60 * 60): string {
+export const DEFAULT_ADMIN_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+export function getMaxAdminSessionSeconds(): number {
+  const configured = Number(process.env.ADMIN_MAX_SESSION_SECONDS);
+  if (Number.isFinite(configured) && configured >= 60) {
+    return Math.floor(configured);
+  }
+  return 30 * 24 * 60 * 60; // 30 days maximum continuous administrator session
+}
+
+export function isAdminAccountDisabled(): boolean {
+  return String(process.env.ADMIN_DISABLED || "").trim().toLowerCase() === "true";
+}
+
+function getAdminCredentialVersion(): string {
+  return crypto
+    .createHash("sha256")
+    .update(`${DEFAULT_ADMIN_USER}:${adminPasswordRecord.hash}:${adminPasswordRecord.salt}`)
+    .digest("hex")
+    .slice(0, 12);
+}
+
+const revokedTokenJtis = new Set<string>();
+const MAX_REVOKED_JTIS = 5000;
+
+export function revokeSignedTokenId(jti: string): void {
+  if (!jti) return;
+  if (revokedTokenJtis.size >= MAX_REVOKED_JTIS) {
+    const first = revokedTokenJtis.values().next().value;
+    if (first) revokedTokenJtis.delete(first);
+  }
+  revokedTokenJtis.add(jti);
+}
+
+export function createSignedToken(
+  payload: Omit<AuthTokenPayload, "iat" | "exp">,
+  expiresInSeconds = DEFAULT_ADMIN_TOKEN_TTL_SECONDS
+): string {
   const now = Math.floor(Date.now() / 1000);
   const fullPayload: AuthTokenPayload = {
     ...payload,
+    jti: payload.jti || crypto.randomBytes(12).toString("hex"),
+    ...(payload.role === "admin"
+      ? {
+        sessionStartedAt:
+          typeof payload.sessionStartedAt === "number" ? payload.sessionStartedAt : now,
+        credVer: payload.credVer || getAdminCredentialVersion(),
+      }
+      : {}),
     iat: now,
     exp: now + expiresInSeconds,
   };
@@ -234,10 +282,28 @@ export function verifySignedToken(token: string): AuthTokenPayload | null {
       return null;
     }
 
+    const header = JSON.parse(Buffer.from(headerStr, "base64url").toString("utf8"));
+    if (header?.alg !== "HS256") {
+      return null;
+    }
+
     const payload: AuthTokenPayload = JSON.parse(Buffer.from(payloadStr, "base64url").toString("utf8"));
     const now = Math.floor(Date.now() / 1000);
-    if (payload.exp && payload.exp < now) {
-      return null; // Expired
+    if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp) || payload.exp <= now) {
+      return null; // Missing or expired
+    }
+
+    if (payload.jti && revokedTokenJtis.has(payload.jti)) {
+      return null; // Explicitly logged out / revoked
+    }
+
+    if (payload.role === "admin") {
+      if (isAdminAccountDisabled()) {
+        return null;
+      }
+      if (payload.credVer && payload.credVer !== getAdminCredentialVersion()) {
+        return null; // Admin credentials rotated since token issuance
+      }
     }
 
     return payload;
@@ -280,6 +346,9 @@ authRouter.post("/login", (req, res) => {
 
     // Check Admin Authentication
     if (roleHint === "admin" || isAdminUser) {
+      if (isAdminAccountDisabled()) {
+        return res.status(403).json({ success: false, error: "Administrator account is disabled." });
+      }
       if (isAdminPass) {
         const token = createSignedToken({
           sub: "admin-tejas-01",
@@ -402,32 +471,137 @@ authRouter.post("/login", (req, res) => {
   }
 });
 
-// 2. GET /api/auth/verify (Token verification)
-authRouter.get("/verify", (req, res) => {
-  const authHeader = req.headers.authorization || req.headers["x-auth-token"];
-  const token = typeof authHeader === "string"
-    ? (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim())
-    : null;
+function extractRequestBearerToken(req: express.Request): string | null {
+  const rawHeader =
+    req.headers?.authorization ||
+    (req.headers as Record<string, any> | undefined)?.Authorization ||
+    req.headers?.["x-auth-token"] ||
+    (typeof req.get === "function" ? req.get("authorization") : undefined);
+  if (typeof rawHeader !== "string") return null;
+  const trimmed = rawHeader.startsWith("Bearer ") ? rawHeader.slice(7).trim() : rawHeader.trim();
+  return trimmed || null;
+}
+
+// 2. GET /api/auth/verify (Token verification for both HMAC and Firebase Google Admin sessions)
+authRouter.get("/verify", async (req, res) => {
+  const token = extractRequestBearerToken(req);
 
   if (!token) {
     return res.status(401).json({ valid: false, error: "No authentication token provided." });
   }
 
   const payload = verifySignedToken(token);
-  if (!payload) {
-    return res.status(401).json({ valid: false, error: "Invalid or expired token." });
+  if (payload) {
+    return res.json({
+      valid: true,
+      authMethod: "password",
+      exp: payload.exp,
+      user: {
+        sub: payload.sub,
+        username: payload.username,
+        role: payload.role,
+        email: payload.email,
+        name: payload.name,
+      }
+    });
   }
 
-  return res.json({
-    valid: true,
-    user: {
-      sub: payload.sub,
-      username: payload.username,
-      role: payload.role,
-      email: payload.email,
-      name: payload.name,
-    }
+  const fbResult = await verifyFirebaseIdToken(token, undefined, {
+    checkRevoked: true,
+    failClosed: true,
   });
+  if (fbResult.valid && fbResult.isAdmin && fbResult.email) {
+    return res.json({
+      valid: true,
+      authMethod: "google",
+      user: {
+        sub: fbResult.uid || "admin-tejas-01",
+        username: fbResult.email.split("@")[0] || "tejasadinarayan",
+        role: "admin",
+        email: fbResult.email,
+        name: "Tejas Adinarayan (Admin)",
+      }
+    });
+  }
+
+  return res.status(401).json({ valid: false, error: fbResult.error || "Invalid or expired token." });
+});
+
+// 2B. POST /api/auth/refresh (Sliding renewal for active, unexpired server-signed Admin HMAC sessions)
+authRouter.post("/refresh", (req, res) => {
+  const token = extractRequestBearerToken(req);
+  if (!token) {
+    return res.status(401).json({ success: false, error: "No authentication token provided." });
+  }
+
+  const payload = verifySignedToken(token);
+  if (!payload || payload.role !== "admin" || isAdminAccountDisabled()) {
+    return res.status(401).json({
+      success: false,
+      error: "Session expired, revoked, or invalid. Please sign in again."
+    });
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const maxSessionSeconds = getMaxAdminSessionSeconds();
+  const sessionStartedAt =
+    typeof payload.sessionStartedAt === "number" && Number.isFinite(payload.sessionStartedAt)
+      ? payload.sessionStartedAt
+      : payload.iat || now;
+
+  const remainingSessionBudget = (sessionStartedAt + maxSessionSeconds) - now;
+  if (remainingSessionBudget <= 0) {
+    return res.status(401).json({
+      success: false,
+      error: "Maximum administrator session lifetime exceeded. Please sign in again."
+    });
+  }
+
+  // Reject tokens minted too far in the future (clock-skew / forged iat safety)
+  if (sessionStartedAt > now + 300) {
+    return res.status(401).json({
+      success: false,
+      error: "Invalid session timestamp."
+    });
+  }
+
+  const nextTtl = Math.min(DEFAULT_ADMIN_TOKEN_TTL_SECONDS, remainingSessionBudget);
+  const refreshedUser = {
+    sub: payload.sub || "admin-tejas-01",
+    username: payload.username || "tejasadinarayan",
+    role: "admin" as const,
+    email: payload.email || "nani@tejasc.in",
+    name: payload.name || "Tejas Adinarayan (Admin)",
+    sessionStartedAt,
+  };
+  const refreshedToken = createSignedToken(refreshedUser, nextTtl);
+
+  return res.json({
+    success: true,
+    token: refreshedToken,
+    authMethod: "password",
+    expiresIn: nextTtl,
+    maxSessionExpiresAt: sessionStartedAt + maxSessionSeconds,
+    user: {
+      sub: refreshedUser.sub,
+      username: refreshedUser.username,
+      role: refreshedUser.role,
+      email: refreshedUser.email,
+      name: refreshedUser.name,
+    },
+  });
+});
+
+// 2C. POST /api/auth/logout (Server-side revocation of active HMAC token JTI)
+authRouter.post("/logout", (req, res) => {
+  const token = extractRequestBearerToken(req);
+  if (token) {
+    const payload = verifySignedToken(token);
+    if (payload?.jti) {
+      revokeSignedTokenId(payload.jti);
+    }
+  }
+  return res.json({ success: true });
 });
 
 // 3. POST /api/auth/verify-action (Admin sensitive action authorization)
@@ -1013,10 +1187,10 @@ const app = express();
 // Normalize req.url when rewritten by Vercel serverless proxy (/api/(.*) -> /api?_path=/api/$1)
 app.use((req, _res, next) => {
   let customPath = (
-    req.headers["x-requested-path"] || 
-    req.headers["x-original-url"] || 
-    req.headers["x-forwarded-uri"] || 
-    req.headers["x-invoke-path"] || 
+    req.headers["x-requested-path"] ||
+    req.headers["x-original-url"] ||
+    req.headers["x-forwarded-uri"] ||
+    req.headers["x-invoke-path"] ||
     (req.query?._path ? String(req.query._path) : undefined)
   ) as string | undefined;
 
@@ -1024,7 +1198,7 @@ app.use((req, _res, next) => {
     try {
       const parsedUrl = new URL(req.url, "http://localhost");
       customPath = parsedUrl.searchParams.get("_path") || undefined;
-    } catch {}
+    } catch { }
   }
 
   if (customPath && typeof customPath === "string" && customPath.startsWith("/")) {
@@ -1453,15 +1627,15 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
         const cleanPort = parseInt(process.env.SMTP_PORT || "465", 10);
         const transporter = cleanHost.includes("gmail")
           ? nodemailer.createTransport({
-              service: "gmail",
-              auth: { user: smtpUser, pass: smtpPass },
-            })
+            service: "gmail",
+            auth: { user: smtpUser, pass: smtpPass },
+          })
           : nodemailer.createTransport({
-              host: cleanHost,
-              port: cleanPort,
-              secure: cleanPort === 465,
-              auth: { user: smtpUser, pass: smtpPass },
-            });
+            host: cleanHost,
+            port: cleanPort,
+            secure: cleanPort === 465,
+            auth: { user: smtpUser, pass: smtpPass },
+          });
 
         const attachments: any[] = [];
         if (finalHtml.includes('cid:company-logo') || finalHtml.includes('cid:logo')) {
@@ -1825,15 +1999,15 @@ app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], asy
       const cleanPort = parseInt(process.env.SMTP_PORT || "465", 10);
       const transporter = cleanHost.includes("gmail")
         ? nodemailer.createTransport({
-            service: "gmail",
-            auth: { user: smtpUser, pass: smtpPass },
-          })
+          service: "gmail",
+          auth: { user: smtpUser, pass: smtpPass },
+        })
         : nodemailer.createTransport({
-            host: cleanHost,
-            port: cleanPort,
-            secure: cleanPort === 465,
-            auth: { user: smtpUser, pass: smtpPass },
-          });
+          host: cleanHost,
+          port: cleanPort,
+          secure: cleanPort === 465,
+          auth: { user: smtpUser, pass: smtpPass },
+        });
 
       const retryAttachments: any[] = [];
       if (htmlContent.includes('cid:company-logo') || htmlContent.includes('cid:logo')) {
@@ -2505,7 +2679,7 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
               details: `Notification accepted by Meta Graph API for ${digits} (Message ID: ${messageId}). Awaiting webhook delivery receipt.`,
               source: "backend",
             });
-          } catch {}
+          } catch { }
         }
 
         // Return HTTP 200 with clear Accepted status (not claiming delivered yet)

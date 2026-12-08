@@ -33,7 +33,7 @@ import {
   ConfirmationResult
 } from 'firebase/auth';
 import { auth, setCollectionDoc } from '../lib/firebase';
-import { loginWithServer, getVerifiedUserRole, isAuthorizedAdminGoogleAccount, createClientAuthToken, setAuthSession } from '../lib/auth';
+import { loginWithServer, getVerifiedUserRole, isAuthorizedAdminGoogleAccount, createClientAuthToken, setAuthSession, consumeSessionExpiredNotice, isClientMockToken } from '../lib/auth';
 
 declare global {
   interface Window {
@@ -203,7 +203,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
   // UI States
   const [loading, setLoading] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(() => consumeSessionExpiredNotice());
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   // Perform Merchant Sign-In (Supports Email, Phone, or Username)
@@ -481,31 +481,36 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       const userUid = user.uid || 'admin-tejas-01';
       const userName = user.displayName || 'Tejas Adinarayan (Admin)';
 
+      let token: string | null = null;
+      try {
+        token = await user.getIdToken(true);
+      } catch {
+        try {
+          token = await user.getIdToken(false);
+        } catch {
+          token = null;
+        }
+      }
+      if (!token || isClientMockToken(token)) {
+        await auth.signOut().catch(() => {});
+        setErrorMsg('Unable to obtain a verified Google authentication token. Please try signing in again.');
+        setLoading(false);
+        return;
+      }
+
       localStorage.setItem('userRole', 'admin');
       localStorage.setItem('userEmail', userEmail);
       localStorage.setItem('userName', userName);
       localStorage.setItem('userId', userUid);
       localStorage.setItem('tejas_intro_viewed', 'true');
 
-      let token: string;
-      try {
-        token = await user.getIdToken(true);
-      } catch {
-        token = createClientAuthToken({
-          sub: userUid,
-          username: userEmail.split('@')[0] || 'tejasadinarayan',
-          role: 'admin',
-          name: userName,
-          email: userEmail,
-        });
-      }
       setAuthSession(token, {
         sub: userUid,
         username: userEmail.split('@')[0] || 'tejasadinarayan',
         role: 'admin',
         name: userName,
         email: userEmail,
-      });
+      }, 'google');
 
       window.dispatchEvent(new Event('role-changed'));
       window.dispatchEvent(new Event('storage'));
@@ -553,31 +558,36 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       const userName = user.displayName || 'TEJAS CANVASSING';
 
       if (isAuthorizedAdminGoogleAccount(userEmail)) {
+        let token: string | null = null;
+        try {
+          token = await user.getIdToken(true);
+        } catch {
+          try {
+            token = await user.getIdToken(false);
+          } catch {
+            token = null;
+          }
+        }
+        if (!token || isClientMockToken(token)) {
+          await auth.signOut().catch(() => {});
+          setErrorMsg('Unable to verify your Google Admin token. Please check your connection and try again.');
+          setLoading(false);
+          return;
+        }
+
         localStorage.setItem('userRole', 'admin');
         localStorage.setItem('userEmail', userEmail);
         localStorage.setItem('userName', userName || 'Tejas Adinarayan (Admin)');
         localStorage.setItem('userId', userUid);
         localStorage.setItem('tejas_intro_viewed', 'true');
 
-        let token: string;
-        try {
-          token = await user.getIdToken(true);
-        } catch {
-          token = createClientAuthToken({
-            sub: userUid,
-            username: userEmail.split('@')[0] || 'tejasadinarayan',
-            role: 'admin',
-            name: userName || 'Tejas Adinarayan (Admin)',
-            email: userEmail,
-          });
-        }
         setAuthSession(token, {
           sub: userUid,
           username: userEmail.split('@')[0] || 'tejasadinarayan',
           role: 'admin',
           name: userName || 'Tejas Adinarayan (Admin)',
           email: userEmail,
-        });
+        }, 'google');
 
         window.dispatchEvent(new Event('role-changed'));
         window.dispatchEvent(new Event('storage'));
