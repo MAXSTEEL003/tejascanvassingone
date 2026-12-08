@@ -14,9 +14,8 @@ import {
   RotateCcw
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import { OperationalPO, parseOperationalDate } from '../utils/orderOperations';
+import { buildPoLedgerPdfDocument, buildPendingLoadingsPdfDocument } from '../utils/poLedgerPdfGenerator';
 import { cn, formatINR } from '../lib/utils';
 
 export interface PrintEntriesPdfModalProps {
@@ -86,35 +85,6 @@ function formatNumber(value: number | null | undefined): string {
 
 function formatRupees(value: number | null | undefined): string {
   return `₹${formatNumber(value)}`;
-}
-
-// Helper to siphon and compact long miller/supplier corporate names
-function compactMillerName(rawName: any, maxLen: number = 20): string {
-  if (!rawName) return '-';
-  let name = String(rawName).trim();
-  if (!name || name === '-') return '-';
-
-  // 1. Strip redundant corporate entity suffixes
-  name = name.replace(/\b(private\s+limited|pvt\.?\s*ltd\.?|limited|ltd\.?|llp|inc\.?)\b/gi, '').trim();
-
-  // 2. Siphon common grain milling qualifiers into clean short tokens
-  name = name.replace(/\b(modern\s+rice\s+mills?|parboiled\s+rice\s+mills?|boiled\s+rice\s+mills?|raw\s+rice\s+mills?|rice\s+mills?|paddy\s+&\s+rice\s+mills?|rice\s+mill)\b/gi, 'Mill').trim();
-  name = name.replace(/\b(agro\s+industries|agro\s+foods?|agro\s+products?|agro\s+tech)\b/gi, 'Agro').trim();
-  name = name.replace(/\b(food\s+products?|foods?|food\s+processing)\b/gi, 'Foods').trim();
-  name = name.replace(/\b(trading\s+co(mpany)?|traders?)\b/gi, 'Traders').trim();
-  name = name.replace(/\b(corporation|corp\.?)\b/gi, 'Corp').trim();
-  name = name.replace(/\b(industries|industry)\b/gi, 'Ind.').trim();
-  name = name.replace(/\b(enterprises|enterprise)\b/gi, 'Ent.').trim();
-
-  // 3. Remove excess whitespace and trailing punctuation
-  name = name.replace(/\s+/g, ' ').replace(/[-.,\s]+$/, '').trim();
-
-  // 4. Siphon / truncate neatly if still exceeding maximum length
-  if (name.length > maxLen) {
-    name = name.slice(0, maxLen).trim() + '…';
-  }
-
-  return name || String(rawName).trim();
 }
 
 export default function PrintEntriesPdfModal({
@@ -375,63 +345,6 @@ export default function PrintEntriesPdfModal({
     setIsGenerating(true);
 
     try {
-      // Create A4 Portrait PDF for standard printing and archiving
-      const doc = new jsPDF({
-        orientation: 'portrait',
-        unit: 'mm',
-        format: 'a4'
-      });
-
-      const pageWidth = doc.internal.pageSize.getWidth(); // 210mm
-
-      // Brand Theme Colors
-      const isPending = reportType === 'pending_loadings';
-      const headerColor: [number, number, number] = isPending ? [159, 18, 57] : [15, 23, 42]; // Rose-900 or Slate-900
-      const accentColor: [number, number, number] = isPending ? [225, 29, 72] : [190, 24, 93]; // Rose-600 or Ruby-600
-
-      // 1. Top Header Banner (210mm x 24mm)
-      doc.setFillColor(headerColor[0], headerColor[1], headerColor[2]);
-      doc.rect(0, 0, pageWidth, 24, 'F');
-
-      // Decorative Accent Line
-      doc.setFillColor(accentColor[0], accentColor[1], accentColor[2]);
-      doc.rect(0, 23, pageWidth, 1.2, 'F');
-
-      // Title & Firm Header
-      doc.setTextColor(241, 245, 249);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(9.5);
-      doc.text('TEJAS CANVASSING • COMMODITY BROKERAGE', 7, 7.5);
-
-      doc.setTextColor(255, 255, 255);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(14.5);
-      const reportNameText = isPending ? 'PENDING LOADINGS STATEMENT' : 'PURCHASE ORDER LEDGER STATEMENT';
-      doc.text(reportNameText, 7, 15);
-
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(8.8);
-      doc.setTextColor(226, 232, 240);
-      doc.text('APMC Yard, Yeshwanthpur, Bangalore - 560022 • Phone: +91 99453 51166 • GSTIN: 29AAGCV7712M1ZP', 7, 20.5);
-
-      // Report Audit Badge (Right-aligned in header)
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(10);
-      doc.setTextColor(255, 255, 255);
-      doc.text('OFFICIAL AUDIT REPORT', 203, 10.5, { align: 'right' });
-
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(8.8);
-      doc.setTextColor(226, 232, 240);
-      const genDate = new Date();
-      doc.text(`Generated: ${genDate.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })} ${genDate.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true })}`, 203, 16, { align: 'right' });
-      doc.text('Strictly Confidential', 203, 20.5, { align: 'right' });
-
-      // 2. Filter Summary Card (Soft slate-50 background, 196mm wide)
-      doc.setFillColor(248, 250, 252);
-      doc.setDrawColor(203, 213, 225);
-      doc.roundedRect(7, 26.5, 196, 11.5, 1.2, 1.2, 'FD');
-
       const buyerLabel = selectedBuyer === 'all' ? 'All Buyers' : selectedBuyer;
       const supplierLabel = selectedSupplier === 'all' ? 'All Suppliers' : selectedSupplier;
 
@@ -464,18 +377,6 @@ export default function PrintEntriesPdfModal({
             }).join(', ');
       }
 
-      const buyerDisplay = buyerLabel.length > 24 ? buyerLabel.slice(0, 23) + '…' : buyerLabel;
-      const supplierDisplay = supplierLabel.length > 24 ? supplierLabel.slice(0, 23) + '…' : supplierLabel;
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.8);
-      doc.setTextColor(15, 23, 42);
-      const line1 = `Buyer: ${buyerDisplay}   |   Supplier: ${supplierDisplay}   |   Date: ${dateFilterLabel}`;
-      doc.text(line1, 10, 31.2, { maxWidth: 190 });
-
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(8.2);
-      doc.setTextColor(51, 65, 85);
       const sortLabel = sortOrder === 'buyer_asc'
         ? 'Buyer (A-Z)'
         : sortOrder === 'buyer_desc'
@@ -485,325 +386,19 @@ export default function PrintEntriesPdfModal({
         : sortOrder === 'qty_desc'
         ? 'Quantity (High-Low)'
         : 'Date (Newest)';
-      const line2 = `Sort: ${sortLabel}   |   Records: ${matchingEntries.length}   |   Total PO Qtl: ${formatNumber(summaryMetrics.totalPoQtl)}   |   Total Value: Rs. ${formatNumber(summaryMetrics.totalEstimatedValue)}`;
-      doc.text(line2, 10, 35.8, { maxWidth: 190 });
 
-      // 3. Define Table Columns & Data
-      let headers: string[] = [];
-      let bodyData: any[][] = [];
-      let footData: any[][] = [];
-
-      if (isPending) {
-        headers = [
-          'Sr.',
-          'Date',
-          'PO Number',
-          'Buyer Name',
-          'Supplier / Miller',
-          'Brand / Variety',
-          'PO Qtl',
-          'Arrived Qtl',
-          'Pending Qtl',
-          'Rate (Rs)',
-          'Est. Pending (Rs)',
-          'Status'
-        ];
-
-        bodyData = matchingEntries.map((e, idx) => {
-          const poQ = Number(e.poQtl || 0);
-          const arrQ = Number(e.arrivalQtl || 0);
-          const pendQ = Math.max(0, poQ - arrQ);
-          const diff = arrQ - poQ;
-          const numRate = Number(e.rate || 0);
-          const estAmt = pendQ * numRate;
-
-          let pendingDisplay = '0.00';
-          if (arrQ > poQ) {
-            pendingDisplay = `+${formatNumber(diff)}`;
-          } else if (arrQ < poQ) {
-            pendingDisplay = formatNumber(pendQ);
-          }
-
-          let statusDisplay = e.status || 'Pending';
-          if (arrQ > poQ) {
-            statusDisplay = 'Excess Arrived';
-          } else if (arrQ === 0) {
-            statusDisplay = 'Pending Load';
-          } else if (arrQ < poQ) {
-            statusDisplay = 'Partial Load';
-          } else {
-            statusDisplay = 'Fulfilled';
-          }
-
-          return [
-            String(idx + 1),
-            e.dateShort || e.date || '-',
-            e.poNumber || '-',
-            e.buyer || '-',
-            compactMillerName(e.supplier, 24),
-            e.brand || '-',
-            formatNumber(poQ),
-            formatNumber(arrQ),
-            pendingDisplay,
-            numRate > 0 ? formatNumber(numRate) : '-',
-            estAmt > 0 ? formatNumber(estAmt) : '-',
-            statusDisplay
-          ];
-        });
-
-        footData = [
-          [
-            'TOTAL',
-            `${matchingEntries.length} POs`,
-            '',
-            '',
-            '',
-            '',
-            formatNumber(summaryMetrics.totalPoQtl),
-            formatNumber(summaryMetrics.totalArrivalQtl),
-            formatNumber(summaryMetrics.totalPendingQtl),
-            '',
-            formatNumber(summaryMetrics.totalEstimatedValue),
-            ''
-          ]
-        ];
-      } else {
-        headers = [
-          'Sr.',
-          'Date',
-          'PO Number',
-          'Buyer Name',
-          'Supplier / Miller',
-          'Brand / Variety',
-          'PO Qtl',
-          'Arrived Qtl',
-          'Diff Qtl',
-          'Rate (Rs)',
-          'Total Amount (Rs)',
-          'Status'
-        ];
-
-        bodyData = matchingEntries.map((e, idx) => {
-          const poQ = Number(e.poQtl || 0);
-          const arrQ = Number(e.arrivalQtl || 0);
-          const diff = arrQ - poQ;
-          const numRate = Number(e.rate || 0);
-          const amt = poQ * numRate;
-
-          let statusDisplay = e.status || 'Active';
-          if (arrQ > poQ) {
-            statusDisplay = 'Excess Arrived';
-          } else if (arrQ === 0) {
-            statusDisplay = 'Pending Load';
-          } else if (arrQ < poQ) {
-            statusDisplay = 'Partial Arrival';
-          } else if (poQ > 0 && arrQ === poQ) {
-            statusDisplay = 'Fulfilled';
-          }
-
-          return [
-            String(idx + 1),
-            e.dateShort || e.date || '-',
-            e.poNumber || '-',
-            e.buyer || '-',
-            compactMillerName(e.supplier, 24),
-            e.brand || '-',
-            formatNumber(poQ),
-            formatNumber(arrQ),
-            diff !== 0 ? (diff > 0 ? `+${formatNumber(diff)}` : formatNumber(diff)) : '0.00',
-            numRate > 0 ? formatNumber(numRate) : '-',
-            amt > 0 ? formatNumber(amt) : '-',
-            statusDisplay
-          ];
-        });
-
-        const totalDiff = summaryMetrics.totalArrivalQtl - summaryMetrics.totalPoQtl;
-        footData = [
-          [
-            'TOTAL',
-            `${matchingEntries.length} POs`,
-            '',
-            '',
-            '',
-            '',
-            formatNumber(summaryMetrics.totalPoQtl),
-            formatNumber(summaryMetrics.totalArrivalQtl),
-            totalDiff !== 0 ? (totalDiff > 0 ? `+${formatNumber(totalDiff)}` : formatNumber(totalDiff)) : '0.00',
-            '',
-            formatNumber(summaryMetrics.totalEstimatedValue),
-            ''
-          ]
-        ];
-      }
-
-      // 4. Render Table with autoTable
-      autoTable(doc, {
-        startY: 40.5,
-        head: [headers],
-        body: bodyData,
-        foot: footData,
-        theme: 'grid',
-        headStyles: {
-          fillColor: headerColor,
-          textColor: [255, 255, 255],
-          fontStyle: 'bold',
-          fontSize: 7.2,
-          cellPadding: { top: 2.2, bottom: 2.2, left: 0.8, right: 0.8 },
-          lineColor: [51, 65, 85],
-          lineWidth: 0.1,
-          valign: 'middle',
-          overflow: 'ellipsize'
-        },
-        bodyStyles: {
-          fontSize: 7.0,
-          cellPadding: { top: 1.6, bottom: 1.6, left: 0.8, right: 0.8 },
-          textColor: [15, 23, 42],
-          valign: 'middle',
-          overflow: 'ellipsize', // Forces all entries strictly onto 1 row
-          lineColor: [226, 232, 240],
-          lineWidth: 0.1
-        },
-        alternateRowStyles: {
-          fillColor: [248, 250, 252]
-        },
-        footStyles: {
-          fillColor: [241, 245, 249],
-          textColor: [15, 23, 42],
-          fontStyle: 'bold',
-          fontSize: 7.2,
-          cellPadding: { top: 2.0, bottom: 2.0, left: 0.8, right: 0.8 },
-          lineColor: [203, 213, 225],
-          lineWidth: 0.15,
-          valign: 'middle'
-        },
-        columnStyles: isPending ? {
-          0: { cellWidth: 7, halign: 'center' }, // Sr.
-          1: { cellWidth: 15, halign: 'center' }, // Date
-          2: { cellWidth: 18, halign: 'center', fontStyle: 'bold' }, // PO Number
-          3: { cellWidth: 29, halign: 'left', fontStyle: 'bold' }, // Buyer Name
-          4: { cellWidth: 25, halign: 'left' }, // Supplier / Miller
-          5: { cellWidth: 16, halign: 'left' }, // Brand / Variety
-          6: { cellWidth: 13, halign: 'right' }, // PO Qtl
-          7: { cellWidth: 13, halign: 'right' }, // Arrived Qtl
-          8: { cellWidth: 13, halign: 'right', fontStyle: 'bold' }, // Pending Qtl
-          9: { cellWidth: 13, halign: 'right' }, // Rate (Rs)
-          10: { cellWidth: 19, halign: 'right', fontStyle: 'bold' }, // Est. Pending (Rs)
-          11: { cellWidth: 15, halign: 'center' }, // Status
-        } : {
-          0: { cellWidth: 7, halign: 'center' }, // Sr.
-          1: { cellWidth: 15, halign: 'center' }, // Date
-          2: { cellWidth: 18, halign: 'center', fontStyle: 'bold' }, // PO Number
-          3: { cellWidth: 29, halign: 'left', fontStyle: 'bold' }, // Buyer Name
-          4: { cellWidth: 25, halign: 'left' }, // Supplier / Miller
-          5: { cellWidth: 16, halign: 'left' }, // Brand / Variety
-          6: { cellWidth: 13, halign: 'right' }, // PO Qtl
-          7: { cellWidth: 13, halign: 'right' }, // Arrived Qtl
-          8: { cellWidth: 13, halign: 'right', fontStyle: 'bold' }, // Diff Qtl
-          9: { cellWidth: 13, halign: 'right' }, // Rate (Rs)
-          10: { cellWidth: 19, halign: 'right', fontStyle: 'bold' }, // Total Amount (Rs)
-          11: { cellWidth: 15, halign: 'center' }, // Status
-        },
-        didParseCell: (data) => {
-          const colIdx = data.column.index;
-          if ([0, 1, 2, 11].includes(colIdx)) {
-            data.cell.styles.halign = 'center';
-          } else if ([3, 4, 5].includes(colIdx)) {
-            data.cell.styles.halign = 'left';
-          } else if ([6, 7, 8, 9, 10].includes(colIdx)) {
-            data.cell.styles.halign = 'right';
-          }
-
-          if (data.section === 'body') {
-            const item = matchingEntries[data.row.index];
-            if (item) {
-              const poQ = item.poQtl || 0;
-              const arrQ = item.arrivalQtl || 0;
-              const diff = arrQ - poQ;
-
-              // Arrived Qtl (col 7): Green if excess, Red if less, Green if exact fulfilled
-              if (colIdx === 7) {
-                if (arrQ > poQ) {
-                  data.cell.styles.textColor = [16, 185, 129]; // GREEN for excess
-                  data.cell.styles.fontStyle = 'bold';
-                } else if (arrQ < poQ) {
-                  data.cell.styles.textColor = [225, 29, 72]; // RED for less
-                  data.cell.styles.fontStyle = 'bold';
-                } else if (poQ > 0) {
-                  data.cell.styles.textColor = [16, 185, 129]; // GREEN for fulfilled
-                  data.cell.styles.fontStyle = 'bold';
-                }
-              }
-
-              // Column 8: Diff Qtl (PO Ledger) or Pending Qtl (Pending Loadings)
-              if (colIdx === 8) {
-                if (isPending) {
-                  // In Pending Loadings: if excess arrived, show green; if shortfall/pending, show red
-                  if (arrQ > poQ) {
-                    data.cell.styles.textColor = [16, 185, 129]; // GREEN for excess
-                    data.cell.styles.fontStyle = 'bold';
-                  } else if (arrQ < poQ) {
-                    data.cell.styles.textColor = [225, 29, 72]; // RED for shortfall
-                    data.cell.styles.fontStyle = 'bold';
-                  } else {
-                    data.cell.styles.textColor = [16, 185, 129]; // GREEN (0 pending)
-                  }
-                } else {
-                  // In PO Ledger: if excess diff > 0 -> green; if less diff < 0 -> red
-                  if (diff > 0) {
-                    data.cell.styles.textColor = [16, 185, 129]; // GREEN
-                    data.cell.styles.fontStyle = 'bold';
-                  } else if (diff < 0) {
-                    data.cell.styles.textColor = [225, 29, 72]; // RED
-                    data.cell.styles.fontStyle = 'bold';
-                  }
-                }
-              }
-
-              // Status (col 11): Green if excess/fulfilled, Red if pending/partial
-              if (colIdx === 11) {
-                if (arrQ > poQ) {
-                  data.cell.styles.textColor = [16, 185, 129]; // GREEN
-                  data.cell.styles.fontStyle = 'bold';
-                } else if (arrQ < poQ) {
-                  data.cell.styles.textColor = [225, 29, 72]; // RED
-                  data.cell.styles.fontStyle = 'bold';
-                } else if (poQ > 0) {
-                  data.cell.styles.textColor = [16, 185, 129]; // GREEN
-                  data.cell.styles.fontStyle = 'bold';
-                }
-              }
-            }
-          } else if (data.section === 'foot') {
-            if (isPending) {
-              if (colIdx === 8 && summaryMetrics.totalPendingQtl > 0) {
-                data.cell.styles.textColor = [225, 29, 72]; // RED for total pending
-              }
-            } else {
-              const totalDiff = summaryMetrics.totalArrivalQtl - summaryMetrics.totalPoQtl;
-              if (colIdx === 8) {
-                if (totalDiff > 0) {
-                  data.cell.styles.textColor = [16, 185, 129]; // GREEN
-                } else if (totalDiff < 0) {
-                  data.cell.styles.textColor = [225, 29, 72]; // RED
-                }
-              }
-            }
-          }
-        },
-        didDrawPage: (data) => {
-          // Subtle footer rule
-          doc.setDrawColor(203, 213, 225);
-          doc.line(7, 290, 203, 290);
-
-          doc.setFont('helvetica', 'normal');
-          doc.setFontSize(8.5);
-          doc.setTextColor(71, 85, 105);
-          doc.text('TEJAS CANVASSING | Confidential Commercial Document', 7, 294);
-          doc.text(`Page ${data.pageNumber}`, 203, 294, { align: 'right' });
-        },
-        tableWidth: 196,
-        margin: { left: 7, right: 7, bottom: 12 }
-      });
+      const isPending = reportType === 'pending_loadings';
+      const pdfOptions = {
+        entries: matchingEntries,
+        buyerLabel,
+        supplierLabel,
+        dateFilterLabel,
+        sortLabel,
+        summaryMetrics,
+      };
+      const doc = isPending
+        ? buildPendingLoadingsPdfDocument(pdfOptions)
+        : buildPoLedgerPdfDocument(pdfOptions);
 
       // 5. Output PDF (Save & Open Preview Window)
       const cleanBuyer = selectedBuyer === 'all' ? 'AllBuyers' : selectedBuyer.replace(/[^a-zA-Z0-9]/g, '_');

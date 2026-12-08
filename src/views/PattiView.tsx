@@ -63,7 +63,7 @@ const LabelCell = ({
   borderClass?: string,
   bgClass?: string
 }) => (
-  <div className={cn("border-r border-b p-2 flex items-center justify-center text-[10px] font-black uppercase tracking-wider text-center", borderClass, bgClass, className)}>
+  <div className={cn("border-r border-b px-1.5 py-1 flex items-center justify-center text-xs sm:text-[13px] font-black uppercase tracking-wide leading-tight text-center", borderClass, bgClass, className)}>
     {children}
   </div>
 );
@@ -1303,12 +1303,12 @@ Generated via TEJAS CANVASSING Terminal.`;
           {/* Row 5: RATE (Qty, Rate, Amount) */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">RATE / QTY</LabelCell>
           <InputCell value={formData.rateQty} onChange={(v) => updateField('rateQty', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
-          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[8px] font-bold">X</LabelCell>
+          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-xs font-bold">X</LabelCell>
           <InputCell value={formData.rateRate} onChange={(v) => updateField('rateRate', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <div className={cn("col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-black tabular-nums tracking-tight", colors.border, colors.accentBg)}>
             <span className="text-blue-700 dark:text-blue-300 font-extrabold">{formatINR(formData.rateAmount)}</span>
           </div>
-          <div className={cn("col-span-2 border-r border-b h-10 flex items-center justify-center text-[9px] font-black uppercase tracking-widest text-neutral-400 bg-neutral-50/50 dark:bg-neutral-900/50", colors.border)}>
+          <div className={cn("col-span-2 border-r border-b h-10 flex items-center justify-center text-[11px] font-black uppercase tracking-wider text-neutral-400 bg-neutral-50/50 dark:bg-neutral-900/50", colors.border)}>
             SETTLEMENT DETAILS
           </div>
 
@@ -1320,11 +1320,11 @@ Generated via TEJAS CANVASSING Terminal.`;
           <div className={cn("col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-black tabular-nums tracking-tight", colors.border, colors.dedBg)}>
             <span className="font-extrabold">{formatINR(formData.expensesSum)}</span>
           </div>
-          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[9px]">CHQ AM</LabelCell>
+          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[11px]">CHQ AM</LabelCell>
           <InputCell value={formData.chqAm} onChange={(v) => updateField('chqAm', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
 
           {/* Row 7: DISCOUNT / TDS / NET AM / CHQ NO */}
-          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10 underline font-medium">DISCOUNT / TDS ({(parseFloat(formData.discountPct)*100).toFixed(2)}%)</LabelCell>
+          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10 underline font-medium tracking-normal">DISCOUNT / TDS ({(parseFloat(formData.discountPct)*100).toFixed(2)}%)</LabelCell>
           <div className={cn("col-span-1 border-r border-b h-10 flex items-center justify-center relative", colors.border)}>
             <select 
               value={formData.discountPct}
@@ -1349,7 +1349,7 @@ Generated via TEJAS CANVASSING Terminal.`;
           <div className={cn("col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-black tabular-nums tracking-tight", colors.border, colors.netBg)}>
             <span className="text-emerald-700 dark:text-emerald-300 font-extrabold">{formatINR(formData.netAmount)}</span>
           </div>
-          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[9px]">CHQ NO</LabelCell>
+          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[11px]">CHQ NO</LabelCell>
           <InputCell value={formData.chqNo} onChange={(v) => updateField('chqNo', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
 
           {/* Row 8: SELLERCOM / CHQ DT */}
@@ -1366,7 +1366,7 @@ Generated via TEJAS CANVASSING Terminal.`;
           <div className={cn("col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-bold tabular-nums tracking-tight text-blue-600 dark:text-blue-400", colors.border, colors.accentBg)}>
             <span className="font-extrabold">{formatINR(formData.chqAm)}</span>
           </div>
-          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[9px]">CHQ DT</LabelCell>
+          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[11px]">CHQ DT</LabelCell>
           <div className={cn("col-span-1 border-r border-b h-10 flex items-center justify-center", colors.border)}>
             <input 
               type="date" 
@@ -1387,7 +1387,7 @@ Generated via TEJAS CANVASSING Terminal.`;
           )}>
             <span className="font-extrabold">{formatINR(formData.shortageDelta)}</span>
           </div>
-          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[9px]">BANK</LabelCell>
+          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[11px]">BANK</LabelCell>
           <InputCell value={formData.bank} onChange={(v) => updateField('bank', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
 
           {/* Row 10: Q-DIFF */}
@@ -1396,11 +1396,11 @@ Generated via TEJAS CANVASSING Terminal.`;
           <div className={cn("col-span-7 border-r border-b h-10", colors.border)} />
 
           {/* Row 11: TOTAL / REMARKS */}
-          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-12 font-black uppercase tracking-tighter">TOTAL DEDUCTIBLES</LabelCell>
+          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-12 font-black uppercase tracking-tight">TOTAL DEDUCTIBLES</LabelCell>
           <div className={cn("col-span-2 border-r border-b text-sm font-mono font-black tabular-nums tracking-normal px-2 truncate flex items-center justify-center", colors.border, colors.dedBg)}>
             {formatINR(formData.expensesSum)}
           </div>
-          <div className={cn("col-span-1 border-r border-b px-2 flex items-center justify-center text-[9px] font-black uppercase text-neutral-400 border-r", colors.border)}>
+          <div className={cn("col-span-1 border-r border-b px-2 flex items-center justify-center text-[11px] font-black uppercase text-neutral-400 border-r", colors.border)}>
             Remarks:
           </div>
           <div className={cn("col-span-5 border-r border-b h-12 flex items-center", colors.border)}>
