@@ -7,32 +7,39 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // Role helper: Check if authenticated user is the Administrator
+    // Role helper: Check if authenticated user is a verified Administrator
     function isAdmin() {
       return isAuthenticated() && (
-        request.auth.token.email in [
-          'tejasadinarayan@gmail.com', 
-          'tejascanvassing@gmail.com', 
-          'tejasadinarayan@riceaggregator.com', 
-          'admin@riceaggregator.com'
-        ] ||
+        (
+          request.auth.token.email_verified == true &&
+          request.auth.token.email in [
+            'nani@tejasc.in',
+            'tejasadinarayan@gmail.com',
+            'tejascanvassing@gmail.com',
+            'tejasadinarayan@riceaggregator.com',
+            'admin@riceaggregator.com'
+          ]
+        ) ||
         request.auth.token.role == 'admin' ||
         request.auth.token.admin == true
       );
     }
 
-    // Role helper: Check if authenticated user is Staff or Administrator
+    // Role helper: Check if authenticated user is verified Operations Staff or Administrator
     function isStaff() {
       return isAuthenticated() && (
         isAdmin() ||
-        request.auth.token.email in [
-          'employee@riceaggregator.com', 
-          'employee1@riceaggregator.com', 
-          'sortex@riceaggregator.com', 
-          'tejas@riceaggregator.com', 
-          'operations@riceaggregator.com', 
-          'staff@riceaggregator.com'
-        ] ||
+        (
+          request.auth.token.email_verified == true &&
+          request.auth.token.email in [
+            'employee@riceaggregator.com',
+            'employee1@riceaggregator.com',
+            'sortex@riceaggregator.com',
+            'tejas@riceaggregator.com',
+            'operations@riceaggregator.com',
+            'staff@riceaggregator.com'
+          ]
+        ) ||
         request.auth.token.role == 'employee' ||
         request.auth.token.role == 'staff'
       );
@@ -48,8 +55,53 @@ service cloud.firestore {
       return isAuthenticated() && (
         (data.buyerId != null && data.buyerId == request.auth.uid) ||
         (data.userId != null && data.userId == request.auth.uid) ||
-        (data.buyerEmail != null && request.auth.token.email != null && data.buyerEmail == request.auth.token.email) ||
-        (data.email != null && request.auth.token.email != null && data.email == request.auth.token.email)
+        (data.buyerEmail != null && request.auth.token.email_verified == true && request.auth.token.email != null && data.buyerEmail == request.auth.token.email) ||
+        (data.email != null && request.auth.token.email_verified == true && request.auth.token.email != null && data.email == request.auth.token.email)
+      );
+    }
+
+    // Protects immutable PO metadata, historical ownership, financial totals, and server-managed audit fields
+    // from direct un-audited client SDK updates. Only the trusted Firebase Admin backend may mutate these fields.
+    function preservesPlacedOrderCoreFields() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return !changed.hasAny([
+        'poNumber',
+        'purchaseOrderNo',
+        'supplier',
+        'seller',
+        'origin',
+        'createdAt',
+        'placedAt',
+        'buyer',
+        'buyerId',
+        'originalBuyerBeforeTransfer',
+        'qty',
+        'totalQty',
+        'rate',
+        'totalAmount',
+        'total',
+        'editVersion',
+        'lastEditedAt',
+        'lastEditedBy',
+        '_lastCorrectionLogId'
+      ]);
+    }
+
+    // Protects Ledger identity & buyer ownership from un-audited direct client SDK tampering,
+    // while preserving Arrival Entry completion and legitimate truck Lifting / redirection workflows.
+    function preservesLedgerIdentityAndOwnership() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let isLiftingUpdate = request.resource.data.get('isLifted', false) == true
+        && request.resource.data.get('liftingShopName', '') is string
+        && request.resource.data.get('liftingShopName', '').size() > 0;
+      return !changed.hasAny([
+        'id',
+        'purchaseOrderNo',
+        'subOrderId',
+        'partyType',
+        'lastCorrectedAt'
+      ]) && (
+        isLiftingUpdate || !changed.hasAny(['partyName', 'buyerId', 'originalPartyName'])
       );
     }
 
@@ -77,11 +129,16 @@ service cloud.firestore {
       allow read, update, delete: if isAdmin() || isStaff();
     }
 
-    // Placed Trade Orders & Contract Batches: Restricted to Admin/Staff or the ordering Buyer
+    // Placed Trade Orders & Contract Batches:
+    // - Creations: Admin, Staff, or owning Buyer (checkout/indent flow)
+    // - Client Updates: Admin only for operational status, arrival, lifting, payment, & dispatch flags;
+    //   immutable PO metadata, buyer ownership corrections, and audit metadata are reserved for server Admin SDK
+    // - Deletes: Admin only
     match /placed_orders/{orderId} {
       allow read: if isAdmin() || isStaff() || isOrderOwner(resource.data);
       allow create: if isAuthenticated() && (isAdmin() || isStaff() || isOrderOwner(request.resource.data));
-      allow update, delete: if isAdmin() || isStaff();
+      allow update: if isAdmin() && preservesPlacedOrderCoreFields();
+      allow delete: if isAdmin();
     }
 
     // Individual Sub-Orders from Store Bag View
@@ -108,22 +165,24 @@ service cloud.firestore {
       allow read, write: if isAdmin() || isStaff();
     }
 
-    // Financial Ledgers & Commission Records: Strictly restricted to Admin & Staff
+    // Financial Ledgers & Commission Records: Restricted to verified Administrators;
+    // un-audited ownership reassignment from client SDK is blocked (trusted backend only)
     match /ledgers/{ledgerId} {
-      allow read, write: if isAdmin() || isStaff();
+      allow read, create, delete: if isAdmin();
+      allow update: if isAdmin() && preservesLedgerIdentityAndOwnership();
     }
 
-    // Patti Settlement Vouchers, Registry & Exports: Strictly restricted to Admin & Staff
+    // Patti Settlement Vouchers, Registry & Exports: Strictly restricted to Admin
     match /patti/{pattiId} {
-      allow read, write: if isAdmin() || isStaff();
+      allow read, write: if isAdmin();
     }
 
     match /patti_cleared_registry/{registryId} {
-      allow read, write: if isAdmin() || isStaff();
+      allow read, write: if isAdmin();
     }
 
     match /patti_exports/{exportId} {
-      allow read, write: if isAdmin() || isStaff();
+      allow read, write: if isAdmin();
     }
 
     // Mandi Stakeholders & Merchant Directories: Restricted to Admin, Staff, or profile owner
@@ -132,6 +191,13 @@ service cloud.firestore {
       allow create: if isAuthenticated() && (isAdmin() || isStaff() || isOwner(userId));
       allow update: if isAdmin() || isStaff() || isOwner(userId);
       allow delete: if isAdmin();
+    }
+
+    // Audit trail for Placed Order Corrections & Buyer Transfers:
+    // Strictly read-only to clients; ONLY the trusted backend Firebase Admin SDK writes logs
+    match /placed_order_edit_logs/{logId} {
+      allow read: if isAdmin() || isStaff();
+      allow create, update, delete: if false;
     }
 
     // Deny all other unmatched paths by default

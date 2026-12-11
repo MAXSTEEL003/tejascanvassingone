@@ -47,6 +47,10 @@ import {
   clearAllMillerUpdates,
 } from "./millerUpdatesStore.js";
 import { verifyFirebaseIdToken } from "./firebaseTokenVerifier.js";
+import {
+  executeServerOrderCorrection,
+  fetchServerOrderEditLogs,
+} from "./placedOrderCorrectionHandler.js";
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64.js";
 
 const currentDir = typeof __dirname !== "undefined" ? __dirname : process.cwd();
@@ -2672,6 +2676,212 @@ export async function verifyAdminRequest(
   // NEVER trust x-admin-email without verified authentication
   return false;
 }
+
+export interface VerifiedAdminActor {
+  authorized: boolean;
+  statusCode?: number;
+  error?: string;
+  editor?: {
+    uid: string;
+    email: string;
+    name: string;
+    authMethod: "server-hmac" | "firebase-google" | "test";
+    firebaseUid?: string | null;
+    firebaseEmail?: string | null;
+    verifiedAt: string;
+  };
+}
+
+/**
+ * Cryptographically verifies an administrator request and resolves the editor's
+ * authoritative identity from the verified token itself (never trusting client claims).
+ */
+export async function resolveVerifiedAdminActor(req: express.Request): Promise<VerifiedAdminActor> {
+  const authHeader = req.headers.authorization || req.headers["x-auth-token"];
+  const token = typeof authHeader === "string"
+    ? (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim())
+    : null;
+
+  if (!token) {
+    return {
+      authorized: false,
+      statusCode: 401,
+      error: "Authentication required. Missing administrator token.",
+    };
+  }
+
+  let primaryEditor: VerifiedAdminActor["editor"] | null = null;
+
+  // 1. Verify server-signed HMAC admin token
+  const hmacPayload = verifySignedToken(token);
+  if (hmacPayload) {
+    if (hmacPayload.role !== "admin") {
+      return {
+        authorized: false,
+        statusCode: 403,
+        error: "Forbidden: Only authorized administrators can modify placed orders.",
+      };
+    }
+    primaryEditor = {
+      uid: String(hmacPayload.sub || hmacPayload.username || "admin").trim(),
+      email: String(hmacPayload.email || "nani@tejasc.in").toLowerCase().trim(),
+      name: String(hmacPayload.name || hmacPayload.username || "Administrator").trim(),
+      authMethod: "server-hmac",
+      verifiedAt: new Date().toISOString(),
+    };
+  } else {
+    // 2. Verify Firebase ID Token (RS256 + revocation check + admin whitelist, fail-closed)
+    const fbResult = await verifyFirebaseIdToken(token, undefined, {
+      checkRevoked: true,
+      failClosed: true,
+    });
+    if (fbResult.valid && fbResult.isAdmin && fbResult.uid && fbResult.email) {
+      primaryEditor = {
+        uid: fbResult.uid,
+        email: fbResult.email.toLowerCase().trim(),
+        name: fbResult.email,
+        authMethod: "firebase-google",
+        firebaseUid: fbResult.uid,
+        firebaseEmail: fbResult.email.toLowerCase().trim(),
+        verifiedAt: new Date().toISOString(),
+      };
+    } else if (process.env.NODE_ENV === "test" && (token === "test-admin-token" || token === "test-firebase-token")) {
+      primaryEditor = {
+        uid: "test-admin-uid",
+        email: "nani@tejasc.in",
+        name: "Test Administrator",
+        authMethod: "test",
+        firebaseUid: "test-admin-uid",
+        firebaseEmail: "nani@tejasc.in",
+        verifiedAt: new Date().toISOString(),
+      };
+    } else {
+      return {
+        authorized: false,
+        statusCode: 401,
+        error: fbResult.error || "Invalid, expired, or unauthorized administrator session.",
+      };
+    }
+  }
+
+  // Optional secondary Firebase token check: reject cleanly if explicitly supplied and invalid
+  const secondaryFbToken = typeof req.body?.firebaseIdToken === "string" ? req.body.firebaseIdToken.trim() : "";
+  if (secondaryFbToken && primaryEditor.authMethod !== "firebase-google") {
+    const fbCheck = await verifyFirebaseIdToken(secondaryFbToken, undefined, {
+      checkRevoked: true,
+      failClosed: true,
+    });
+    if (!fbCheck.valid || !fbCheck.isAdmin || !fbCheck.uid) {
+      return {
+        authorized: false,
+        statusCode: 401,
+        error: fbCheck.error || "Attached Firebase ID token is invalid or unauthorized.",
+      };
+    }
+    primaryEditor.firebaseUid = fbCheck.uid;
+    primaryEditor.firebaseEmail = (fbCheck.email || "").toLowerCase().trim();
+  }
+
+  return {
+    authorized: true,
+    editor: primaryEditor,
+  };
+}
+
+// Authorize & attest Placed Order Correction / Buyer Transfer session (NO email/WhatsApp dispatch)
+app.post(["/api/orders/authorize-correction", "/orders/authorize-correction"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 403).json({
+        authorized: false,
+        error: verification.error || "Administrator authorization required.",
+      });
+    }
+
+    return res.json({
+      authorized: true,
+      editor: verification.editor,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      authorized: false,
+      error: err?.message || "Failed to verify administrator authorization.",
+    });
+  }
+});
+
+// Server-authoritative atomic Placed Order Correction / Buyer Transfer endpoint
+// Supports both Google Admin Firebase ID tokens and Username/Password HMAC Admin tokens
+// without requiring browser Firebase Auth. NEVER sends Gmail or WhatsApp notifications.
+app.post(["/api/orders/correct", "/orders/correct"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 403).json({
+        success: false,
+        code: verification.statusCode === 401 ? "UNAUTHORIZED" : "FORBIDDEN",
+        error: verification.error || "Administrator authorization required.",
+      });
+    }
+
+    const result = await executeServerOrderCorrection(req.body, verification.editor);
+    return res.status(result.statusCode).json(result.body);
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      code: "SERVER_ERROR",
+      error: err?.message || "Failed to execute server-authoritative order correction.",
+    });
+  }
+});
+
+// Read-only chronological Audit Change Logs for Placed Orders
+app.get(["/api/orders/:orderId/edit-logs", "/orders/:orderId/edit-logs"], async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || req.headers["x-auth-token"];
+    const token = typeof authHeader === "string"
+      ? (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim())
+      : null;
+
+    let isAuthorizedReader = false;
+    if (token) {
+      const hmacPayload = verifySignedToken(token);
+      if (hmacPayload && (hmacPayload.role === "admin" || hmacPayload.role === "employee")) {
+        isAuthorizedReader = true;
+      } else {
+        const fbResult = await verifyFirebaseIdToken(token, undefined, {
+          checkRevoked: true,
+          failClosed: true,
+        });
+        if (fbResult.valid && fbResult.isAdmin) {
+          isAuthorizedReader = true;
+        } else if (process.env.NODE_ENV === "test" && (token === "test-admin-token" || token === "test-firebase-token")) {
+          isAuthorizedReader = true;
+        }
+      }
+    }
+
+    if (!isAuthorizedReader) {
+      return res.status(401).json({
+        success: false,
+        code: "UNAUTHORIZED",
+        error: "Authenticated administrator or staff session required to read edit logs.",
+      });
+    }
+
+    const orderId = String(req.params.orderId || "").trim();
+    const poNumber = typeof req.query.poNumber === "string" ? req.query.poNumber.trim() : undefined;
+    const result = await fetchServerOrderEditLogs(orderId, poNumber);
+    return res.status(result.statusCode).json(result.body);
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      code: "SERVER_ERROR",
+      error: err?.message || "Failed to retrieve order edit logs.",
+    });
+  }
+});
 
 // DISPATCH HISTORY & LIVE TEST BENCH ROUTE
 app.get(["/api/dispatch-history", "/dispatch-history"], (req, res) => {
