@@ -8,7 +8,7 @@
  * - Safely compute grouped PO totals without collapsing to ₹0 when sub-order quantities are missing
  */
 
-import { getSubOrderStableKey, verifySubOrderUniqueness } from './orderNotificationMerge';
+import { getSubOrderStableKey, verifySubOrderUniqueness } from './orderNotificationMerge.js';
 
 export interface SubOrderArrivalSpec {
   targetKey?: string;

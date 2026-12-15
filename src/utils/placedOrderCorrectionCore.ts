@@ -8,12 +8,12 @@
  * ZERO Firebase client/admin SDK or DOM dependencies.
  */
 
-import { formatINR, sanitizeSupplierName } from '../lib/utils';
+import { formatINR, sanitizeSupplierName } from './coreFormatters.js';
 import {
   calculateGroupedPoTotalAmount,
   resolveUniqueSubOrderIndex,
-} from './arrivalOrderMerge';
-import { getSubOrderStableKey } from './orderNotificationMerge';
+} from './arrivalOrderMerge.js';
+import { getSubOrderStableKey } from './orderNotificationMerge.js';
 
 export type OrderCorrectionActionType =
   | 'BUYER_NAME_CORRECTED'
