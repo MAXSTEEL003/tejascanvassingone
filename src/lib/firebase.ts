@@ -26,6 +26,7 @@ import firebaseConfig from './firebaseAppletConfig';
 import { sanitizeSupplierName, getDeletedArrivalIds, removeDeletedArrivalId, removeDeletedSheetId } from './utils';
 import { getMonthYearFromDate, normalizeDate } from '../utils/dateUtils';
 import { getCurrentMonthYearSheetName } from '../utils/arrivalSheetsManager';
+import { buildAutoLinkedLedgerEntriesForOrder } from '../utils/poLedgerLinkage';
 
 // Initialize Firebase App safely (singleton)
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
@@ -990,106 +991,32 @@ export async function syncCollection(collectionName: string, localData: any[]): 
   }
 }
 
-// Helper: Create ledger entries for placed orders automatically
+// Helper: Create ledger entries for placed orders automatically with permanent non-positional subOrderId links
 export async function createLedgerEntriesForOrder(groupedOrder: any): Promise<void> {
   try {
-    const poNo = groupedOrder.id;
-    const date = groupedOrder.date || (() => {
-      const d = new Date();
-      const day = d.getDate();
-      const monthNames = [
-        'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-        'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
-      ];
-      const m = monthNames[d.getMonth()];
-      const yyyy = d.getFullYear();
-      return `${day}-${m}-${yyyy}`;
-    })();
-    
-    // We create entries for each sub-order if they exist (contains real individual supplier + buyer names)
-    const ledgerEntries: any[] = [];
-    
-    if (groupedOrder.originalOrders && groupedOrder.originalOrders.length > 0) {
-      groupedOrder.originalOrders.forEach((sub: any, sIdx: number) => {
-        const qty = sub.qty || 10;
-        const rate = sub.rate || 4200;
-        const amount = qty * rate;
-        const subBrand = sub.brand || sub.product || sub.variety || groupedOrder.brand || groupedOrder.product || "Standard Rice";
-        const subId = sub.id || sub.subOrderId || sub.subOrderNo || sub.orderNo || `sub-${sIdx}`;
+    const existingLocalLedgers = JSON.parse(localStorage.getItem('ledgers') || '[]');
+    const cachedCloudLedgers = collectionCache.get('ledgers')?.data || [];
+    const existingMerged = [
+      ...(Array.isArray(cachedCloudLedgers) ? cachedCloudLedgers : []),
+      ...(Array.isArray(existingLocalLedgers) ? existingLocalLedgers : []),
+    ];
 
-        // 1. Buyer/Shop entry
-        const buyerEntry = {
-          id: `LEDG-B-${Math.floor(100000 + Math.random() * 900000)}`,
-          purchaseOrderNo: poNo,
-          subOrderId: subId,
-          date,
-          partyName: sub.buyer || groupedOrder.buyer || "Standard Buyer",
-          partyType: 'Buyer',
-          brand: subBrand,
-          product: subBrand,
-          qty,
-          amount,
-          status: 'Placed'
-        };
-
-        // 2. Supplier/Miller entry
-        const supplierEntry = {
-          id: `LEDG-S-${Math.floor(100000 + Math.random() * 900000)}`,
-          purchaseOrderNo: poNo,
-          subOrderId: subId,
-          date,
-          partyName: sub.supplier || groupedOrder.supplier || "Amritsar Grain Export Ltd.",
-          partyType: 'Supplier',
-          brand: subBrand,
-          product: subBrand,
-          qty,
-          amount,
-          status: 'Placed'
-        };
-        ledgerEntries.push(buyerEntry, supplierEntry);
-      });
-    } else {
-      // Fallback if there are no sub-orders
-      const totalQty = parseFloat(groupedOrder.items?.match(/\d+(\.\d+)?/)?.[0] || groupedOrder.totalQty || groupedOrder.qty || "10");
-      const totalAmount = parseFloat(groupedOrder.total?.replace(/[^0-9]/g, '') || String(totalQty * (groupedOrder.rate || 4200)));
-      const brand = groupedOrder.brand || groupedOrder.product || "Standard Rice";
-
-      const buyerEntry = {
-        id: `LEDG-B-${Math.floor(100000 + Math.random() * 900000)}`,
-        purchaseOrderNo: poNo,
-        date,
-        partyName: groupedOrder.buyer || "Standard Buyer",
-        partyType: 'Buyer',
-        brand,
-        product: brand,
-        qty: totalQty,
-        amount: totalAmount,
-        status: 'Placed'
-      };
-
-      const supplierEntry = {
-        id: `LEDG-S-${Math.floor(100000 + Math.random() * 900000)}`,
-        purchaseOrderNo: poNo,
-        date,
-        partyName: groupedOrder.supplier || "Amritsar Grain Export Ltd.",
-        partyType: 'Supplier',
-        brand,
-        product: brand,
-        qty: totalQty,
-        amount: totalAmount,
-        status: 'Placed'
-      };
-      ledgerEntries.push(buyerEntry, supplierEntry);
+    const { newEntries } = buildAutoLinkedLedgerEntriesForOrder(groupedOrder, existingMerged);
+    if (newEntries.length === 0) {
+      return;
     }
 
     // Save to Firestore 'ledgers'
-    for (const entry of ledgerEntries) {
+    for (const entry of newEntries) {
       await setDoc(doc(db, 'ledgers', entry.id), entry);
     }
 
-    // Also update LocalStorage as a dual-write fallback
-    const existingLedgers = JSON.parse(localStorage.getItem('ledgers') || '[]');
-    localStorage.setItem('ledgers', JSON.stringify([...ledgerEntries, ...existingLedgers]));
+    // Also update LocalStorage as a dual-write fallback (deduplicated by id)
+    const seenIds = new Set(newEntries.map((e: any) => String(e.id)));
+    const filteredExisting = (Array.isArray(existingLocalLedgers) ? existingLocalLedgers : []).filter(
+      (l: any) => l && !seenIds.has(String(l.id))
+    );
+    localStorage.setItem('ledgers', JSON.stringify([...newEntries, ...filteredExisting]));
     try {
       localStorage.removeItem('cached_operational_orders');
     } catch {}

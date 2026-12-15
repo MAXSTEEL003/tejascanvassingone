@@ -46,6 +46,13 @@ function getActionLabel(actionType: OrderCorrectionActionType | string): {
         'bg-blue-500/15 text-blue-800 dark:text-blue-300 border-blue-500/30',
     };
   }
+  if (actionType === 'LEDGER_LINK_REPAIRED') {
+    return {
+      title: 'Ledger Links Repaired',
+      badgeClass:
+        'bg-cyan-500/15 text-cyan-800 dark:text-cyan-300 border-cyan-500/30',
+    };
+  }
   return {
     title: 'Order Details Corrected',
     badgeClass:

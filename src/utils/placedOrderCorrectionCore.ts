@@ -14,11 +14,16 @@ import {
   resolveUniqueSubOrderIndex,
 } from './arrivalOrderMerge.js';
 import { getSubOrderStableKey } from './orderNotificationMerge.js';
+import { isPositionalSubOrderId } from './poLedgerLinkage.js';
 
 export type OrderCorrectionActionType =
   | 'BUYER_NAME_CORRECTED'
   | 'BUYER_TRANSFERRED'
   | 'ORDER_DETAILS_EDITED';
+
+export type AuditLogActionType =
+  | OrderCorrectionActionType
+  | 'LEDGER_LINK_REPAIRED';
 
 export interface RegisteredBuyerOption {
   id?: string;
@@ -36,6 +41,7 @@ export interface RegisteredBuyerOption {
 export interface SubOrderTargetSpec {
   targetKey?: string;
   id?: string;
+  subOrderId?: string;
   supplierSubOrderNo?: string;
   subOrderNo?: string;
   buyerRequestNo?: string;
@@ -68,7 +74,7 @@ export interface PlacedOrderEditLog {
   poNumber: string;
   subOrderId: string | null;
   supplierSubOrderNo?: string | null;
-  actionType: OrderCorrectionActionType;
+  actionType: AuditLogActionType;
   changes: OrderFieldChange[];
   previousBuyer?: string | null;
   newBuyer?: string | null;
@@ -333,6 +339,7 @@ export function validateCorrectionRequestPayload(rawBody: any):
     subOrderTarget: {
       targetKey: subOrderTarget.targetKey ? String(subOrderTarget.targetKey).trim() : undefined,
       id: subOrderTarget.id ? String(subOrderTarget.id).trim() : undefined,
+      subOrderId: subOrderTarget.subOrderId ? String(subOrderTarget.subOrderId).trim() : undefined,
       supplierSubOrderNo: subOrderTarget.supplierSubOrderNo
         ? String(subOrderTarget.supplierSubOrderNo).trim()
         : undefined,
@@ -390,7 +397,7 @@ export function collectSubOrderAuthoritativeIds(sub: any): string[] {
   const out: string[] = [];
   raw.forEach((v) => {
     const norm = normalizeIdToken(v);
-    if (norm && !norm.startsWith('sub-') && !seen.has(norm)) {
+    if (norm && !isPositionalSubOrderId(norm) && !seen.has(norm)) {
       seen.add(norm);
       out.push(norm);
     }
@@ -660,7 +667,7 @@ export function resolveLinkedLedgerDocsForSubOrder(
       const unlinkedSameBuyerOrPositional = buyerLedgersForPo.filter((l) => {
         const sid = normalizeIdToken(l.subOrderId);
         return (
-          (!sid || sid.startsWith('sub-')) &&
+          (!sid || isPositionalSubOrderId(sid)) &&
           normalizePartyStrictCore(l.partyName) === currentBuyerNorm
         );
       });
@@ -700,7 +707,7 @@ export function resolveLinkedLedgerDocsForSubOrder(
     const ambiguousUnlinked = buyerLedgersForPo.filter(
       (l) =>
         l.id !== matchedBuyerLedgers[0].id &&
-        (!normalizeIdToken(l.subOrderId) || normalizeIdToken(l.subOrderId).startsWith('sub-')) &&
+        (!normalizeIdToken(l.subOrderId) || isPositionalSubOrderId(l.subOrderId)) &&
         normalizePartyStrictCore(l.partyName) === currentBuyerNorm
     );
     if (ambiguousUnlinked.length > 0) {
@@ -718,7 +725,8 @@ export function resolveLinkedLedgerDocsForSubOrder(
   if (options.requireSupplierLedgerSync) {
     matchedSupplierLedgers = allSupplierLedgersForPo.filter(matchByAuthoritativeId);
     if (matchedSupplierLedgers.length === 0 && !isGroupedMultiSub && allSupplierLedgersForPo.length === 1) {
-      if (!normalizeIdToken(allSupplierLedgersForPo[0].subOrderId)) {
+      const sSid = normalizeIdToken(allSupplierLedgersForPo[0].subOrderId);
+      if (!sSid || isPositionalSubOrderId(sSid)) {
         matchedSupplierLedgers = [allSupplierLedgersForPo[0]];
       }
     }
@@ -1073,6 +1081,7 @@ export function planPlacedOrderCorrection(
     ...currentSub,
     buyer: nextBuyerName,
     ...(nextBuyerId !== null ? { buyerId: nextBuyerId } : {}),
+    ...(currentSub.subOrderId ? { subOrderId: currentSub.subOrderId } : {}),
     ...(currentSub.partyName !== undefined ? { partyName: nextBuyerName } : {}),
     brand: nextBrand,
     product: nextBrand,

@@ -34,8 +34,14 @@ import {
   type SubOrderTargetSpec,
   type VerifiedEditorActor,
 } from '../utils/placedOrderCorrectionCore';
+import type {
+  LegacyLinkRepairInput,
+  LegacyLinkRepairPlan,
+  PoLedgerLinkageReport,
+} from '../utils/poLedgerLinkage';
 
 export * from '../utils/placedOrderCorrectionCore';
+export * from '../utils/poLedgerLinkage';
 
 export interface OrderCorrectionExecutionResult {
   success: boolean;
@@ -62,7 +68,11 @@ export interface OrderCorrectionTransport {
 /**
  * Updates local caches and notifies React views strictly AFTER backend Firestore transaction commits.
  */
-export function syncLocalCachesAfterOrderCorrection(plan: CorrectionPlan): void {
+export function syncLocalCachesAfterOrderCorrection(plan: {
+  parentOrderId: string;
+  mergedOrderData: any;
+  updatedLedgerDocs?: any[];
+}): void {
   if (typeof window === 'undefined') return;
 
   try {
@@ -356,12 +366,132 @@ export function getRegisteredBuyerDirectoryOptions(): RegisteredBuyerOption[] {
   }
 }
 
+export function createRepairRequestId(orderId: string): string {
+  const cleanOrder = stripHashId(orderId) || 'ORD';
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().slice(0, 12)
+      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  return `REPAIR_${cleanOrder}_${rand}`;
+}
+
+export async function fetchPoLedgerLinkageReport(
+  orderId: string
+): Promise<{ success: boolean; report?: PoLedgerLinkageReport; error?: string; code?: string }> {
+  const cleanId = stripHashId(orderId);
+  if (!cleanId) {
+    return { success: false, code: 'VALIDATION_ERROR', error: 'Missing orderId.' };
+  }
+
+  const token = await getValidAuthToken(true).catch(() => null);
+  if (!token) {
+    return {
+      success: false,
+      code: 'UNAUTHORIZED',
+      error: 'Administrator authentication is required to inspect PO-Ledger links.',
+    };
+  }
+
+  try {
+    const res = await fetch(
+      `/api/orders/${encodeURIComponent(cleanId)}/linkage-status`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success || !data?.report) {
+      return {
+        success: false,
+        code: data?.code || `HTTP_${res.status}`,
+        error: data?.error || `Failed to inspect PO Ledger linkage (HTTP ${res.status}).`,
+      };
+    }
+    return { success: true, report: data.report as PoLedgerLinkageReport };
+  } catch (err: any) {
+    return {
+      success: false,
+      code: 'NETWORK_ERROR',
+      error: err?.message || 'Network error inspecting PO Ledger links.',
+    };
+  }
+}
+
+export async function executeLegacyLedgerLinkRepair(
+  input: LegacyLinkRepairInput
+): Promise<{
+  success: boolean;
+  plan?: LegacyLinkRepairPlan;
+  order?: any;
+  updatedLedgers?: any[];
+  auditLog?: PlacedOrderEditLog;
+  error?: string;
+  code?: string;
+}> {
+  const token = await getValidAuthToken(true).catch(() => null);
+  if (!token) {
+    return {
+      success: false,
+      code: 'UNAUTHORIZED',
+      error: 'Administrator authentication session expired or unavailable. Please sign in again.',
+    };
+  }
+
+  try {
+    const res = await fetch('/api/orders/repair-ledger-links', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(input),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success || !data?.plan) {
+      return {
+        success: false,
+        code: data?.code || `HTTP_${res.status}`,
+        error: data?.error || `Legacy Ledger link repair failed (HTTP ${res.status}).`,
+      };
+    }
+
+    const updatedLedgers = Array.isArray(data.updatedLedgers)
+      ? data.updatedLedgers
+      : [];
+    syncLocalCachesAfterOrderCorrection({
+      parentOrderId: data.plan.parentOrderId,
+      mergedOrderData: data.order || data.plan.mergedOrderData,
+      updatedLedgerDocs: updatedLedgers,
+    });
+
+    return {
+      success: true,
+      plan: data.plan as LegacyLinkRepairPlan,
+      order: data.order || data.plan.mergedOrderData,
+      updatedLedgers,
+      auditLog: data.auditLog || data.plan.auditLog,
+    };
+  } catch (err: any) {
+    return {
+      success: false,
+      code: 'NETWORK_ERROR',
+      error:
+        err?.message ||
+        'Network error communicating with Legacy Link Repair server. No changes were saved.',
+    };
+  }
+}
+
 export type {
   CorrectionPlan,
+  LegacyLinkRepairInput,
+  LegacyLinkRepairPlan,
   OrderCorrectionActionType,
   OrderFieldChange,
   PlacedOrderEditLog,
   PlanCorrectionResult,
+  PoLedgerLinkageReport,
   RegisteredBuyerOption,
   SubOrderEditInput,
   SubOrderTargetSpec,

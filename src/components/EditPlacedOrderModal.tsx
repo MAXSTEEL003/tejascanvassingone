@@ -4,11 +4,13 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Building2,
   CheckCircle2,
   Edit3,
   FileText,
+  Link2,
   Loader2,
   Lock,
   Pencil,
@@ -16,6 +18,7 @@ import {
   ShieldCheck,
   UserCheck,
   Users,
+  Wrench,
   X,
 } from 'lucide-react';
 import { cn, formatINR, sanitizeSupplierName } from '../lib/utils';
@@ -27,12 +30,16 @@ import { calculateGroupedPoTotalAmount } from '../utils/arrivalOrderMerge';
 import { getSubOrderStableKey } from '../utils/orderNotificationMerge';
 import {
   createCorrectionRequestId,
+  createRepairRequestId,
+  executeLegacyLedgerLinkRepair,
   executePlacedOrderCorrection,
+  fetchPoLedgerLinkageReport,
   getRegisteredBuyerDirectoryOptions,
   hasOrderBeenCommunicated,
   inspectSubOrderAccountingState,
   type CorrectionPlan,
   type OrderCorrectionActionType,
+  type PoLedgerLinkageReport,
   type RegisteredBuyerOption,
 } from '../services/placedOrderCorrectionService';
 
@@ -42,6 +49,7 @@ interface EditPlacedOrderModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSuccess: (plan: CorrectionPlan) => void;
+  onOrderUpdated?: (updatedOrder: any, updatedLedgers?: any[]) => void;
 }
 
 function normalizeSubsForDisplay(order: any): any[] {
@@ -91,6 +99,7 @@ export default function EditPlacedOrderModal({
   isOpen,
   onClose,
   onSuccess,
+  onOrderUpdated,
 }: EditPlacedOrderModalProps) {
   const [selectedSubIdx, setSelectedSubIdx] = useState<number | null>(null);
   const [actionMode, setActionMode] = useState<OrderCorrectionActionType>(
@@ -113,6 +122,21 @@ export default function EditPlacedOrderModal({
   const [requestId, setRequestId] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
+
+  // Legacy PO <-> Ledger link inspection & repair state
+  const [viewMode, setViewMode] = useState<'edit' | 'repair'>('edit');
+  const [linkageReport, setLinkageReport] = useState<PoLedgerLinkageReport | null>(null);
+  const [isLoadingLinkage, setIsLoadingLinkage] = useState(false);
+  const [linkageLoadError, setLinkageLoadError] = useState<string | null>(null);
+  const [buyerMappingChoices, setBuyerMappingChoices] = useState<Record<string, string>>({});
+  const [supplierMappingChoices, setSupplierMappingChoices] = useState<Record<string, string>>({});
+  const [repairReason, setRepairReason] = useState('');
+  const [repairConfirmStep, setRepairConfirmStep] = useState(false);
+  const [repairRequestId, setRepairRequestId] = useState('');
+  const [isRepairSaving, setIsRepairSaving] = useState(false);
+  const [repairError, setRepairError] = useState<string | null>(null);
+  const [repairSuccessNotice, setRepairSuccessNotice] = useState<string | null>(null);
 
   const subOrders = useMemo(() => normalizeSubsForDisplay(order), [order]);
   const directoryBuyers = useMemo(
@@ -132,16 +156,71 @@ export default function EditPlacedOrderModal({
     [order, trackingRecord]
   );
 
+  const initializeRepairSelectionsFromReport = (rep: PoLedgerLinkageReport) => {
+    const bChoices: Record<string, string> = {};
+    rep.buyerLedgers
+      .filter((l) => l.linkState !== 'LINKED')
+      .forEach((l) => {
+        const sug = rep.suggestedBuyerMappings.find((s) => s.ledgerId === l.id);
+        bChoices[l.id] =
+          sug && sug.confidence === 'UNIQUE_EVIDENCE' && sug.suggestedSubOrderIndex !== null
+            ? String(sug.suggestedSubOrderIndex)
+            : '';
+      });
+    setBuyerMappingChoices(bChoices);
+
+    const sChoices: Record<string, string> = {};
+    rep.supplierLedgers
+      .filter((l) => l.linkState !== 'LINKED')
+      .forEach((l) => {
+        const sug = rep.suggestedSupplierMappings.find((s) => s.ledgerId === l.id);
+        sChoices[l.id] =
+          sug && sug.confidence === 'UNIQUE_EVIDENCE' && sug.suggestedSubOrderIndex !== null
+            ? String(sug.suggestedSubOrderIndex)
+            : '';
+      });
+    setSupplierMappingChoices(sChoices);
+  };
+
+  const loadLinkageReport = async (targetOrderId?: string) => {
+    const idToInspect = targetOrderId || order?.id;
+    if (!idToInspect) return;
+    setIsLoadingLinkage(true);
+    setLinkageLoadError(null);
+    const res = await fetchPoLedgerLinkageReport(idToInspect);
+    setIsLoadingLinkage(false);
+    if (!res.success || !res.report) {
+      setLinkageReport(null);
+      setLinkageLoadError(res.error || 'Unable to inspect Ledger link status.');
+      return;
+    }
+    setLinkageReport(res.report);
+    initializeRepairSelectionsFromReport(res.report);
+  };
+
   useEffect(() => {
     if (!isOpen || !order) {
       setSelectedSubIdx(null);
       setIsConfirmationStep(false);
       setErrorMsg(null);
+      setErrorCode(null);
       setReason('');
       setBuyerSearchQuery('');
       setSelectedDestBuyer(null);
+      setViewMode('edit');
+      setLinkageReport(null);
+      setLinkageLoadError(null);
+      setRepairConfirmStep(false);
+      setRepairError(null);
+      setRepairSuccessNotice(null);
+      setRepairReason('');
       return;
     }
+    setViewMode('edit');
+    setRepairConfirmStep(false);
+    setRepairError(null);
+    setErrorCode(null);
+    loadLinkageReport(order.id);
     // If single sub-order, preselect it automatically for faster admin workflow
     if (subOrders.length === 1) {
       openSubEditor(0, 'BUYER_TRANSFERRED');
@@ -152,6 +231,21 @@ export default function EditPlacedOrderModal({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, order?.id]);
+
+  const openRepairView = async () => {
+    setViewMode('repair');
+    setRepairConfirmStep(false);
+    setRepairError(null);
+    setRepairRequestId(createRepairRequestId(order?.id || poNumber));
+    if (!repairReason.trim()) {
+      setRepairReason('Link historical PO sub-orders to matching Buyer/Supplier Ledger records');
+    }
+    if (!linkageReport || linkageLoadError) {
+      await loadLinkageReport(order?.id);
+    } else {
+      initializeRepairSelectionsFromReport(linkageReport);
+    }
+  };
 
   const openSubEditor = (
     idx: number,
@@ -176,6 +270,7 @@ export default function EditPlacedOrderModal({
     setIsConfirmationStep(false);
     setRequestId(createCorrectionRequestId(order?.id || poNumber));
     setErrorMsg(null);
+    setErrorCode(null);
   };
 
   const activeSub =
@@ -314,6 +409,7 @@ export default function EditPlacedOrderModal({
           subOrderTarget: {
             targetKey: getSubOrderStableKey(activeSub),
             id: activeSub.id,
+            subOrderId: activeSub.subOrderId,
             supplierSubOrderNo: activeSub.supplierSubOrderNo,
             subOrderNo: activeSub.subOrderNo,
             buyerRequestNo: activeSub.buyerRequestNo,
@@ -346,6 +442,13 @@ export default function EditPlacedOrderModal({
 
       if (!result.success || !result.plan) {
         setErrorMsg(result.error || 'Failed to save order correction.');
+        setErrorCode(result.code || null);
+        if (
+          result.code === 'LEDGER_LINK_MISSING' ||
+          result.code === 'LEDGER_LINK_AMBIGUOUS'
+        ) {
+          loadLinkageReport(order?.id);
+        }
         setIsSaving(false);
         return;
       }
@@ -358,6 +461,158 @@ export default function EditPlacedOrderModal({
       );
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const buildSubTargetForRepair = (subIdx: number) => {
+    const rawSub = subOrders[subIdx] || {};
+    const repSub = linkageReport?.subOrders[subIdx];
+    return {
+      targetKey: repSub?.targetKey || getSubOrderStableKey(rawSub),
+      id: rawSub.id,
+      subOrderId: rawSub.subOrderId || repSub?.existingSubOrderId || undefined,
+      supplierSubOrderNo: rawSub.supplierSubOrderNo,
+      subOrderNo: rawSub.subOrderNo,
+      buyerRequestNo: rawSub.buyerRequestNo,
+      orderNo: rawSub.orderNo,
+      fallbackSubIndex: subIdx,
+    };
+  };
+
+  const validateRepairMappingsBeforeConfirm = (): string | null => {
+    if (!linkageReport) {
+      return 'Ledger link report is not loaded yet. Wait a moment or reload.';
+    }
+    if (repairReason.trim().length < 3) {
+      return 'Please enter an audit reason (at least 3 characters) for repairing links.';
+    }
+
+    const unlinkedBuyers = linkageReport.buyerLedgers.filter(
+      (l) => l.linkState !== 'LINKED'
+    );
+    const claimedBuyerSubIndices = new Set<number>(
+      linkageReport.subOrders
+        .filter((s) => s.linkedBuyerLedgerIds.length > 0)
+        .map((s) => s.index)
+    );
+
+    for (const l of unlinkedBuyers) {
+      const picked = buyerMappingChoices[l.id];
+      if (picked === undefined || picked === '') {
+        return `Please select a matching Sub-Order for Buyer Ledger ${l.id} (${l.partyName}).`;
+      }
+      const idx = Number(picked);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= linkageReport.subOrders.length) {
+        return `Invalid Sub-Order selection for Buyer Ledger ${l.id}.`;
+      }
+      if (claimedBuyerSubIndices.has(idx)) {
+        const subRef = linkageReport.subOrders[idx]?.displayRef || `Row ${idx + 1}`;
+        return `Duplicate mapping: Sub-Order ${subRef} cannot be linked to more than one Buyer Ledger.`;
+      }
+      claimedBuyerSubIndices.add(idx);
+    }
+
+    const unlinkedSuppliers = linkageReport.supplierLedgers.filter(
+      (l) => l.linkState !== 'LINKED'
+    );
+    const claimedSupplierSubIndices = new Set<number>(
+      linkageReport.subOrders
+        .filter((s) => s.linkedSupplierLedgerIds.length > 0)
+        .map((s) => s.index)
+    );
+
+    for (const l of unlinkedSuppliers) {
+      const picked = supplierMappingChoices[l.id];
+      if (picked !== undefined && picked !== '') {
+        const idx = Number(picked);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= linkageReport.subOrders.length) {
+          return `Invalid Sub-Order selection for Supplier Ledger ${l.id}.`;
+        }
+        if (claimedSupplierSubIndices.has(idx)) {
+          const subRef = linkageReport.subOrders[idx]?.displayRef || `Row ${idx + 1}`;
+          return `Duplicate mapping: Sub-Order ${subRef} cannot be linked to more than one Supplier Ledger.`;
+        }
+        claimedSupplierSubIndices.add(idx);
+      }
+    }
+
+    if (unlinkedBuyers.length === 0 && Object.values(supplierMappingChoices).every((v) => !v)) {
+      const hasAnyMissingOrderSubId = linkageReport.subOrders.some((s) => !s.existingSubOrderId);
+      if (!hasAnyMissingOrderSubId) {
+        return 'All Buyer and Supplier Ledger records are already permanently linked.';
+      }
+    }
+
+    return null;
+  };
+
+  const handleProceedRepairConfirm = () => {
+    const err = validateRepairMappingsBeforeConfirm();
+    if (err) {
+      setRepairError(err);
+      return;
+    }
+    setRepairError(null);
+    setRepairRequestId(createRepairRequestId(order?.id || poNumber));
+    setRepairConfirmStep(true);
+  };
+
+  const handleConfirmRepairSave = async () => {
+    if (!order || !linkageReport || isRepairSaving) return;
+    setIsRepairSaving(true);
+    setRepairError(null);
+
+    try {
+      const unlinkedBuyers = linkageReport.buyerLedgers.filter(
+        (l) => l.linkState !== 'LINKED'
+      );
+      const buyerMappings = unlinkedBuyers.map((l) => ({
+        ledgerId: l.id,
+        subOrderTarget: buildSubTargetForRepair(Number(buyerMappingChoices[l.id])),
+      }));
+
+      const supplierMappings = linkageReport.supplierLedgers
+        .filter((l) => l.linkState !== 'LINKED')
+        .filter((l) => {
+          const v = supplierMappingChoices[l.id];
+          return v !== undefined && v !== '';
+        })
+        .map((l) => ({
+          ledgerId: l.id,
+          subOrderTarget: buildSubTargetForRepair(Number(supplierMappingChoices[l.id])),
+        }));
+
+      const res = await executeLegacyLedgerLinkRepair({
+        orderId: String(order.id || poNumber).replace(/^#/, ''),
+        reason: repairReason.trim(),
+        buyerMappings,
+        supplierMappings,
+        expectedEditVersion: Number(order.editVersion ?? 0),
+        requestId: repairRequestId,
+      });
+
+      if (!res.success || !res.order) {
+        setRepairError(res.error || 'Failed to repair legacy Ledger links.');
+        setIsRepairSaving(false);
+        return;
+      }
+
+      onOrderUpdated?.(res.order, res.updatedLedgers);
+      await loadLinkageReport(res.order.id || order.id);
+      setViewMode('edit');
+      setRepairConfirmStep(false);
+      setIsConfirmationStep(false);
+      setErrorMsg(null);
+      setErrorCode(null);
+      setRepairSuccessNotice(
+        `Permanent subOrderId links saved atomically (${res.plan?.affectedLedgerDocIds?.length || 0} Ledger record(s) updated & audited). You can now edit or transfer the buyer.`
+      );
+    } catch (err: any) {
+      setRepairError(
+        err?.message || 'Unexpected error while repairing legacy Ledger links.'
+      );
+    } finally {
+      setIsRepairSaving(false);
     }
   };
 
@@ -384,7 +639,11 @@ export default function EditPlacedOrderModal({
                 <div>
                   <h3 className="font-black text-base text-on-surface flex items-center gap-2 flex-wrap">
                     <span>
-                      {isConfirmationStep && actionMode === 'BUYER_TRANSFERRED'
+                      {viewMode === 'repair'
+                        ? repairConfirmStep
+                          ? `Confirm Legacy Link Repair — ${poNumber}`
+                          : `Repair Legacy Ledger Links — ${poNumber}`
+                        : isConfirmationStep && actionMode === 'BUYER_TRANSFERRED'
                         ? `Transfer Buyer — ${poNumber}`
                         : `Edit Order — ${poNumber}`}
                     </span>
@@ -423,10 +682,389 @@ export default function EditPlacedOrderModal({
                   locked. Changes synchronize linked Ledger records & record an audit log.
                 </span>
               </div>
+              {viewMode === 'edit' && (
+                <button
+                  type="button"
+                  onClick={openRepairView}
+                  className="px-2.5 py-1 rounded-lg border border-outline-variant bg-surface hover:bg-primary/10 text-[10px] font-black uppercase tracking-wider text-primary flex items-center gap-1 cursor-pointer"
+                >
+                  <Link2 className="w-3 h-3" />
+                  <span>{linkageReport?.needsRepair ? 'Repair Ledger Links' : 'Inspect Links'}</span>
+                </button>
+              )}
             </div>
 
+            {viewMode === 'edit' && repairSuccessNotice && (
+              <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-800 dark:text-emerald-200 flex items-start gap-2 font-medium">
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                <span>{repairSuccessNotice}</span>
+              </div>
+            )}
+
+            {viewMode === 'edit' && linkageReport?.needsBuyerRepair && (
+              <div className="p-3.5 rounded-xl bg-amber-500/15 border border-amber-500/35 text-xs text-amber-950 dark:text-amber-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2">
+                  <Wrench className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                  <div>
+                    <strong className="block font-black">
+                      Historical PO Missing Permanent Ledger Links
+                    </strong>
+                    <span>
+                      {linkageReport.blockingReason ||
+                        'Buyer Ledger records lack stable non-positional subOrderId links across multiple buyers.'}{' '}
+                      Repair links with explicit verification before transferring or editing.
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={openRepairView}
+                  className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-black uppercase tracking-wider shrink-0 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span>Repair Legacy Links</span>
+                </button>
+              </div>
+            )}
+
+            {/* LEGACY LEDGER LINK REPAIR WORKFLOW */}
+            {viewMode === 'repair' && (
+              <div className="space-y-4">
+                <div className="p-3.5 rounded-xl bg-blue-500/10 border border-blue-500/25 text-xs text-blue-900 dark:text-blue-200 flex items-start gap-2.5">
+                  <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-blue-600" />
+                  <div>
+                    <strong className="block font-black">
+                      Safe One-to-One Permanent Link Repair
+                    </strong>
+                    <span>
+                      Assigns immutable non-positional <code>subOrderId</code> identifiers to
+                      connect each PO sub-order with its exact Buyer (and optional Supplier)
+                      Ledger record. Financial amounts, quantities, rates, payment statuses,
+                      buyer names, and suppliers are never altered during link repair.
+                    </span>
+                  </div>
+                </div>
+
+                {isLoadingLinkage ? (
+                  <div className="p-6 rounded-xl border border-outline-variant bg-surface-container/30 flex items-center justify-center gap-2 text-xs text-secondary">
+                    <Loader2 className="w-4 h-4 animate-spin text-primary" />
+                    <span>Inspecting placed_orders & ledgers linkage in Firestore...</span>
+                  </div>
+                ) : linkageLoadError ? (
+                  <div className="p-4 rounded-xl border border-red-500/30 bg-red-500/10 text-xs text-red-700 dark:text-red-300 space-y-2">
+                    <div className="font-bold flex items-center gap-1.5">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>{linkageLoadError}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => loadLinkageReport(order?.id)}
+                      className="px-3 py-1.5 rounded-lg bg-surface border border-outline-variant text-xs font-bold text-on-surface cursor-pointer"
+                    >
+                      Retry Inspection
+                    </button>
+                  </div>
+                ) : linkageReport && !repairConfirmStep ? (
+                  <div className="space-y-4">
+                    {/* Sub-orders reference list */}
+                    <div className="space-y-2">
+                      <h4 className="text-[11px] font-black uppercase tracking-widest text-secondary">
+                        1. Purchase Order Sub-Orders ({linkageReport.subOrders.length})
+                      </h4>
+                      <div className="grid grid-cols-1 gap-2">
+                        {linkageReport.subOrders.map((so) => (
+                          <div
+                            key={`${so.displayRef}-${so.index}`}
+                            className="p-3 rounded-xl border border-outline-variant bg-surface-container/30 flex flex-wrap items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="space-y-0.5 min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="px-2 py-0.5 rounded bg-surface border border-outline-variant font-mono font-black text-[10px] text-primary">
+                                  {so.displayRef}
+                                </span>
+                                <strong className="text-on-surface">{so.buyer}</strong>
+                                <span
+                                  className={cn(
+                                    'text-[10px] font-black uppercase px-2 py-0.5 rounded-full border',
+                                    so.buyerLinkState === 'LINKED'
+                                      ? 'bg-emerald-500/10 text-emerald-700 border-emerald-500/30'
+                                      : 'bg-amber-500/15 text-amber-800 border-amber-500/35'
+                                  )}
+                                >
+                                  {so.buyerLinkState}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-secondary">
+                                {so.brand} • {so.qty.toFixed(2)} QTLS @ ₹{formatINR(so.rate)} ={' '}
+                                <strong className="font-mono text-on-surface">
+                                  ₹{formatINR(so.amount)}
+                                </strong>
+                              </p>
+                            </div>
+                            <div className="text-right text-[10px] font-mono text-secondary">
+                              <div>
+                                Permanent ID:{' '}
+                                <strong className="text-primary">{so.proposedSubOrderId}</strong>
+                              </div>
+                              {so.linkedBuyerLedgerIds.length > 0 && (
+                                <div className="text-emerald-700 dark:text-emerald-300">
+                                  Linked: {so.linkedBuyerLedgerIds.join(', ')}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Buyer Ledger Mapping Selector */}
+                    <div className="space-y-2">
+                      <h4 className="text-[11px] font-black uppercase tracking-widest text-secondary">
+                        2. Buyer Ledger Records ({linkageReport.buyerLedgers.length})
+                      </h4>
+                      {linkageReport.buyerLedgers.length === 0 ? (
+                        <div className="p-3 rounded-xl border border-outline-variant bg-surface text-xs text-secondary">
+                          No Buyer Ledger records were found for PO {linkageReport.poNumber}.
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {linkageReport.buyerLedgers.map((l) => {
+                            const sug = linkageReport.suggestedBuyerMappings.find(
+                              (s) => s.ledgerId === l.id
+                            );
+                            const isLinkedAlready = l.linkState === 'LINKED';
+                            const linkedSub =
+                              l.linkedSubOrderIndex !== null
+                                ? linkageReport.subOrders[l.linkedSubOrderIndex]
+                                : null;
+
+                            return (
+                              <div
+                                key={l.id}
+                                className="p-3.5 rounded-xl border border-outline-variant bg-surface space-y-2 text-xs"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2 flex-wrap">
+                                    <span className="font-mono font-black text-[11px] px-2 py-0.5 rounded bg-surface-container border border-outline-variant text-on-surface">
+                                      {l.id}
+                                    </span>
+                                    <strong className="text-on-surface">{l.partyName}</strong>
+                                    <span className="text-[11px] text-secondary">
+                                      {l.qty.toFixed(2)} QTLS • ₹{formatINR(l.amount)} • {l.date}
+                                    </span>
+                                  </div>
+                                  <span
+                                    className={cn(
+                                      'text-[10px] font-black uppercase px-2 py-0.5 rounded-full border',
+                                      isLinkedAlready
+                                        ? 'bg-emerald-500/10 text-emerald-700 border-emerald-500/30'
+                                        : l.isPositional
+                                        ? 'bg-red-500/10 text-red-700 border-red-500/30'
+                                        : 'bg-amber-500/15 text-amber-800 border-amber-500/35'
+                                    )}
+                                  >
+                                    {isLinkedAlready
+                                      ? `Linked (${l.currentSubOrderId})`
+                                      : l.isPositional
+                                      ? `Positional (${l.currentSubOrderId})`
+                                      : 'Missing Link'}
+                                  </span>
+                                </div>
+
+                                {isLinkedAlready && linkedSub ? (
+                                  <div className="text-[11px] text-emerald-700 dark:text-emerald-300 font-medium">
+                                    Already permanently linked to {linkedSub.displayRef} ({linkedSub.buyer}).
+                                  </div>
+                                ) : (
+                                  <div className="space-y-1.5">
+                                    {sug && (
+                                      <div
+                                        className={cn(
+                                          'text-[11px] px-2.5 py-1 rounded-lg border',
+                                          sug.confidence === 'UNIQUE_EVIDENCE'
+                                            ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-800 dark:text-emerald-200'
+                                            : 'bg-amber-500/10 border-amber-500/25 text-amber-800 dark:text-amber-200'
+                                        )}
+                                      >
+                                        {sug.explanation}
+                                      </div>
+                                    )}
+                                    <label className="block text-[10px] font-black uppercase tracking-wider text-secondary">
+                                      Map to Sub-Order:
+                                    </label>
+                                    <select
+                                      value={buyerMappingChoices[l.id] ?? ''}
+                                      onChange={(e) =>
+                                        setBuyerMappingChoices((prev) => ({
+                                          ...prev,
+                                          [l.id]: e.target.value,
+                                        }))
+                                      }
+                                      className="w-full px-3 py-2 rounded-xl border border-outline-variant bg-surface-container/40 text-xs font-bold text-on-surface"
+                                    >
+                                      <option value="">-- Select exact Sub-Order (1-to-1) --</option>
+                                      {linkageReport.subOrders.map((so) => (
+                                        <option key={so.index} value={String(so.index)}>
+                                          {so.displayRef} — {so.buyer} — {so.qty.toFixed(2)} QTLS @ ₹
+                                          {formatINR(so.rate)} (₹{formatINR(so.amount)}) [ID:{' '}
+                                          {so.proposedSubOrderId}]
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Optional Unlinked Supplier Ledger Mapping */}
+                    {linkageReport.supplierLedgers.some((l) => l.linkState !== 'LINKED') && (
+                      <div className="space-y-2">
+                        <h4 className="text-[11px] font-black uppercase tracking-widest text-secondary">
+                          3. Supplier Ledger Records (Optional — Enables Qty/Rate Edits Later)
+                        </h4>
+                        <div className="space-y-2">
+                          {linkageReport.supplierLedgers
+                            .filter((l) => l.linkState !== 'LINKED')
+                            .map((l) => {
+                              const sug = linkageReport.suggestedSupplierMappings.find(
+                                (s) => s.ledgerId === l.id
+                              );
+                              return (
+                                <div
+                                  key={l.id}
+                                  className="p-3 rounded-xl border border-outline-variant bg-surface space-y-1.5 text-xs"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="font-mono font-black text-[11px]">
+                                      {l.id}
+                                    </span>
+                                    <span className="text-[11px] text-secondary">
+                                      {l.qty.toFixed(2)} QTLS • ₹{formatINR(l.amount)} • {l.date}
+                                    </span>
+                                  </div>
+                                  {sug && (
+                                    <div className="text-[11px] text-secondary">
+                                      {sug.explanation}
+                                    </div>
+                                  )}
+                                  <select
+                                    value={supplierMappingChoices[l.id] ?? ''}
+                                    onChange={(e) =>
+                                      setSupplierMappingChoices((prev) => ({
+                                        ...prev,
+                                        [l.id]: e.target.value,
+                                      }))
+                                    }
+                                    className="w-full px-3 py-2 rounded-xl border border-outline-variant bg-surface-container/40 text-xs font-bold text-on-surface"
+                                  >
+                                    <option value="">-- Skip Supplier Ledger or select Sub-Order --</option>
+                                    {linkageReport.subOrders.map((so) => (
+                                      <option key={so.index} value={String(so.index)}>
+                                        {so.displayRef} — {so.buyer} — {so.qty.toFixed(2)} QTLS (₹
+                                        {formatINR(so.amount)})
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Audit Reason */}
+                    <div>
+                      <label className="text-[11px] font-black uppercase tracking-wider text-secondary block mb-1.5">
+                        Reason for Link Repair <span className="text-red-500">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={repairReason}
+                        onChange={(e) => setRepairReason(e.target.value)}
+                        placeholder="e.g. Establish permanent subOrderId links for legacy grouped PO"
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-surface border border-outline-variant text-sm text-on-surface"
+                      />
+                    </div>
+                  </div>
+                ) : linkageReport && repairConfirmStep ? (
+                  <div className="p-4 rounded-2xl border border-primary/30 bg-surface-container/40 space-y-3 text-xs">
+                    <div className="font-black text-sm text-primary flex items-center gap-2">
+                      <ShieldCheck className="w-5 h-5" />
+                      <span>Confirm Permanent Identifiers Assignment — {poNumber}</span>
+                    </div>
+                    <p className="text-secondary">
+                      The following records in <code>placed_orders/{order.id}</code> and{' '}
+                      <code>ledgers</code> will receive immutable <code>subOrderId</code> links in
+                      one atomic Firestore transaction, logged as <code>LEDGER_LINK_REPAIRED</code>:
+                    </p>
+                    <div className="space-y-1.5">
+                      {linkageReport.buyerLedgers
+                        .filter((l) => l.linkState !== 'LINKED')
+                        .map((l) => {
+                          const so = linkageReport.subOrders[Number(buyerMappingChoices[l.id])];
+                          return (
+                            <div
+                              key={l.id}
+                              className="p-2.5 rounded-xl bg-surface border border-outline-variant flex flex-wrap items-center justify-between gap-2"
+                            >
+                              <span>
+                                Buyer Ledger <strong className="font-mono">{l.id}</strong> (
+                                {l.partyName}, {l.qty} QTL, ₹{formatINR(l.amount)})
+                              </span>
+                              <span className="font-mono font-black text-primary">
+                                → {so?.displayRef} ({so?.proposedSubOrderId})
+                              </span>
+                            </div>
+                          );
+                        })}
+                      {linkageReport.supplierLedgers
+                        .filter(
+                          (l) =>
+                            l.linkState !== 'LINKED' &&
+                            supplierMappingChoices[l.id] !== undefined &&
+                            supplierMappingChoices[l.id] !== ''
+                        )
+                        .map((l) => {
+                          const so =
+                            linkageReport.subOrders[Number(supplierMappingChoices[l.id])];
+                          return (
+                            <div
+                              key={l.id}
+                              className="p-2.5 rounded-xl bg-surface border border-outline-variant flex flex-wrap items-center justify-between gap-2"
+                            >
+                              <span>
+                                Supplier Ledger <strong className="font-mono">{l.id}</strong> (
+                                {l.qty} QTL, ₹{formatINR(l.amount)})
+                              </span>
+                              <span className="font-mono font-black text-primary">
+                                → {so?.displayRef} ({so?.proposedSubOrderId})
+                              </span>
+                            </div>
+                          );
+                        })}
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-900 dark:text-emerald-200 font-medium">
+                      Confirmed invariant: buyer names, suppliers, quantities, rates, amounts,
+                      cleared payment statuses, and notifications remain untouched.
+                    </div>
+                  </div>
+                ) : null}
+
+                {repairError && (
+                  <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-700 dark:text-red-300 flex items-start gap-2 font-medium">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                    <span>{repairError}</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Sub-order selector list */}
-            {!isConfirmationStep && (
+            {viewMode === 'edit' && !isConfirmationStep && (
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <h4 className="text-[11px] font-black uppercase tracking-widest text-secondary flex items-center gap-1.5">
@@ -516,7 +1154,7 @@ export default function EditPlacedOrderModal({
             )}
 
             {/* Sub-order Edit Form */}
-            {activeSub && !isConfirmationStep && (
+            {viewMode === 'edit' && activeSub && !isConfirmationStep && (
               <div className="p-4 rounded-2xl border border-outline-variant bg-surface-container/30 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-outline-variant/60 pb-3">
                   <div>
@@ -834,7 +1472,7 @@ export default function EditPlacedOrderModal({
             )}
 
             {/* Confirmation Step */}
-            {activeSub && isConfirmationStep && (
+            {viewMode === 'edit' && activeSub && isConfirmationStep && (
               <div className="p-5 rounded-2xl border border-primary/30 bg-surface-container/40 space-y-4">
                 <div className="flex items-center gap-2 text-primary font-black text-sm">
                   <ShieldCheck className="w-5 h-5" />
@@ -950,17 +1588,75 @@ export default function EditPlacedOrderModal({
             )}
 
             {/* Error Alert */}
-            {errorMsg && (
-              <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-700 dark:text-red-300 flex items-start gap-2 font-medium">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-                <span>{errorMsg}</span>
+            {viewMode === 'edit' && errorMsg && (
+              <div className="p-3.5 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-700 dark:text-red-300 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 font-medium">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                  <span>{errorMsg}</span>
+                </div>
+                {(errorCode === 'LEDGER_LINK_MISSING' ||
+                  errorCode === 'LEDGER_LINK_AMBIGUOUS') && (
+                  <button
+                    type="button"
+                    onClick={openRepairView}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-black uppercase tracking-wider shrink-0 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    <span>Repair Legacy Ledger Links</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
 
           {/* Footer Actions */}
           <div className="p-4 border-t border-outline-variant bg-surface-container/40 flex items-center justify-end gap-2.5 shrink-0">
-            {isConfirmationStep ? (
+            {viewMode === 'repair' ? (
+              repairConfirmStep ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={isRepairSaving}
+                    onClick={() => setRepairConfirmStep(false)}
+                    className="px-4 py-2 rounded-xl border border-outline-variant bg-surface hover:bg-surface-container text-xs font-bold text-secondary hover:text-on-surface transition-all cursor-pointer disabled:opacity-50"
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isRepairSaving}
+                    onClick={handleConfirmRepairSave}
+                    className="px-4 py-2 rounded-xl bg-primary hover:bg-primary/90 text-on-primary text-xs font-black uppercase tracking-wider flex items-center gap-2 transition-all cursor-pointer shadow-sm disabled:opacity-60"
+                  >
+                    {isRepairSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>Confirm & Repair Links</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setViewMode('edit');
+                      setRepairError(null);
+                    }}
+                    className="px-4 py-2 rounded-xl border border-outline-variant bg-surface hover:bg-surface-container text-xs font-bold text-secondary hover:text-on-surface transition-all cursor-pointer flex items-center gap-1.5"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Back to Edit Order</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isLoadingLinkage || !linkageReport}
+                    onClick={handleProceedRepairConfirm}
+                    className="px-4 py-2 rounded-xl bg-primary hover:bg-primary/90 text-on-primary text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition-all cursor-pointer shadow-sm disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    <span>Review Repair Mapping</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )
+            ) : isConfirmationStep ? (
               <>
                 <button
                   type="button"

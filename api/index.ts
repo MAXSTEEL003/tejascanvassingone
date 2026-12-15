@@ -53,8 +53,10 @@ import {
 } from "./firebaseTokenVerifier.js";
 import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
 import {
+  executeServerLegacyLinkRepair,
   executeServerOrderCorrection,
   fetchServerOrderEditLogs,
+  fetchServerPoLedgerLinkageReport,
 } from "./placedOrderCorrectionHandler.js";
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64.js";
 
@@ -2958,6 +2960,54 @@ app.post(["/api/orders/correct", "/orders/correct"], async (req, res) => {
       success: false,
       code: "SERVER_ERROR",
       error: err?.message || "Failed to execute server-authoritative order correction.",
+    });
+  }
+});
+
+// Read-only PO sub-order <-> Buyer/Supplier Ledger linkage inspection (Admin-only)
+app.get(["/api/orders/:orderId/linkage-status", "/orders/:orderId/linkage-status"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 403).json({
+        success: false,
+        code: verification.statusCode === 401 ? "UNAUTHORIZED" : "FORBIDDEN",
+        error: verification.error || "Administrator authorization required.",
+      });
+    }
+
+    const orderId = String(req.params.orderId || "").trim();
+    const result = await fetchServerPoLedgerLinkageReport(orderId, verification.editor);
+    return res.status(result.statusCode).json(result.body);
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      code: "SERVER_ERROR",
+      error: err?.message || "Failed to inspect PO Ledger linkage.",
+    });
+  }
+});
+
+// Server-authoritative atomic Legacy PO <-> Ledger link repair endpoint (Admin-only)
+// Assigns permanent non-positional subOrderId values without modifying financial amounts or buyers.
+app.post(["/api/orders/repair-ledger-links", "/orders/repair-ledger-links"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 403).json({
+        success: false,
+        code: verification.statusCode === 401 ? "UNAUTHORIZED" : "FORBIDDEN",
+        error: verification.error || "Administrator authorization required.",
+      });
+    }
+
+    const result = await executeServerLegacyLinkRepair(req.body, verification.editor);
+    return res.status(result.statusCode).json(result.body);
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      code: "SERVER_ERROR",
+      error: err?.message || "Failed to execute legacy PO Ledger link repair.",
     });
   }
 });

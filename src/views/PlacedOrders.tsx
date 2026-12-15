@@ -6351,6 +6351,17 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           trackingRecord={trackingRecordMap[editingCorrectionOrder.id]}
           isOpen={Boolean(editingCorrectionOrder)}
           onClose={() => setEditingCorrectionOrder(null)}
+          onOrderUpdated={(updatedOrder: any) => {
+            setEditingCorrectionOrder(updatedOrder);
+            setCurrentPlacedOrders((prev) =>
+              prev.map((o) =>
+                String(o.id || '').replace(/^#/, '') ===
+                String(updatedOrder.id || '').replace(/^#/, '')
+                  ? updatedOrder
+                  : o
+              )
+            );
+          }}
           onSuccess={(plan: CorrectionPlan) => {
             setCurrentPlacedOrders((prev) =>
               prev.map((o) =>

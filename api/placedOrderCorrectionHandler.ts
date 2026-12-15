@@ -16,6 +16,13 @@ import {
   type RegisteredBuyerOption,
   type VerifiedEditorActor,
 } from "../src/utils/placedOrderCorrectionCore.js";
+import {
+  inspectPoLedgerLinkage,
+  planLegacyLedgerLinkRepair,
+  type LegacyLinkRepairInput,
+  type LegacyLinkRepairPlan,
+  type PoLedgerLinkageReport,
+} from "../src/utils/poLedgerLinkage.js";
 
 export interface ServerCorrectionTxContext {
   getPlacedOrder: (orderId: string) => Promise<any | null>;
@@ -37,6 +44,9 @@ export interface ServerCorrectionFirestoreAdapter {
     name: string;
   }) => Promise<RegisteredBuyerOption | null>;
   readEditLogs?: (orderId: string, poNumber?: string) => Promise<PlacedOrderEditLog[]>;
+  readOrderAndLedgers?: (
+    orderId: string
+  ) => Promise<{ order: any | null; ledgers: any[] }>;
 }
 
 let cachedDirectoryBuyers: RegisteredBuyerOption[] | null = null;
@@ -254,6 +264,22 @@ export function createFirebaseAdminCorrectionAdapter(): ServerCorrectionFirestor
         return tB - tA;
       });
     },
+    readOrderAndLedgers: async (orderId: string) => {
+      const cleanId = stripHashId(orderId);
+      const orderSnap = await adminDb.collection("placed_orders").doc(cleanId).get();
+      if (!orderSnap.exists) return { order: null, ledgers: [] };
+      const orderData = { id: orderSnap.id.replace(/^#/, ""), ...orderSnap.data() };
+      const poCandidates = buildPoQueryCandidates(orderData);
+      if (poCandidates.length === 0) return { order: orderData, ledgers: [] };
+      const ledgerSnap = await adminDb
+        .collection("ledgers")
+        .where("purchaseOrderNo", "in", poCandidates)
+        .get();
+      return {
+        order: orderData,
+        ledgers: ledgerSnap.docs.map((d) => ({ id: d.id, ...d.data() })),
+      };
+    },
   };
 }
 
@@ -267,10 +293,13 @@ function mapFailureCodeToHttpStatus(code?: string): number {
     case "CONCURRENCY_CONFLICT":
     case "DUPLICATE_REQUEST":
     case "UNSAFE_ACCOUNTING_STATE":
+    case "CONFLICTING_EXISTING_LINK":
       return 409;
     case "LEDGER_LINK_MISSING":
     case "LEDGER_LINK_AMBIGUOUS":
     case "AMBIGUOUS_SUBORDER":
+    case "DUPLICATE_MAPPING":
+    case "INCOMPLETE_MAPPING":
       return 422;
     case "FIREBASE_ADMIN_UNCONFIGURED":
       return 503;
@@ -530,6 +559,391 @@ export async function fetchServerOrderEditLogs(
         success: false,
         code: "LOG_FETCH_FAILED",
         error: err?.message || "Failed to fetch audit logs.",
+      },
+    };
+  }
+}
+
+const PROHIBITED_REPAIR_BODY_KEYS = [
+  "buyer",
+  "buyerName",
+  "partyName",
+  "buyerId",
+  "supplier",
+  "seller",
+  "qty",
+  "totalQty",
+  "rate",
+  "amount",
+  "total",
+  "totalAmount",
+  "status",
+  "paymentStatus",
+  "cleared",
+  "originalOrders",
+  "ledgers",
+  "poNumber",
+  "purchaseOrderNo",
+  "purchaseOrderSent",
+  "whatsappSent",
+  "editorUid",
+  "editorEmail",
+  "editorName",
+  "editVersion",
+] as const;
+
+export function validateLinkRepairRequestPayload(rawBody: any):
+  | { ok: true; input: LegacyLinkRepairInput }
+  | { ok: false; code: "VALIDATION_ERROR" | "PROHIBITED_FIELD"; error: string } {
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    return { ok: false, code: "VALIDATION_ERROR", error: "Invalid link repair payload." };
+  }
+
+  for (const key of PROHIBITED_REPAIR_BODY_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(rawBody, key) && rawBody[key] !== undefined) {
+      return {
+        ok: false,
+        code: "PROHIBITED_FIELD",
+        error: `Modification of protected field "${key}" is prohibited during link repair.`,
+      };
+    }
+  }
+
+  const orderId = stripHashId(rawBody.orderId);
+  if (!orderId) {
+    return { ok: false, code: "VALIDATION_ERROR", error: "orderId is required." };
+  }
+
+  const reason = String(rawBody.reason || "").trim();
+  if (reason.length < 3) {
+    return {
+      ok: false,
+      code: "VALIDATION_ERROR",
+      error: "Audit reason (at least 3 characters) is required for link repair.",
+    };
+  }
+
+  if (
+    rawBody.expectedEditVersion !== undefined &&
+    (!Number.isInteger(Number(rawBody.expectedEditVersion)) ||
+      Number(rawBody.expectedEditVersion) < 0)
+  ) {
+    return {
+      ok: false,
+      code: "VALIDATION_ERROR",
+      error: "expectedEditVersion must be a non-negative integer.",
+    };
+  }
+
+  const requestId =
+    rawBody.requestId !== undefined ? String(rawBody.requestId).trim() : undefined;
+  if (
+    requestId !== undefined &&
+    (!requestId || !/^[A-Za-z0-9._:-]{6,120}$/.test(requestId))
+  ) {
+    return { ok: false, code: "VALIDATION_ERROR", error: "Invalid requestId format." };
+  }
+
+  const normalizeMappings = (arr: any) =>
+    (Array.isArray(arr) ? arr : []).map((m: any) => ({
+      ledgerId: stripHashId(m?.ledgerId),
+      subOrderTarget: {
+        targetKey: m?.subOrderTarget?.targetKey
+          ? String(m.subOrderTarget.targetKey).trim()
+          : undefined,
+        id: m?.subOrderTarget?.id ? String(m.subOrderTarget.id).trim() : undefined,
+        subOrderId: m?.subOrderTarget?.subOrderId
+          ? String(m.subOrderTarget.subOrderId).trim()
+          : undefined,
+        supplierSubOrderNo: m?.subOrderTarget?.supplierSubOrderNo
+          ? String(m.subOrderTarget.supplierSubOrderNo).trim()
+          : undefined,
+        subOrderNo: m?.subOrderTarget?.subOrderNo
+          ? String(m.subOrderTarget.subOrderNo).trim()
+          : undefined,
+        buyerRequestNo: m?.subOrderTarget?.buyerRequestNo
+          ? String(m.subOrderTarget.buyerRequestNo).trim()
+          : undefined,
+        orderNo: m?.subOrderTarget?.orderNo
+          ? String(m.subOrderTarget.orderNo).trim()
+          : undefined,
+        itemRef: m?.subOrderTarget?.itemRef
+          ? String(m.subOrderTarget.itemRef).trim()
+          : undefined,
+        compositeKey: m?.subOrderTarget?.compositeKey
+          ? String(m.subOrderTarget.compositeKey).trim()
+          : undefined,
+        fallbackSubIndex:
+          typeof m?.subOrderTarget?.fallbackSubIndex === "number"
+            ? m.subOrderTarget.fallbackSubIndex
+            : undefined,
+      },
+    }));
+
+  const buyerMappings = normalizeMappings(rawBody.buyerMappings);
+  const supplierMappings = normalizeMappings(rawBody.supplierMappings);
+
+  if (buyerMappings.length === 0 && supplierMappings.length === 0) {
+    return {
+      ok: false,
+      code: "VALIDATION_ERROR",
+      error: "At least one Buyer or Supplier Ledger mapping is required.",
+    };
+  }
+
+  return {
+    ok: true,
+    input: {
+      orderId,
+      reason,
+      buyerMappings,
+      supplierMappings,
+      expectedEditVersion:
+        rawBody.expectedEditVersion !== undefined
+          ? Number(rawBody.expectedEditVersion)
+          : undefined,
+      requestId,
+    },
+  };
+}
+
+/**
+ * Read-only inspection of a PO's sub-order <-> Ledger link health for Admin repair UI.
+ */
+export async function fetchServerPoLedgerLinkageReport(
+  orderId: string,
+  verifiedActor: VerifiedEditorActor,
+  options?: { adapter?: ServerCorrectionFirestoreAdapter | null }
+): Promise<{
+  statusCode: number;
+  body: {
+    success: boolean;
+    report?: PoLedgerLinkageReport;
+    code?: string;
+    error?: string;
+  };
+}> {
+  if (!verifiedActor || !verifiedActor.uid || !verifiedActor.email) {
+    return {
+      statusCode: 401,
+      body: {
+        success: false,
+        code: "UNAUTHORIZED",
+        error: "Authenticated administrator identity is required.",
+      },
+    };
+  }
+
+  const cleanId = stripHashId(orderId);
+  if (!cleanId) {
+    return {
+      statusCode: 400,
+      body: { success: false, code: "VALIDATION_ERROR", error: "Order ID is required." },
+    };
+  }
+
+  const adapter =
+    options && "adapter" in options
+      ? options.adapter
+      : createFirebaseAdminCorrectionAdapter();
+
+  if (!adapter || !adapter.readOrderAndLedgers) {
+    return {
+      statusCode: 503,
+      body: {
+        success: false,
+        code: "FIREBASE_ADMIN_UNCONFIGURED",
+        error:
+          "Server-side Firebase Admin credentials are required to inspect PO-Ledger linkage.",
+      },
+    };
+  }
+
+  try {
+    const { order, ledgers } = await adapter.readOrderAndLedgers(cleanId);
+    if (!order) {
+      return {
+        statusCode: 404,
+        body: {
+          success: false,
+          code: "NOT_FOUND",
+          error: `Purchase Order placed_orders/${cleanId} was not found in Firestore.`,
+        },
+      };
+    }
+
+    const report = inspectPoLedgerLinkage(order, ledgers);
+    return { statusCode: 200, body: { success: true, report } };
+  } catch (err: any) {
+    return {
+      statusCode: 500,
+      body: {
+        success: false,
+        code: "LINKAGE_INSPECT_FAILED",
+        error: err?.message || "Failed to inspect PO Ledger links.",
+      },
+    };
+  }
+}
+
+/**
+ * Executes an authenticated, atomic Firestore transaction assigning permanent
+ * non-positional subOrderId identifiers to historical sub-orders and linked Ledger docs.
+ */
+export async function executeServerLegacyLinkRepair(
+  rawBody: any,
+  verifiedActor: VerifiedEditorActor,
+  options?: { adapter?: ServerCorrectionFirestoreAdapter | null }
+): Promise<{
+  statusCode: number;
+  body: {
+    success: boolean;
+    error?: string;
+    code?: string;
+    plan?: LegacyLinkRepairPlan;
+    order?: any;
+    updatedLedgers?: any[];
+    auditLog?: PlacedOrderEditLog;
+    affectedLedgerDocIds?: string[];
+  };
+}> {
+  if (!verifiedActor || !verifiedActor.uid || !verifiedActor.email) {
+    return {
+      statusCode: 401,
+      body: {
+        success: false,
+        code: "UNAUTHORIZED",
+        error: "Authenticated administrator identity is required.",
+      },
+    };
+  }
+
+  const validation = validateLinkRepairRequestPayload(rawBody);
+  if (validation.ok === false) {
+    return {
+      statusCode: 400,
+      body: {
+        success: false,
+        code: validation.code,
+        error: validation.error,
+      },
+    };
+  }
+
+  const { input } = validation;
+  const adapter =
+    options && "adapter" in options
+      ? options.adapter
+      : createFirebaseAdminCorrectionAdapter();
+
+  if (!adapter) {
+    return {
+      statusCode: 503,
+      body: {
+        success: false,
+        code: "FIREBASE_ADMIN_UNCONFIGURED",
+        error:
+          "Server-side Firebase Admin credentials are required to repair legacy PO Ledger links.",
+      },
+    };
+  }
+
+  const requestId =
+    input.requestId || `REPAIR_${stripHashId(input.orderId)}_${Date.now().toString(36)}`;
+
+  try {
+    const txResult = await adapter.runTransaction<{
+      ok: boolean;
+      code?: string;
+      error?: string;
+      plan?: LegacyLinkRepairPlan;
+    }>(async (tx) => {
+      const currentOrder = await tx.getPlacedOrder(input.orderId);
+      if (!currentOrder) {
+        return {
+          ok: false,
+          code: "VALIDATION_ERROR",
+          error: `Purchase Order placed_orders/${input.orderId} was not found in Firestore.`,
+        };
+      }
+
+      const existingLog = await tx.getExistingEditLog(requestId);
+      if (existingLog) {
+        return {
+          ok: false,
+          code: "DUPLICATE_REQUEST",
+          error:
+            "Duplicate repair submission detected: this request has already been committed.",
+        };
+      }
+
+      const poCandidates = buildPoQueryCandidates(currentOrder);
+      const ledgerDocs = await tx.getPoLedgers(poCandidates);
+
+      const planRes = planLegacyLedgerLinkRepair(
+        currentOrder,
+        ledgerDocs,
+        { ...input, requestId },
+        verifiedActor,
+        {
+          timestampValue: tx.serverTimestampSentinel,
+          timestampIso: tx.nowIso,
+        }
+      );
+
+      if (planRes.ok === false) {
+        return { ok: false, code: planRes.code, error: planRes.error };
+      }
+
+      const { plan } = planRes;
+      tx.setPlacedOrderMerge(input.orderId, plan.updatedOrderUpdateFields);
+      for (const u of plan.ledgerPatchUpdates) {
+        tx.setLedgerMerge(u.ledgerId, u.patch);
+      }
+      tx.createEditLog(plan.auditLog.id, plan.auditLog);
+
+      return { ok: true, plan };
+    });
+
+    if (!txResult.ok || !txResult.plan) {
+      return {
+        statusCode: mapFailureCodeToHttpStatus(txResult.code),
+        body: {
+          success: false,
+          code: txResult.code || "VALIDATION_ERROR",
+          error: txResult.error || "Legacy link repair rejected.",
+        },
+      };
+    }
+
+    const clientAuditLog: PlacedOrderEditLog = {
+      ...txResult.plan.auditLog,
+      timestamp: txResult.plan.auditLog.timestampIso,
+    };
+
+    return {
+      statusCode: 200,
+      body: {
+        success: true,
+        plan: {
+          ...txResult.plan,
+          auditLog: clientAuditLog,
+        },
+        order: txResult.plan.mergedOrderData,
+        updatedLedgers: txResult.plan.ledgerPatchUpdates.map((u) => u.merged),
+        auditLog: clientAuditLog,
+        affectedLedgerDocIds: txResult.plan.affectedLedgerDocIds,
+      },
+    };
+  } catch (err: any) {
+    return {
+      statusCode: 500,
+      body: {
+        success: false,
+        code: "TRANSACTION_FAILED",
+        error:
+          err?.message ||
+          "Server Firestore transaction failed during link repair and rolled back cleanly.",
       },
     };
   }
