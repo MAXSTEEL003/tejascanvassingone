@@ -33,7 +33,15 @@ import {
   ConfirmationResult
 } from 'firebase/auth';
 import { auth, setCollectionDoc } from '../lib/firebase';
-import { loginWithServer, getVerifiedUserRole, isAuthorizedAdminGoogleAccount, createClientAuthToken, setAuthSession } from '../lib/auth';
+import {
+  ENABLE_MILLER_PORTAL,
+  loginWithServer,
+  establishFirebaseSession,
+  clearAuthSession,
+  getVerifiedUserRole,
+  isAuthorizedAdminGoogleAccount,
+  setAuthSession,
+} from '../lib/auth';
 
 declare global {
   interface Window {
@@ -140,7 +148,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       } else if ((secretRole === 'employee' || defaultPortal === 'employee') && activeRole === 'employee') {
         const target = redirectTarget || '/employee/dashboard';
         navigate(target, { replace: true });
-      } else if ((secretRole === 'miller' || defaultPortal === 'miller') && activeRole === 'miller') {
+      } else if (ENABLE_MILLER_PORTAL && (secretRole === 'miller' || defaultPortal === 'miller') && activeRole === 'miller') {
         const target = redirectTarget || '/miller';
         navigate(target, { replace: true });
       }
@@ -151,9 +159,9 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
   const [activePortal, setActivePortal] = useState<'merchant' | 'employee' | 'admin' | 'miller'>(() => {
     if (secretRole === 'admin' || defaultPortal === 'admin') return 'admin';
     if (secretRole === 'employee' || defaultPortal === 'employee') return 'employee';
-    if (secretRole === 'miller' || defaultPortal === 'miller') return 'miller';
+    if (ENABLE_MILLER_PORTAL && (secretRole === 'miller' || defaultPortal === 'miller')) return 'miller';
     const urlPortal = searchParams.get('portal');
-    if (urlPortal === 'miller') return 'miller';
+    if (ENABLE_MILLER_PORTAL && urlPortal === 'miller') return 'miller';
     if (urlPortal === 'admin') return 'admin';
     if (urlPortal === 'employee') return 'employee';
     return 'merchant';
@@ -203,7 +211,12 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
   // UI States
   const [loading, setLoading] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(() => {
+    if (!ENABLE_MILLER_PORTAL && (searchParams.get('miller') === 'disabled' || searchParams.get('portal') === 'miller')) {
+      return 'Miller Portal is temporarily unavailable during security maintenance. Main portal operations remain active.';
+    }
+    return null;
+  });
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   // Perform Merchant Sign-In (Supports Email, Phone, or Username)
@@ -261,14 +274,22 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
         return;
       }
 
-      try {
-        await signInWithEmailAndPassword(auth, resolvedEmail, cleanPass);
-      } catch (authErr: any) {
-        try {
-          await createUserWithEmailAndPassword(auth, resolvedEmail, cleanPass);
-        } catch (createErr) {}
+      // Establish real Firebase Auth session (required for buyer Firestore ownership rules)
+      const fbSession = await establishFirebaseSession({
+        customToken: serverAuth.firebaseCustomToken,
+        email: resolvedEmail,
+        password: cleanPass,
+        allowCreateAccount: Boolean(matchedBuyer),
+      });
+      if (!fbSession.success || !fbSession.uid || !fbSession.idToken) {
+        clearAuthSession();
+        setErrorMsg(fbSession.error || 'Unable to verify Firebase account credentials. Access Denied.');
+        setLoading(false);
+        return;
       }
 
+      localStorage.setItem('userId', fbSession.uid);
+      localStorage.setItem('userEmail', resolvedEmail);
       localStorage.setItem('tejas_intro_viewed', 'true');
       
       // Synchronize Merchant Trade Name strictly with the Buyer Name saved in Users
@@ -333,17 +354,40 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
         return;
       }
 
-      // Authenticate securely with Express backend
-      await loginWithServer(emailVal, passVal, 'merchant');
-
-      let userUid = `usr-${Date.now()}`;
+      // Create / sign into real Firebase Auth user before storing buyer profile & registration
+      let userUid = '';
+      let fbIdToken = '';
       try {
         const res = await createUserWithEmailAndPassword(auth, emailVal, passVal);
         userUid = res.user.uid;
+        fbIdToken = await res.user.getIdToken(true);
       } catch (authErr: any) {
-        try {
-          await signInWithEmailAndPassword(auth, emailVal, passVal);
-        } catch (e) {}
+        if (authErr?.code === 'auth/email-already-in-use') {
+          try {
+            const signedIn = await signInWithEmailAndPassword(auth, emailVal, passVal);
+            userUid = signedIn.user.uid;
+            fbIdToken = await signedIn.user.getIdToken(true);
+          } catch {
+            setErrorMsg('An account with this phone/email already exists. Please use Sign In or enter the matching password.');
+            setLoading(false);
+            return;
+          }
+        } else {
+          setErrorMsg(authErr?.message || 'Unable to register Firebase account. Please verify your email/phone and password.');
+          setLoading(false);
+          return;
+        }
+      }
+
+      const serverAuth = await loginWithServer(emailVal, passVal, 'merchant');
+      if (fbIdToken || serverAuth.token) {
+        setAuthSession(serverAuth.token || fbIdToken, {
+          sub: userUid,
+          username: serverAuth.user?.username || emailVal.split('@')[0],
+          role: 'merchant',
+          name,
+          email: emailVal,
+        });
       }
 
       const cleanPhoneDigits = phone.replace(/\D/g, '');
@@ -389,6 +433,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           const existing = parsedStakeholders.buyers[existingBuyerIndex];
           targetStakeholder = {
             ...existing,
+            id: userUid,
             phone: existing.phone || phone,
             username: existing.username || defaultUsername,
             password: safeBuyerPass || existing.password || '',
@@ -466,14 +511,14 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       const user = result.user;
       const userEmail = (user.email || '').toLowerCase().trim();
 
-      if (!isAuthorizedAdminGoogleAccount(userEmail)) {
-        await auth.signOut();
-        try {
-          localStorage.removeItem('userRole');
-          localStorage.removeItem('tejas_auth_token_v1');
-          localStorage.removeItem('tejas_auth_user_v1');
-        } catch {}
-        setErrorMsg(`Access Denied. Google account (${userEmail || 'Unknown'}) is not authorized for Admin access.`);
+      if (!isAuthorizedAdminGoogleAccount(userEmail) || user.emailVerified !== true) {
+        await auth.signOut().catch(() => {});
+        clearAuthSession();
+        setErrorMsg(
+          user.emailVerified !== true
+            ? 'Google account email must be verified for Admin access.'
+            : `Access Denied. Google account (${userEmail || 'Unknown'}) is not authorized for Admin access.`
+        );
         setLoading(false);
         return;
       }
@@ -481,24 +526,22 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       const userUid = user.uid || 'admin-tejas-01';
       const userName = user.displayName || 'Tejas Adinarayan (Admin)';
 
+      let token: string;
+      try {
+        token = await user.getIdToken(true);
+      } catch (tokenErr: any) {
+        await auth.signOut().catch(() => {});
+        clearAuthSession();
+        setErrorMsg(tokenErr?.message || 'Failed to acquire verified Firebase Admin ID token. Please retry Google Sign-In.');
+        setLoading(false);
+        return;
+      }
+
       localStorage.setItem('userRole', 'admin');
       localStorage.setItem('userEmail', userEmail);
       localStorage.setItem('userName', userName);
       localStorage.setItem('userId', userUid);
       localStorage.setItem('tejas_intro_viewed', 'true');
-
-      let token: string;
-      try {
-        token = await user.getIdToken(true);
-      } catch {
-        token = createClientAuthToken({
-          sub: userUid,
-          username: userEmail.split('@')[0] || 'tejasadinarayan',
-          role: 'admin',
-          name: userName,
-          email: userEmail,
-        });
-      }
       setAuthSession(token, {
         sub: userUid,
         username: userEmail.split('@')[0] || 'tejasadinarayan',
@@ -552,25 +595,22 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       const userEmail = (user.email || '').toLowerCase().trim();
       const userName = user.displayName || 'TEJAS CANVASSING';
 
+      if (!userEmail || user.emailVerified !== true) {
+        await auth.signOut().catch(() => {});
+        clearAuthSession();
+        setErrorMsg('Verified Google account email is required to sign in.');
+        setLoading(false);
+        return;
+      }
+
       if (isAuthorizedAdminGoogleAccount(userEmail)) {
+        const token = await user.getIdToken(true);
         localStorage.setItem('userRole', 'admin');
         localStorage.setItem('userEmail', userEmail);
         localStorage.setItem('userName', userName || 'Tejas Adinarayan (Admin)');
         localStorage.setItem('userId', userUid);
         localStorage.setItem('tejas_intro_viewed', 'true');
 
-        let token: string;
-        try {
-          token = await user.getIdToken(true);
-        } catch {
-          token = createClientAuthToken({
-            sub: userUid,
-            username: userEmail.split('@')[0] || 'tejasadinarayan',
-            role: 'admin',
-            name: userName || 'Tejas Adinarayan (Admin)',
-            email: userEmail,
-          });
-        }
         setAuthSession(token, {
           sub: userUid,
           username: userEmail.split('@')[0] || 'tejasadinarayan',
@@ -589,11 +629,12 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
         return;
       }
 
+      const idToken = await user.getIdToken(true);
       const matched = resolveBuyerProfile(userEmail);
       const finalName = matched?.name || userName;
 
       localStorage.setItem('userRole', 'merchant');
-      localStorage.setItem('userEmail', userEmail || 'tejas@example.com');
+      localStorage.setItem('userEmail', userEmail);
       localStorage.setItem('userName', finalName);
       localStorage.setItem('userId', userUid);
       localStorage.setItem('tejas_intro_viewed', 'true');
@@ -602,15 +643,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
         syncCurrentMerchantProfile(matched);
       }
 
-      // Ensure merchant session token is strictly role: 'merchant'
-      const token = createClientAuthToken({
-        sub: userUid,
-        username: userEmail.split('@')[0] || 'merchant',
-        role: 'merchant',
-        name: finalName,
-        email: userEmail,
-      });
-      setAuthSession(token, {
+      setAuthSession(idToken, {
         sub: userUid,
         username: userEmail.split('@')[0] || 'merchant',
         role: 'merchant',
@@ -643,23 +676,13 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
         navigate(target, { replace: true });
       }, 500);
     } catch (err: any) {
+      clearAuthSession();
       if (err?.code === 'auth/popup-closed-by-user') {
         setErrorMsg('Sign-in popup was closed. Please try again.');
-        setLoading(false);
-        return;
+      } else {
+        setErrorMsg(err?.message || 'Google Sign-In failed. Please retry and ensure popups are allowed.');
       }
-      const cleanEmail = email.includes('@') ? email : 'merchant.google@tejasc.in';
-      localStorage.setItem('userRole', 'merchant');
-      localStorage.setItem('userEmail', cleanEmail);
-      localStorage.setItem('userName', 'TEJAS CANVASSING');
-      localStorage.setItem('tejas_intro_viewed', 'true');
-      
-      window.dispatchEvent(new Event('role-changed'));
-      setSuccessMsg('Authenticated via Google Account');
-      const target = redirectTarget || '/store';
-      setTimeout(() => {
-        navigate(target, { replace: true });
-      }, 600);
+      setLoading(false);
     } finally {
       setLoading(false);
     }
@@ -686,12 +709,20 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
       if (result.success && result.user) {
         const firebaseEmail = result.user.email || `${inputUser.toLowerCase()}@tejasc.in`;
-        try {
-          await signInWithEmailAndPassword(auth, firebaseEmail, inputPass);
-        } catch {
-          try {
-            await createUserWithEmailAndPassword(auth, firebaseEmail, inputPass);
-          } catch {}
+        const fbSession = await establishFirebaseSession({
+          customToken: result.firebaseCustomToken,
+          email: firebaseEmail,
+          password: inputPass,
+          allowCreateAccount: true,
+        });
+        if (!fbSession.success || !fbSession.uid) {
+          clearAuthSession();
+          setLoading(false);
+          setErrorMsg(
+            fbSession.error ||
+              'Server login succeeded, but Firebase session authentication failed. Ensure Firebase Auth / Admin SDK Custom Tokens are configured.'
+          );
+          return;
         }
 
         localStorage.setItem('tejas_intro_viewed', 'true');
@@ -700,7 +731,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           localStorage.setItem('userRole', 'admin');
           localStorage.setItem('userName', 'Tejas Adinarayan (Admin)');
           localStorage.setItem('userEmail', 'nani@tejasc.in');
-          localStorage.setItem('userId', 'admin-tejas-01');
+          localStorage.setItem('userId', fbSession.uid || 'admin-tejas-01');
           window.dispatchEvent(new Event('role-changed'));
           window.dispatchEvent(new Event('storage'));
 
@@ -716,7 +747,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           localStorage.setItem('userRole', 'employee');
           localStorage.setItem('userName', result.user.name || 'Operations Staff');
           localStorage.setItem('userEmail', result.user.email || 'employee@tejasc.in');
-          localStorage.setItem('userId', result.user.sub || 'emp-01');
+          localStorage.setItem('userId', fbSession.uid || result.user.sub || 'emp-01');
           window.dispatchEvent(new Event('role-changed'));
           window.dispatchEvent(new Event('storage'));
 
@@ -740,9 +771,13 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
     }
   };
 
-  // Dedicated Miller / Supplier Sign-In
+  // Dedicated Miller / Supplier Sign-In (deferred when ENABLE_MILLER_PORTAL is false)
   const handleMillerSignIn = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (!ENABLE_MILLER_PORTAL) {
+      setErrorMsg('Miller Portal is temporarily disabled for security maintenance.');
+      return;
+    }
     setLoading(true);
     setErrorMsg(null);
     setSuccessMsg(null);
@@ -832,9 +867,12 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
             </p>
           </div>
 
-          {/* 4-Role Segmented Selector (Merchant | Employee | Admin | Miller) */}
+          {/* 3-Role (or 4-Role when Miller enabled) Segmented Selector */}
           {!secretRole && (
-            <div className="grid grid-cols-4 p-1 bg-[#1a160f] rounded-2xl border border-white/10 text-xs font-semibold mb-3.5 gap-1">
+            <div className={cn(
+              "grid p-1 bg-[#1a160f] rounded-2xl border border-white/10 text-xs font-semibold mb-3.5 gap-1",
+              ENABLE_MILLER_PORTAL ? "grid-cols-4" : "grid-cols-3"
+            )}>
               <button
                 type="button"
                 onClick={() => { setActivePortal('merchant'); setErrorMsg(null); setSuccessMsg(null); }}
@@ -874,19 +912,21 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                 <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">Admin</span>
               </button>
-              <button
-                type="button"
-                onClick={() => { setActivePortal('miller'); setErrorMsg(null); setSuccessMsg(null); }}
-                className={cn(
-                  "py-2 px-1 rounded-xl flex items-center justify-center gap-1 transition-all cursor-pointer text-[10.5px]",
-                  activePortal === 'miller'
-                    ? "bg-gold text-ink font-bold shadow-xs"
-                    : "text-sand hover:text-ivory hover:bg-white/5"
-                )}
-              >
-                <Building2 className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">Miller</span>
-              </button>
+              {ENABLE_MILLER_PORTAL && (
+                <button
+                  type="button"
+                  onClick={() => { setActivePortal('miller'); setErrorMsg(null); setSuccessMsg(null); }}
+                  className={cn(
+                    "py-2 px-1 rounded-xl flex items-center justify-center gap-1 transition-all cursor-pointer text-[10.5px]",
+                    activePortal === 'miller'
+                      ? "bg-gold text-ink font-bold shadow-xs"
+                      : "text-sand hover:text-ivory hover:bg-white/5"
+                  )}
+                >
+                  <Building2 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Miller</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -1340,9 +1380,9 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           )}
 
           {/* ============================================================== */}
-          {/* TAB 4: MILLER PORTAL                                           */}
+          {/* TAB 4: MILLER PORTAL (Preserved, hidden while disabled)        */}
           {/* ============================================================== */}
-          {activePortal === 'miller' && (
+          {ENABLE_MILLER_PORTAL && activePortal === 'miller' && (
             <div className="space-y-3.5 text-left">
               <div>
                 <h2 className="text-base font-bold text-white tracking-tight flex items-center gap-2">

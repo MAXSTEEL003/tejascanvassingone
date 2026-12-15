@@ -373,6 +373,72 @@ export interface VerifyFirebaseIdTokenOptions {
  *    - Probes Google Identity Toolkit for live user account disabled/revocation status
  *    - Fails closed on dispatch endpoints if account-status check cannot be completed
  */
+const RESERVED_FIREBASE_CLAIMS = new Set([
+  "acr",
+  "amr",
+  "at_hash",
+  "aud",
+  "auth_time",
+  "azp",
+  "cnf",
+  "c_hash",
+  "email",
+  "email_verified",
+  "exp",
+  "firebase",
+  "iat",
+  "iss",
+  "jti",
+  "nbf",
+  "nonce",
+  "phone_number",
+  "picture",
+  "sub",
+  "uid",
+  "user_id",
+]);
+
+/**
+ * Mints a server-signed Firebase Custom Token via Firebase Admin SDK so
+ * non-Google logins (Password Admin, Operations Staff, verified pre-registered Buyers)
+ * receive a genuine `request.auth` session with authoritative custom role claims.
+ */
+export async function mintFirebaseCustomToken(
+  uid: string,
+  claims: Record<string, any> = {}
+): Promise<{ token: string | null; error?: string }> {
+  const cleanUid = String(uid || "").trim();
+  if (!cleanUid || cleanUid.length > 128) {
+    return { token: null, error: "Invalid Firebase UID for custom token." };
+  }
+
+  const adminApp = getFirebaseAdminApp();
+  if (!adminApp) {
+    return { token: null, error: "firebase_admin_not_configured" };
+  }
+
+  const sanitizedClaims: Record<string, any> = {};
+  for (const [k, v] of Object.entries(claims || {})) {
+    if (!RESERVED_FIREBASE_CLAIMS.has(k) && v !== undefined) {
+      sanitizedClaims[k] = v;
+    }
+  }
+
+  try {
+    const adminAuth = getAuth(adminApp);
+    // Reject disabled Firebase Auth accounts before minting a Custom Token
+    const existingUser = await adminAuth.getUser(cleanUid).catch(() => null);
+    if (existingUser && existingUser.disabled === true) {
+      return { token: null, error: "user_disabled" };
+    }
+    const token = await adminAuth.createCustomToken(cleanUid, sanitizedClaims);
+    return { token };
+  } catch (err: any) {
+    console.warn("[Firebase Custom Token] Failed to create custom token:", err?.message || err);
+    return { token: null, error: err?.code || err?.message || "custom_token_failed" };
+  }
+}
+
 export async function verifyFirebaseIdToken(
   token: string,
   expectedProjectId?: string,
@@ -505,21 +571,30 @@ export async function verifyFirebaseIdToken(
       return { valid: false, error: "Subject ('sub') must be a non-empty string." };
     }
 
-    // STRICT email_verified === true requirement: Missing or false values must be rejected
-    if (payload.email_verified !== true) {
-      return {
-        valid: false,
-        error: "Firebase user email is not verified (email_verified must be strictly true). Missing or unverified email is rejected.",
-      };
-    }
+    const isCustomAdminClaimToken =
+      payload?.firebase?.sign_in_provider === "custom" &&
+      payload?.role === "admin" &&
+      payload?.admin === true;
 
-    // Authorized Admin Whitelist Check
-    const email = (payload.email || "").toLowerCase().trim();
-    const authorizedEmails = getAuthorizedAdminEmails();
-    const isAuthorized = authorizedEmails.includes(email);
+    let email = (payload.email || "").toLowerCase().trim();
+    if (!isCustomAdminClaimToken) {
+      // STRICT email_verified === true requirement: Missing or false values must be rejected
+      if (payload.email_verified !== true) {
+        return {
+          valid: false,
+          error: "Firebase user email is not verified (email_verified must be strictly true). Missing or unverified email is rejected.",
+        };
+      }
 
-    if (!isAuthorized) {
-      return { valid: false, error: `User (${email}) is not authorized for Admin access.` };
+      // Authorized Admin Whitelist Check
+      const authorizedEmails = getAuthorizedAdminEmails();
+      const isAuthorized = authorizedEmails.includes(email);
+
+      if (!isAuthorized) {
+        return { valid: false, error: `User (${email}) is not authorized for Admin access.` };
+      }
+    } else if (!email) {
+      email = "nani@tejasc.in";
     }
 
     // Cryptographic Signature Verification

@@ -6,9 +6,11 @@ import {
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
-  collection, 
-  getDocs, 
-  setDoc, 
+  collection,
+  getDocs,
+  query,
+  where,
+  setDoc,
   addDoc,
   doc, 
   deleteDoc, 
@@ -235,6 +237,7 @@ export async function getSingleDoc(collectionName: string, docId: string): Promi
   }
 
   try {
+    await waitForFirebaseAuthIfSessionPresent();
     const rawId = String(docId).trim().replace(/^#/, '');
     const docRef = doc(db, collectionName, rawId);
     let snap = await getDoc(docRef);
@@ -432,6 +435,63 @@ function getLocalBackup(collectionName: string): any[] | null {
   return null;
 }
 
+// Ensure Firebase Auth IndexedDB persistence has initialized before Firestore calls when a signed-in role exists
+async function waitForFirebaseAuthIfSessionPresent(): Promise<void> {
+  try {
+    if (typeof window === 'undefined') return;
+    const callerRole = getCurrentCallerRole();
+    if (!callerRole || auth.currentUser) return;
+    if (typeof auth.authStateReady === 'function') {
+      await Promise.race([
+        auth.authStateReady(),
+        new Promise((resolve) => setTimeout(resolve, 1500))
+      ]).catch(() => {});
+    }
+  } catch {}
+}
+
+// Fetch collection docs scoped by caller ownership for Buyers/Merchants so Firestore Rules never reject unscoped scans
+async function getScopedCollectionSnapshots(collectionName: string): Promise<any[]> {
+  const callerRole = getCurrentCallerRole();
+  const uid = auth.currentUser?.uid || (typeof window !== 'undefined' ? localStorage.getItem('userId') : null);
+  const merchantOwnerCollections = ['placed_orders', 'orders', 'procurement_requests', 'buyer_registration_requests'];
+
+  if (callerRole === 'merchant' && merchantOwnerCollections.includes(collectionName)) {
+    if (!auth.currentUser) return [];
+    const queries = [
+      getDocs(query(collection(db, collectionName), where('buyerId', '==', auth.currentUser.uid))).catch(() => null),
+      getDocs(query(collection(db, collectionName), where('userId', '==', auth.currentUser.uid))).catch(() => null),
+    ];
+    if (collectionName === 'placed_orders') {
+      queries.push(
+        getDocs(query(collection(db, collectionName), where('buyerIds', 'array-contains', auth.currentUser.uid))).catch(() => null)
+      );
+    }
+    if (auth.currentUser.emailVerified && auth.currentUser.email) {
+      queries.push(
+        getDocs(query(collection(db, collectionName), where('buyerEmail', '==', auth.currentUser.email))).catch(() => null),
+        getDocs(query(collection(db, collectionName), where('email', '==', auth.currentUser.email))).catch(() => null)
+      );
+    }
+    const snaps = await Promise.all(queries);
+    const docs: any[] = [];
+    snaps.forEach((s) => {
+      if (s && Array.isArray(s.docs)) docs.push(...s.docs);
+    });
+    return docs;
+  }
+
+  if (callerRole === 'merchant' && collectionName === 'stakeholders') {
+    if (!uid && !auth.currentUser?.uid) return [];
+    const targetId = auth.currentUser?.uid || uid;
+    const snap = await getDoc(doc(db, 'stakeholders', String(targetId))).catch(() => null);
+    return snap && snap.exists() ? [snap] : [];
+  }
+
+  const querySnapshot = await getDocs(collection(db, collectionName));
+  return querySnapshot.docs;
+}
+
 // Background fresh fetch & sync worker
 async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[]> {
   const inFlight = inFlightQueries.get(collectionName);
@@ -441,10 +501,11 @@ async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[
 
   const queryPromise = (async () => {
     try {
-      const querySnapshot = await getDocs(collection(db, collectionName));
+      await waitForFirebaseAuthIfSessionPresent();
+      const rawDocs = await getScopedCollectionSnapshots(collectionName);
       const itemsMap = new Map<string, any>();
-      
-      querySnapshot.forEach((docSnap) => {
+
+      rawDocs.forEach((docSnap) => {
         const docData = docSnap.data();
         const rawId = docSnap.id.replace(/^#/, '');
         const canonicalKey = rawId.toLowerCase();
@@ -661,6 +722,7 @@ export async function setCollectionDoc(collectionName: string, docId: string, da
   }
 
   try {
+    await waitForFirebaseAuthIfSessionPresent();
     const rawId = String(docId).trim().replace(/^#/, '');
     const cleanData = JSON.parse(JSON.stringify(data));
     if (cleanData && typeof cleanData === 'object' && cleanData.id) {
@@ -724,7 +786,19 @@ export async function runPlacedOrderTransaction<T = any>(
 // Helper: Real-time listener on a collection
 export function subscribeCollectionDocs(collectionName: string, callback: (docs: any[]) => void): () => void {
   try {
-    return onSnapshot(collection(db, collectionName), (snapshot) => {
+    const callerRole = getCurrentCallerRole();
+    const uid = auth.currentUser?.uid;
+    const merchantScoped = ['placed_orders', 'orders', 'procurement_requests', 'buyer_registration_requests'];
+    const targetRef =
+      callerRole === 'merchant' && merchantScoped.includes(collectionName)
+        ? (uid ? query(collection(db, collectionName), where('buyerId', '==', uid)) : null)
+        : collection(db, collectionName);
+
+    if (!targetRef) {
+      return () => {};
+    }
+
+    return onSnapshot(targetRef, (snapshot) => {
       const docs = snapshot.docs.map(d => {
         const rawId = d.id.replace(/^#/, '');
         return { id: rawId, ...d.data() };

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Navigate, Outlet, useLocation } from 'react-router-dom';
-import { getVerifiedUserRole } from '../lib/auth';
+import { getVerifiedUserRole, ENABLE_MILLER_PORTAL, clearAuthSession } from '../lib/auth';
 
 /**
  * AdminRoute: Strictly guards routes meant exclusively for Administrator.
@@ -127,7 +127,7 @@ export function MerchantRoute({ allowPublic = false }: { allowPublic?: boolean }
  * - If allowPublic is true: allows direct access.
  * - Otherwise: redirects to /login?portal=miller.
  */
-export function MillerRoute({ allowPublic = true }: { allowPublic?: boolean }) {
+export function MillerRoute({ allowPublic = false }: { allowPublic?: boolean }) {
   const [role, setRole] = useState<'admin' | 'employee' | 'merchant' | 'miller' | null>(() => getVerifiedUserRole());
   const location = useLocation();
 
@@ -140,6 +140,13 @@ export function MillerRoute({ allowPublic = true }: { allowPublic?: boolean }) {
       window.removeEventListener('role-changed', handleSync);
     };
   }, []);
+
+  if (!ENABLE_MILLER_PORTAL) {
+    if (role === 'miller') {
+      clearAuthSession();
+    }
+    return <Navigate to="/login?portal=merchant&miller=disabled" state={{ from: location }} replace />;
+  }
 
   if (role === 'miller' || role === 'admin' || allowPublic) {
     return <Outlet />;

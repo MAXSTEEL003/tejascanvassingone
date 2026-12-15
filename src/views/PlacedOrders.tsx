@@ -51,7 +51,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { cn, formatINR, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds, addDeletedPlacedOrderIds, removeDeletedPlacedOrderId, addDeletedProcurementIds, resolveBuyerProfile as resolveActiveBuyerProfile } from '../lib/utils';
-import { getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, markLedgerEntriesAsArrived, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, removeArrivalEntryForSubOrder, db, runPlacedOrderTransaction } from '../lib/firebase';
+import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, markLedgerEntriesAsArrived, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, removeArrivalEntryForSubOrder, db, runPlacedOrderTransaction } from '../lib/firebase';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard, applyWhatsAppFailureGuard } from '../utils/orderNotificationMerge';
 import {
   applySubOrderArrivalUpdate,
@@ -61,7 +61,7 @@ import {
   resolveUniqueSubOrderIndex,
   type SubOrderArrivalSpec
 } from '../utils/arrivalOrderMerge';
-import { collection, onSnapshot } from 'firebase/firestore';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { verifyActionWithServer, getVerifiedUserRole } from '../lib/auth';
 import { generateSupplierPOEmailHtml, generateSupplierPOA4PrintHtml, printPoDocument, resolveBuyerProfile, formatPoDate, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
 import { buildPoPdfDocument, getPoPdfFileName } from '../utils/poPdfGenerator';
@@ -2145,13 +2145,25 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     let unsubProc: (() => void) | null = null;
 
     try {
-      unsubPlaced = onSnapshot(collection(db, 'placed_orders'), () => {
-        if (isMounted) loadOrders();
-      }, (err) => console.warn('Placed orders snapshot notice:', err?.message || err));
+      const uid = auth.currentUser?.uid;
+      const placedTarget = isMerchant
+        ? (uid ? query(collection(db, 'placed_orders'), where('buyerIds', 'array-contains', uid)) : null)
+        : collection(db, 'placed_orders');
+      const procTarget = isMerchant
+        ? (uid ? query(collection(db, 'procurement_requests'), where('buyerId', '==', uid)) : null)
+        : collection(db, 'procurement_requests');
 
-      unsubProc = onSnapshot(collection(db, 'procurement_requests'), () => {
-        if (isMounted) loadOrders();
-      }, (err) => console.warn('Procurement requests snapshot notice in PlacedOrders:', err?.message || err));
+      if (placedTarget) {
+        unsubPlaced = onSnapshot(placedTarget, () => {
+          if (isMounted) loadOrders();
+        }, (err) => console.warn('Placed orders snapshot notice:', err?.message || err));
+      }
+
+      if (procTarget) {
+        unsubProc = onSnapshot(procTarget, () => {
+          if (isMounted) loadOrders();
+        }, (err) => console.warn('Procurement requests snapshot notice in PlacedOrders:', err?.message || err));
+      }
     } catch (e) {
       console.warn('Real-time listener setup notice in PlacedOrders:', e);
     }

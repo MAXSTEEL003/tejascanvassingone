@@ -2196,12 +2196,17 @@ export default function OrdersDashboard() {
     const targetSupplierEmail = (supplierProfile?.email || '').trim();
     const isSupplierEmailValid = isAuthenticSupplierEmail(targetSupplierEmail);
     const sentTimestamp = new Date().toISOString();
+    const orderBuyerIds = Array.from(new Set(enrichedSelected.map((s: any) => s?.buyerId || s?.userId).filter(Boolean)));
+    const orderBuyerEmails = Array.from(new Set(enrichedSelected.map((s: any) => s?.buyerEmail || s?.email).filter(Boolean)));
 
     const groupedOrder: any = {
       id: batchId,
       poNumber: batchId,
       purchaseOrderNo: batchId,
       batchId: batchId,
+      ...(orderBuyerIds.length === 1 ? { buyerId: orderBuyerIds[0], userId: orderBuyerIds[0] } : {}),
+      ...(orderBuyerIds.length > 0 ? { buyerIds: orderBuyerIds } : {}),
+      ...(orderBuyerEmails.length === 1 ? { buyerEmail: orderBuyerEmails[0] } : {}),
       createdAt: new Date().toISOString(),
       placedAt: new Date().toISOString(),
       date: (() => {
