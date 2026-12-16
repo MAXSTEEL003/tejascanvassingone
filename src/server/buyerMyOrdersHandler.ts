@@ -1,11 +1,11 @@
 import type express from "express";
 import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
-import { getFirebaseAdminApp } from "./firebaseTokenVerifier.js";
+import { getFirebaseAdminApp } from "../../api/firebaseTokenVerifier.js";
 import {
   projectBuyerMyOrders,
   type VerifiedBuyerCaller,
-} from "../src/utils/buyerMyOrdersCore.js";
+} from "../utils/buyerMyOrdersCore.js";
 
 export interface BuyerMyOrdersDeps {
   verifyHmacToken: (token: string) => {

@@ -59,7 +59,7 @@ import {
   fetchServerOrderEditLogs,
   fetchServerPoLedgerLinkageReport,
 } from "./placedOrderCorrectionHandler.js";
-import { handleBuyerMyOrdersRequest } from "./buyerMyOrdersHandler.js";
+import { handleBuyerMyOrdersRequest } from "../src/server/buyerMyOrdersHandler.js";
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64.js";
 
 const currentDir = typeof __dirname !== "undefined" ? __dirname : process.cwd();

@@ -10,7 +10,7 @@ import {
   runHistoricalBuyerOwnershipMigration,
   type OwnershipMigrationAdapter,
   type OwnershipMigrationTxContext,
-} from "../api/historicalBuyerOwnershipMigration.js";
+} from "../src/server/historicalBuyerOwnershipMigration.js";
 
 let passed = 0;
 let failed = 0;

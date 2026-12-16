@@ -7,7 +7,7 @@ import {
   createAdminSdkOwnershipAdapter,
   rollbackHistoricalBuyerOwnershipMigration,
   runHistoricalBuyerOwnershipMigration,
-} from "../api/historicalBuyerOwnershipMigration.js";
+} from "../src/server/historicalBuyerOwnershipMigration.js";
 import type { AdminConfirmedOwnershipMapping } from "../src/utils/historicalBuyerOwnershipCore.js";
 
 dotenv.config();

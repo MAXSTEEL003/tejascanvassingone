@@ -1,6 +1,6 @@
 import { FieldValue, type Firestore } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
-import { getFirebaseAdminApp } from "./firebaseTokenVerifier.js";
+import { getFirebaseAdminApp } from "../../api/firebaseTokenVerifier.js";
 import {
   buildHistoricalBuyerOwnershipPlan,
   DEFAULT_PROTECTED_PO_IDS,
@@ -11,7 +11,7 @@ import {
   type HistoricalOwnershipAuditReport,
   type PlacedOrderOwnershipPlan,
   type ProcurementOwnershipPlan,
-} from "../src/utils/historicalBuyerOwnershipCore.js";
+} from "../utils/historicalBuyerOwnershipCore.js";
 
 export interface MigrationActor {
   uid: string;

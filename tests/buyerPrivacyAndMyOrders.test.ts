@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import express from "express";
 import { createSignedToken, verifySignedToken } from "../api/index.js";
-import { handleBuyerMyOrdersRequest, type BuyerMyOrdersDeps } from "../api/buyerMyOrdersHandler.js";
+import { handleBuyerMyOrdersRequest, type BuyerMyOrdersDeps } from "../src/server/buyerMyOrdersHandler.js";
 import { projectBuyerMyOrders } from "../src/utils/buyerMyOrdersCore.js";
 
 process.env.NODE_ENV = "test";
