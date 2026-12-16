@@ -124,6 +124,8 @@ service cloud.firestore {
         'placedAt',
         'buyer',
         'buyerId',
+        'buyerIds',
+        'userId',
         'originalBuyerBeforeTransfer',
         'qty',
         'totalQty',
@@ -133,7 +135,11 @@ service cloud.firestore {
         'editVersion',
         'lastEditedAt',
         'lastEditedBy',
-        '_lastCorrectionLogId'
+        '_lastCorrectionLogId',
+        'ownershipMigrationVersion',
+        'lastOwnershipMigratedAt',
+        'lastOwnershipRolledBackAt',
+        '_lastOwnershipMigrationLogId'
       ]);
     }
 
@@ -209,12 +215,14 @@ service cloud.firestore {
     }
 
     // Placed Trade Orders & Contract Batches:
+    // - Reads: Strictly Admin & Staff ONLY. Buyers NEVER read whole placed_orders docs directly
+    //   (grouped POs contain sibling buyers' private data); Buyers read through GET /api/buyer/my-orders.
     // - Creations: Admin or Staff only (Buyers create procurement_requests, never placed_orders directly)
     // - Client Updates: Admin only for operational status, arrival, lifting, payment, & dispatch flags;
     //   immutable PO metadata, buyer ownership corrections, and audit metadata are reserved for server Admin SDK
     // - Deletes: Admin only
     match /placed_orders/{orderId} {
-      allow read: if isAdmin() || isStaff() || isOrderOwner(resource.data);
+      allow read: if isAdmin() || isStaff();
       allow create: if isAdmin() || isStaff();
       allow update: if isAdmin() && preservesPlacedOrderCoreFields();
       allow delete: if isAdmin();
@@ -295,6 +303,10 @@ service cloud.firestore {
       allow read, write: if isAdmin();
     }
 
+    match /patti_history/{historyId} {
+      allow read, write: if isAdmin();
+    }
+
     // Mandi Stakeholders & Merchant Directories: Restricted to Admin, Staff, or profile owner (without privilege escalation)
     match /stakeholders/{userId} {
       allow read: if isAdmin() || isStaff() || isOwner(userId);
@@ -344,6 +356,12 @@ service cloud.firestore {
     // Strictly read-only to Admin/Staff clients; ONLY the trusted backend Firebase Admin SDK writes logs
     match /placed_order_edit_logs/{logId} {
       allow read: if isAdmin() || isStaff();
+      allow create, update, delete: if false;
+    }
+
+    // Audit trail for Historical Buyer Ownership Backfill & Rollback: Admin read-only; server Admin SDK writes only
+    match /historical_ownership_migration_logs/{logId} {
+      allow read: if isAdmin();
       allow create, update, delete: if false;
     }
 

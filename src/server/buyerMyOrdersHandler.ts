@@ -1,0 +1,379 @@
+import type express from "express";
+import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
+import { getAuth as getAdminAuth } from "firebase-admin/auth";
+import { getFirebaseAdminApp } from "../../api/firebaseTokenVerifier.js";
+import {
+  projectBuyerMyOrders,
+  type VerifiedBuyerCaller,
+} from "../utils/buyerMyOrdersCore.js";
+
+export interface BuyerMyOrdersDeps {
+  verifyHmacToken: (token: string) => {
+    sub?: string;
+    role?: string;
+    email?: string;
+  } | null;
+  verifyFirebaseBuyerToken?: (token: string) => Promise<{
+    valid: boolean;
+    disabledOrRevoked?: boolean;
+    uid?: string;
+    email?: string;
+    emailVerified?: boolean;
+    roleClaim?: string;
+    error?: string;
+  }>;
+  fetchBuyerScopedRecords?: (
+    caller: VerifiedBuyerCaller,
+    fetchLimit: number
+  ) => Promise<{
+    placedOrders: any[];
+    procurementRequests: any[];
+    storeOrders: any[];
+    arrivals: any[];
+  }>;
+  lookupStakeholderAndAuthStatus?: (params: {
+    uid: string;
+    verifiedExternalEmail?: string;
+  }) => Promise<{
+    disabled: boolean;
+    roleMismatch: boolean;
+    stakeholderId?: string;
+  }>;
+}
+
+const DISABLED_STATUSES = new Set([
+  "disabled",
+  "suspended",
+  "revoked",
+  "inactive",
+  "rejected",
+  "blocked",
+]);
+
+function extractBearerToken(req: express.Request): string | null {
+  const raw = req.headers.authorization || req.headers["x-auth-token"];
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return trimmed.startsWith("Bearer ") ? trimmed.slice(7).trim() : trimmed;
+}
+
+function isExternalVerifiedEmail(email: unknown, emailVerified: unknown): string | undefined {
+  if (emailVerified !== true) return undefined;
+  const clean = String(email || "").trim().toLowerCase();
+  if (!clean || clean.endsWith("@tejasc.in") || clean.endsWith("@example.com") || clean.includes("placeholder")) {
+    return undefined;
+  }
+  return clean;
+}
+
+function createDefaultLookupAndFetch() {
+  const adminApp = getFirebaseAdminApp();
+  if (!adminApp) return null;
+  const adminDb = getAdminFirestore(adminApp);
+  const adminAuth = getAdminAuth(adminApp);
+
+  const verifyFirebaseBuyerToken = async (token: string) => {
+    try {
+      const decoded = await adminAuth.verifyIdToken(token, true);
+      return {
+        valid: Boolean(decoded?.uid),
+        uid: decoded.uid,
+        email: decoded.email,
+        emailVerified: decoded.email_verified === true,
+        roleClaim: typeof decoded.role === "string" ? decoded.role : undefined,
+      };
+    } catch (err: any) {
+      const code = String(err?.code || err?.message || "");
+      const disabledOrRevoked =
+        code.includes("user-disabled") ||
+        code.includes("id-token-revoked") ||
+        code.includes("USER_DISABLED");
+      return {
+        valid: false,
+        disabledOrRevoked,
+        error: err?.message || "Invalid Firebase token.",
+      };
+    }
+  };
+
+  const lookupStakeholderAndAuthStatus = async (params: {
+    uid: string;
+    verifiedExternalEmail?: string;
+  }): Promise<{ disabled: boolean; roleMismatch: boolean; stakeholderId?: string }> => {
+    // Check live Firebase Auth user record if present (catches disabled custom-token buyers too)
+    try {
+      const fbUser = await adminAuth.getUser(params.uid);
+      if (fbUser?.disabled) {
+        return { disabled: true, roleMismatch: false };
+      }
+    } catch {
+      // User may only exist in stakeholders until custom token mint or test fixture
+    }
+
+    const directSnap = await adminDb.collection("stakeholders").doc(params.uid).get().catch(() => null);
+    if (directSnap && directSnap.exists) {
+      const d = directSnap.data() || {};
+      const stType = String(d.type || "buyers").toLowerCase().trim();
+      if (stType !== "buyers") {
+        return { disabled: false, roleMismatch: true };
+      }
+      const stStatus = String(d.status || "").toLowerCase().trim();
+      if (d.disabled === true || DISABLED_STATUSES.has(stStatus)) {
+        return { disabled: true, roleMismatch: false };
+      }
+      return { disabled: false, roleMismatch: false, stakeholderId: String(d.id || directSnap.id) };
+    }
+
+    // Check by Firebase-verified external email ONLY when uniquely matching 1 active buyer stakeholder
+    if (params.verifiedExternalEmail) {
+      const emailSnap = await adminDb
+        .collection("stakeholders")
+        .where("type", "==", "buyers")
+        .where("email", "==", params.verifiedExternalEmail)
+        .limit(2)
+        .get()
+        .catch(() => null);
+
+      if (emailSnap && emailSnap.size === 1) {
+        const docSnap = emailSnap.docs[0];
+        const d = docSnap.data() || {};
+        const stStatus = String(d.status || "").toLowerCase().trim();
+        if (d.disabled === true || DISABLED_STATUSES.has(stStatus)) {
+          return { disabled: true, roleMismatch: false };
+        }
+        // Prevent UID impersonation: never bind a stakeholder already bound to another Firebase Auth UID
+        const boundUid = String(d.firebaseUid || "").trim();
+        if (boundUid && boundUid !== params.uid) {
+          return { disabled: false, roleMismatch: false };
+        }
+        const stId = String(d.id || docSnap.id).trim();
+        const looksLikeOtherAuthUid =
+          stId.length >= 20 && !stId.startsWith("BUY-") && !stId.startsWith("usr-") && stId !== params.uid;
+        if (looksLikeOtherAuthUid) {
+          return { disabled: false, roleMismatch: false };
+        }
+        return { disabled: false, roleMismatch: false, stakeholderId: stId };
+      }
+    }
+
+    return { disabled: false, roleMismatch: false };
+  };
+
+  const fetchBuyerScopedRecords = async (caller: VerifiedBuyerCaller, fetchLimit: number) => {
+    const idCandidates = Array.from(
+      new Set([caller.uid, caller.stakeholderId].filter((x): x is string => Boolean(x && x.trim())))
+    );
+
+    const runBoundedQuery = async (col: string, field: string, op: any, val: string) => {
+      const snap = await adminDb.collection(col).where(field, op, val).limit(fetchLimit).get().catch(() => null);
+      return snap ? snap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })) : [];
+    };
+
+    const placedPromises: Array<Promise<any[]>> = [];
+    const procPromises: Array<Promise<any[]>> = [];
+    const orderPromises: Array<Promise<any[]>> = [];
+
+    for (const id of idCandidates) {
+      placedPromises.push(
+        runBoundedQuery("placed_orders", "buyerIds", "array-contains", id),
+        runBoundedQuery("placed_orders", "buyerId", "==", id),
+        runBoundedQuery("placed_orders", "userId", "==", id)
+      );
+      procPromises.push(
+        runBoundedQuery("procurement_requests", "buyerId", "==", id),
+        runBoundedQuery("procurement_requests", "userId", "==", id)
+      );
+      orderPromises.push(
+        runBoundedQuery("orders", "buyerId", "==", id),
+        runBoundedQuery("orders", "userId", "==", id)
+      );
+    }
+
+    if (caller.verifiedExternalEmail) {
+      placedPromises.push(runBoundedQuery("placed_orders", "buyerEmail", "==", caller.verifiedExternalEmail));
+      procPromises.push(runBoundedQuery("procurement_requests", "buyerEmail", "==", caller.verifiedExternalEmail));
+      orderPromises.push(runBoundedQuery("orders", "buyerEmail", "==", caller.verifiedExternalEmail));
+    }
+
+    const dedupe = (lists: any[][]) => {
+      const m = new Map<string, any>();
+      for (const list of lists) {
+        for (const doc of list) {
+          if (doc && doc.id && !m.has(doc.id)) m.set(doc.id, doc);
+        }
+      }
+      return Array.from(m.values());
+    };
+
+    const [placedLists, procLists, orderLists] = await Promise.all([
+      Promise.all(placedPromises),
+      Promise.all(procPromises),
+      Promise.all(orderPromises),
+    ]);
+
+    const placedOrders = dedupe(placedLists);
+    const procurementRequests = dedupe(procLists);
+    const storeOrders = dedupe(orderLists);
+
+    // Bounded arrival lookup ONLY for PO/subOrder references present in the buyer's returned orders
+    const refKeys = new Set<string>();
+    for (const po of placedOrders) {
+      if (po.poNumber) refKeys.add(String(po.poNumber));
+      if (po.id) refKeys.add(String(po.id));
+    }
+    const arrivalChunks: string[][] = [];
+    const allRefs = Array.from(refKeys).slice(0, 30);
+    for (let i = 0; i < allRefs.length; i += 10) {
+      arrivalChunks.push(allRefs.slice(i, i + 10));
+    }
+
+    const arrivalsLists = await Promise.all(
+      arrivalChunks.map((chunk) =>
+        adminDb
+          .collection("arrival_entries")
+          .where("purchaseOrderNo", "in", chunk)
+          .limit(30)
+          .get()
+          .then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })))
+          .catch(() => [])
+      )
+    );
+
+    return {
+      placedOrders,
+      procurementRequests,
+      storeOrders,
+      arrivals: dedupe(arrivalsLists),
+    };
+  };
+
+  return { verifyFirebaseBuyerToken, lookupStakeholderAndAuthStatus, fetchBuyerScopedRecords };
+}
+
+export async function handleBuyerMyOrdersRequest(
+  req: express.Request,
+  res: express.Response,
+  deps: BuyerMyOrdersDeps
+): Promise<express.Response> {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
+  res.setHeader("Vary", "Authorization");
+
+  // Never trust or allow client-supplied buyer identifiers
+  if (req.query.buyerId || req.query.userId || req.headers["x-buyer-id"]) {
+    return res.status(400).json({
+      success: false,
+      code: "CLIENT_BUYER_ID_FORBIDDEN",
+      error: "Client-supplied buyer identifiers are not accepted. Identity is derived from your verified session.",
+    });
+  }
+
+  const token = extractBearerToken(req);
+  if (!token) {
+    return res.status(401).json({
+      success: false,
+      code: "UNAUTHORIZED",
+      error: "Authentication required to view My Orders.",
+    });
+  }
+
+  const defaults = (!deps.verifyFirebaseBuyerToken || !deps.fetchBuyerScopedRecords || !deps.lookupStakeholderAndAuthStatus)
+    ? createDefaultLookupAndFetch()
+    : null;
+
+  const verifyFb = deps.verifyFirebaseBuyerToken || defaults?.verifyFirebaseBuyerToken;
+  const lookupStatus = deps.lookupStakeholderAndAuthStatus || defaults?.lookupStakeholderAndAuthStatus;
+  const fetchRecords = deps.fetchBuyerScopedRecords || defaults?.fetchBuyerScopedRecords;
+
+  if (!verifyFb || !lookupStatus || !fetchRecords) {
+    return res.status(503).json({
+      success: false,
+      code: "AUTH_BACKEND_UNAVAILABLE",
+      error: "Buyer order projection service is temporarily unavailable.",
+    });
+  }
+
+  let verifiedUid = "";
+  let verifiedExternalEmail: string | undefined;
+
+  const hmacPayload = deps.verifyHmacToken(token);
+  if (hmacPayload) {
+    if (hmacPayload.role !== "merchant" || !hmacPayload.sub || !String(hmacPayload.sub).trim()) {
+      return res.status(403).json({
+        success: false,
+        code: "FORBIDDEN",
+        error: "Buyer session required for /api/buyer/my-orders.",
+      });
+    }
+    verifiedUid = String(hmacPayload.sub).trim();
+    // Password HMAC sessions verify identity by immutable UID (stakeholder sub); never trust unverified email alone
+    verifiedExternalEmail = undefined;
+  } else {
+    const fbRes = await verifyFb(token);
+    if (!fbRes.valid || !fbRes.uid) {
+      return res.status(fbRes.disabledOrRevoked ? 403 : 401).json({
+        success: false,
+        code: fbRes.disabledOrRevoked ? "ACCOUNT_DISABLED" : "UNAUTHORIZED",
+        error: fbRes.error || "Invalid or expired authentication token.",
+      });
+    }
+    if (fbRes.roleClaim && fbRes.roleClaim !== "merchant") {
+      return res.status(403).json({
+        success: false,
+        code: "FORBIDDEN",
+        error: "Account role is not authorized for Buyer My Orders.",
+      });
+    }
+    verifiedUid = String(fbRes.uid).trim();
+    verifiedExternalEmail = isExternalVerifiedEmail(fbRes.email, fbRes.emailVerified);
+  }
+
+  const statusResult = await lookupStatus({
+    uid: verifiedUid,
+    verifiedExternalEmail,
+  });
+
+  if (statusResult.disabled) {
+    return res.status(403).json({
+      success: false,
+      code: "ACCOUNT_DISABLED",
+      error: "Buyer account is disabled or suspended. Access Denied.",
+    });
+  }
+
+  if (statusResult.roleMismatch) {
+    return res.status(403).json({
+      success: false,
+      code: "FORBIDDEN",
+      error: "Account is not a Buyer account.",
+    });
+  }
+
+  const caller: VerifiedBuyerCaller = {
+    uid: verifiedUid,
+    stakeholderId: statusResult.stakeholderId,
+    verifiedExternalEmail,
+  };
+
+  const limit = Math.min(Math.max(Math.floor(Number(req.query.limit) || 25), 1), 50);
+  const cursor = Math.max(Math.floor(Number(req.query.cursor) || 0), 0);
+  const boundedFetchLimit = Math.min(cursor + limit + 25, 100);
+
+  const records = await fetchRecords(caller, boundedFetchLimit);
+  const projection = projectBuyerMyOrders({
+    caller,
+    placedOrders: records.placedOrders,
+    procurementRequests: records.procurementRequests,
+    storeOrders: records.storeOrders,
+    arrivals: records.arrivals,
+    limit,
+    cursor,
+  });
+
+  return res.json({
+    success: true,
+    ...projection,
+  });
+}
