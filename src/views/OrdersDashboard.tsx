@@ -7,6 +7,7 @@ import { useNavigate } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
 import { getCollectionDocs, syncCollection, setCollectionDoc, deleteCollectionDoc, createLedgerEntriesForOrder, db, runPlacedOrderTransaction } from '../lib/firebase';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard } from '../utils/orderNotificationMerge';
+import { ensureOrderHasPermanentSubOrderIds } from '../utils/poLedgerLinkage';
 import { doc, deleteDoc, collection, getDocs, getDocsFromServer, onSnapshot } from 'firebase/firestore';
 import SearchableSelect from '../components/SearchableSelect';
 import { generateSupplierPOEmailHtml, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
@@ -2157,7 +2158,7 @@ export default function OrdersDashboard() {
 
     const effectiveSupplier = sanitizeSupplierName(selected[0]?.supplier || assignedBatchSupplier, 'DIRECT MILL');
     const usedBatchSubRefs = new Set<string>();
-    const enrichedSelected = selected.map((s: any, idx: number) => {
+    const rawEnrichedSelected = selected.map((s: any, idx: number) => {
       const subSupplier = sanitizeSupplierName(s.supplier || effectiveSupplier, 'DIRECT MILL');
       const subCode = s.supplierCode || getSupplierCode(subSupplier);
       let subRef = s.supplierSubOrderNo;
@@ -2180,6 +2181,13 @@ export default function OrdersDashboard() {
         brand: s.brand || s.product || firstProduct
       };
     });
+    const { order: canonicalBatch } = ensureOrderHasPermanentSubOrderIds({
+      id: batchId,
+      poNumber: batchId,
+      purchaseOrderNo: batchId,
+      originalOrders: rawEnrichedSelected,
+    });
+    const enrichedSelected = canonicalBatch.originalOrders;
 
     const buyerProfiles = uniqueBuyers.map(b => {
       const prof = resolveBuyerProfile(b);
@@ -2196,12 +2204,17 @@ export default function OrdersDashboard() {
     const targetSupplierEmail = (supplierProfile?.email || '').trim();
     const isSupplierEmailValid = isAuthenticSupplierEmail(targetSupplierEmail);
     const sentTimestamp = new Date().toISOString();
+    const orderBuyerIds = Array.from(new Set(enrichedSelected.map((s: any) => s?.buyerId || s?.userId).filter(Boolean)));
+    const orderBuyerEmails = Array.from(new Set(enrichedSelected.map((s: any) => s?.buyerEmail || s?.email).filter(Boolean)));
 
     const groupedOrder: any = {
       id: batchId,
       poNumber: batchId,
       purchaseOrderNo: batchId,
       batchId: batchId,
+      ...(orderBuyerIds.length === 1 ? { buyerId: orderBuyerIds[0], userId: orderBuyerIds[0] } : {}),
+      ...(orderBuyerIds.length > 0 ? { buyerIds: orderBuyerIds } : {}),
+      ...(orderBuyerEmails.length === 1 ? { buyerEmail: orderBuyerEmails[0] } : {}),
       createdAt: new Date().toISOString(),
       placedAt: new Date().toISOString(),
       date: (() => {

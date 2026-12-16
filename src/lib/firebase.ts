@@ -6,9 +6,11 @@ import {
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
-  collection, 
-  getDocs, 
-  setDoc, 
+  collection,
+  getDocs,
+  query,
+  where,
+  setDoc,
   addDoc,
   doc, 
   deleteDoc, 
@@ -24,6 +26,7 @@ import firebaseConfig from './firebaseAppletConfig';
 import { sanitizeSupplierName, getDeletedArrivalIds, removeDeletedArrivalId, removeDeletedSheetId } from './utils';
 import { getMonthYearFromDate, normalizeDate } from '../utils/dateUtils';
 import { getCurrentMonthYearSheetName } from '../utils/arrivalSheetsManager';
+import { buildAutoLinkedLedgerEntriesForOrder } from '../utils/poLedgerLinkage';
 
 // Initialize Firebase App safely (singleton)
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
@@ -235,6 +238,7 @@ export async function getSingleDoc(collectionName: string, docId: string): Promi
   }
 
   try {
+    await waitForFirebaseAuthIfSessionPresent();
     const rawId = String(docId).trim().replace(/^#/, '');
     const docRef = doc(db, collectionName, rawId);
     let snap = await getDoc(docRef);
@@ -432,6 +436,63 @@ function getLocalBackup(collectionName: string): any[] | null {
   return null;
 }
 
+// Ensure Firebase Auth IndexedDB persistence has initialized before Firestore calls when a signed-in role exists
+async function waitForFirebaseAuthIfSessionPresent(): Promise<void> {
+  try {
+    if (typeof window === 'undefined') return;
+    const callerRole = getCurrentCallerRole();
+    if (!callerRole || auth.currentUser) return;
+    if (typeof auth.authStateReady === 'function') {
+      await Promise.race([
+        auth.authStateReady(),
+        new Promise((resolve) => setTimeout(resolve, 1500))
+      ]).catch(() => {});
+    }
+  } catch {}
+}
+
+// Fetch collection docs scoped by caller ownership for Buyers/Merchants so Firestore Rules never reject unscoped scans
+async function getScopedCollectionSnapshots(collectionName: string): Promise<any[]> {
+  const callerRole = getCurrentCallerRole();
+  const uid = auth.currentUser?.uid || (typeof window !== 'undefined' ? localStorage.getItem('userId') : null);
+  const merchantOwnerCollections = ['placed_orders', 'orders', 'procurement_requests', 'buyer_registration_requests'];
+
+  if (callerRole === 'merchant' && merchantOwnerCollections.includes(collectionName)) {
+    if (!auth.currentUser) return [];
+    const queries = [
+      getDocs(query(collection(db, collectionName), where('buyerId', '==', auth.currentUser.uid))).catch(() => null),
+      getDocs(query(collection(db, collectionName), where('userId', '==', auth.currentUser.uid))).catch(() => null),
+    ];
+    if (collectionName === 'placed_orders') {
+      queries.push(
+        getDocs(query(collection(db, collectionName), where('buyerIds', 'array-contains', auth.currentUser.uid))).catch(() => null)
+      );
+    }
+    if (auth.currentUser.emailVerified && auth.currentUser.email) {
+      queries.push(
+        getDocs(query(collection(db, collectionName), where('buyerEmail', '==', auth.currentUser.email))).catch(() => null),
+        getDocs(query(collection(db, collectionName), where('email', '==', auth.currentUser.email))).catch(() => null)
+      );
+    }
+    const snaps = await Promise.all(queries);
+    const docs: any[] = [];
+    snaps.forEach((s) => {
+      if (s && Array.isArray(s.docs)) docs.push(...s.docs);
+    });
+    return docs;
+  }
+
+  if (callerRole === 'merchant' && collectionName === 'stakeholders') {
+    if (!uid && !auth.currentUser?.uid) return [];
+    const targetId = auth.currentUser?.uid || uid;
+    const snap = await getDoc(doc(db, 'stakeholders', String(targetId))).catch(() => null);
+    return snap && snap.exists() ? [snap] : [];
+  }
+
+  const querySnapshot = await getDocs(collection(db, collectionName));
+  return querySnapshot.docs;
+}
+
 // Background fresh fetch & sync worker
 async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[]> {
   const inFlight = inFlightQueries.get(collectionName);
@@ -441,10 +502,11 @@ async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[
 
   const queryPromise = (async () => {
     try {
-      const querySnapshot = await getDocs(collection(db, collectionName));
+      await waitForFirebaseAuthIfSessionPresent();
+      const rawDocs = await getScopedCollectionSnapshots(collectionName);
       const itemsMap = new Map<string, any>();
-      
-      querySnapshot.forEach((docSnap) => {
+
+      rawDocs.forEach((docSnap) => {
         const docData = docSnap.data();
         const rawId = docSnap.id.replace(/^#/, '');
         const canonicalKey = rawId.toLowerCase();
@@ -661,6 +723,7 @@ export async function setCollectionDoc(collectionName: string, docId: string, da
   }
 
   try {
+    await waitForFirebaseAuthIfSessionPresent();
     const rawId = String(docId).trim().replace(/^#/, '');
     const cleanData = JSON.parse(JSON.stringify(data));
     if (cleanData && typeof cleanData === 'object' && cleanData.id) {
@@ -724,7 +787,19 @@ export async function runPlacedOrderTransaction<T = any>(
 // Helper: Real-time listener on a collection
 export function subscribeCollectionDocs(collectionName: string, callback: (docs: any[]) => void): () => void {
   try {
-    return onSnapshot(collection(db, collectionName), (snapshot) => {
+    const callerRole = getCurrentCallerRole();
+    const uid = auth.currentUser?.uid;
+    const merchantScoped = ['placed_orders', 'orders', 'procurement_requests', 'buyer_registration_requests'];
+    const targetRef =
+      callerRole === 'merchant' && merchantScoped.includes(collectionName)
+        ? (uid ? query(collection(db, collectionName), where('buyerId', '==', uid)) : null)
+        : collection(db, collectionName);
+
+    if (!targetRef) {
+      return () => {};
+    }
+
+    return onSnapshot(targetRef, (snapshot) => {
       const docs = snapshot.docs.map(d => {
         const rawId = d.id.replace(/^#/, '');
         return { id: rawId, ...d.data() };
@@ -916,106 +991,32 @@ export async function syncCollection(collectionName: string, localData: any[]): 
   }
 }
 
-// Helper: Create ledger entries for placed orders automatically
+// Helper: Create ledger entries for placed orders automatically with permanent non-positional subOrderId links
 export async function createLedgerEntriesForOrder(groupedOrder: any): Promise<void> {
   try {
-    const poNo = groupedOrder.id;
-    const date = groupedOrder.date || (() => {
-      const d = new Date();
-      const day = d.getDate();
-      const monthNames = [
-        'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-        'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
-      ];
-      const m = monthNames[d.getMonth()];
-      const yyyy = d.getFullYear();
-      return `${day}-${m}-${yyyy}`;
-    })();
-    
-    // We create entries for each sub-order if they exist (contains real individual supplier + buyer names)
-    const ledgerEntries: any[] = [];
-    
-    if (groupedOrder.originalOrders && groupedOrder.originalOrders.length > 0) {
-      groupedOrder.originalOrders.forEach((sub: any, sIdx: number) => {
-        const qty = sub.qty || 10;
-        const rate = sub.rate || 4200;
-        const amount = qty * rate;
-        const subBrand = sub.brand || sub.product || sub.variety || groupedOrder.brand || groupedOrder.product || "Standard Rice";
-        const subId = sub.id || sub.subOrderId || sub.subOrderNo || sub.orderNo || `sub-${sIdx}`;
+    const existingLocalLedgers = JSON.parse(localStorage.getItem('ledgers') || '[]');
+    const cachedCloudLedgers = collectionCache.get('ledgers')?.data || [];
+    const existingMerged = [
+      ...(Array.isArray(cachedCloudLedgers) ? cachedCloudLedgers : []),
+      ...(Array.isArray(existingLocalLedgers) ? existingLocalLedgers : []),
+    ];
 
-        // 1. Buyer/Shop entry
-        const buyerEntry = {
-          id: `LEDG-B-${Math.floor(100000 + Math.random() * 900000)}`,
-          purchaseOrderNo: poNo,
-          subOrderId: subId,
-          date,
-          partyName: sub.buyer || groupedOrder.buyer || "Standard Buyer",
-          partyType: 'Buyer',
-          brand: subBrand,
-          product: subBrand,
-          qty,
-          amount,
-          status: 'Placed'
-        };
-
-        // 2. Supplier/Miller entry
-        const supplierEntry = {
-          id: `LEDG-S-${Math.floor(100000 + Math.random() * 900000)}`,
-          purchaseOrderNo: poNo,
-          subOrderId: subId,
-          date,
-          partyName: sub.supplier || groupedOrder.supplier || "Amritsar Grain Export Ltd.",
-          partyType: 'Supplier',
-          brand: subBrand,
-          product: subBrand,
-          qty,
-          amount,
-          status: 'Placed'
-        };
-        ledgerEntries.push(buyerEntry, supplierEntry);
-      });
-    } else {
-      // Fallback if there are no sub-orders
-      const totalQty = parseFloat(groupedOrder.items?.match(/\d+(\.\d+)?/)?.[0] || groupedOrder.totalQty || groupedOrder.qty || "10");
-      const totalAmount = parseFloat(groupedOrder.total?.replace(/[^0-9]/g, '') || String(totalQty * (groupedOrder.rate || 4200)));
-      const brand = groupedOrder.brand || groupedOrder.product || "Standard Rice";
-
-      const buyerEntry = {
-        id: `LEDG-B-${Math.floor(100000 + Math.random() * 900000)}`,
-        purchaseOrderNo: poNo,
-        date,
-        partyName: groupedOrder.buyer || "Standard Buyer",
-        partyType: 'Buyer',
-        brand,
-        product: brand,
-        qty: totalQty,
-        amount: totalAmount,
-        status: 'Placed'
-      };
-
-      const supplierEntry = {
-        id: `LEDG-S-${Math.floor(100000 + Math.random() * 900000)}`,
-        purchaseOrderNo: poNo,
-        date,
-        partyName: groupedOrder.supplier || "Amritsar Grain Export Ltd.",
-        partyType: 'Supplier',
-        brand,
-        product: brand,
-        qty: totalQty,
-        amount: totalAmount,
-        status: 'Placed'
-      };
-      ledgerEntries.push(buyerEntry, supplierEntry);
+    const { newEntries } = buildAutoLinkedLedgerEntriesForOrder(groupedOrder, existingMerged);
+    if (newEntries.length === 0) {
+      return;
     }
 
     // Save to Firestore 'ledgers'
-    for (const entry of ledgerEntries) {
+    for (const entry of newEntries) {
       await setDoc(doc(db, 'ledgers', entry.id), entry);
     }
 
-    // Also update LocalStorage as a dual-write fallback
-    const existingLedgers = JSON.parse(localStorage.getItem('ledgers') || '[]');
-    localStorage.setItem('ledgers', JSON.stringify([...ledgerEntries, ...existingLedgers]));
+    // Also update LocalStorage as a dual-write fallback (deduplicated by id)
+    const seenIds = new Set(newEntries.map((e: any) => String(e.id)));
+    const filteredExisting = (Array.isArray(existingLocalLedgers) ? existingLocalLedgers : []).filter(
+      (l: any) => l && !seenIds.has(String(l.id))
+    );
+    localStorage.setItem('ledgers', JSON.stringify([...newEntries, ...filteredExisting]));
     try {
       localStorage.removeItem('cached_operational_orders');
     } catch {}

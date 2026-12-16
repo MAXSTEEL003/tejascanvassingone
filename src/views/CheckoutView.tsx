@@ -25,7 +25,7 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { getNextStoreOrderNumber, generateRandomPoNumber } from '../utils/orderOperations';
 import { cn, formatINR, sanitizeSupplierName } from '../lib/utils';
-import { setCollectionDoc } from '../lib/firebase';
+import { auth, setCollectionDoc } from '../lib/firebase';
 import { dispatchOrderPlacedWhatsApp } from '../lib/whatsapp';
 import { 
   getDeliveryLocations, 
@@ -249,11 +249,16 @@ export default function CheckoutView() {
       const rawBrandName = items[0]?.name || 'KESHAR KALI';
       const brandVal = rawBrandName.replace(/\(\d+.*$/, '').trim() || 'KESHAR KALI';
 
+      const activeUid = auth.currentUser?.uid || localStorage.getItem('userId') || undefined;
+      const activeEmail = (auth.currentUser?.email || '').trim() || undefined;
+
       const newOrder = {
         id: finalOrderId,
         orderNo: finalOrderId,
         buyerRequestNo: finalOrderId,
         subOrderNo: finalOrderId,
+        ...(activeUid ? { buyerId: activeUid, userId: activeUid } : {}),
+        ...(activeEmail ? { buyerEmail: activeEmail } : {}),
         buyer: buyerText,
         date: (() => {
           const d = new Date();

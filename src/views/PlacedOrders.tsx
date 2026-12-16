@@ -43,13 +43,15 @@ import {
   Activity,
   Plus,
   PlusCircle,
-  RotateCcw
+  RotateCcw,
+  Pencil,
+  History
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { cn, formatINR, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds, addDeletedPlacedOrderIds, removeDeletedPlacedOrderId, addDeletedProcurementIds, resolveBuyerProfile as resolveActiveBuyerProfile } from '../lib/utils';
-import { getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, markLedgerEntriesAsArrived, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, removeArrivalEntryForSubOrder, db, runPlacedOrderTransaction } from '../lib/firebase';
+import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, markLedgerEntriesAsArrived, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, removeArrivalEntryForSubOrder, db, runPlacedOrderTransaction } from '../lib/firebase';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard, applyWhatsAppFailureGuard } from '../utils/orderNotificationMerge';
 import {
   applySubOrderArrivalUpdate,
@@ -59,8 +61,8 @@ import {
   resolveUniqueSubOrderIndex,
   type SubOrderArrivalSpec
 } from '../utils/arrivalOrderMerge';
-import { collection, onSnapshot } from 'firebase/firestore';
-import { verifyActionWithServer } from '../lib/auth';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { verifyActionWithServer, getVerifiedUserRole } from '../lib/auth';
 import { generateSupplierPOEmailHtml, generateSupplierPOA4PrintHtml, printPoDocument, resolveBuyerProfile, formatPoDate, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
 import { buildPoPdfDocument, getPoPdfFileName } from '../utils/poPdfGenerator';
 import { TC_COMPANY_LOGO_BASE64 } from '../utils/logoBase64';
@@ -69,6 +71,9 @@ import { dispatchPurchaseOrderEmail } from '../services/poEmailClient';
 import { dispatchOrderPlacedWhatsApp } from '../lib/whatsapp';
 import SupplierPortalSyncModal from '../components/SupplierPortalSyncModal';
 import BuyerLedgerModal from '../components/BuyerLedgerModal';
+import EditPlacedOrderModal from '../components/EditPlacedOrderModal';
+import PlacedOrderChangeLogsModal from '../components/PlacedOrderChangeLogsModal';
+import type { CorrectionPlan } from '../services/placedOrderCorrectionService';
 import { 
   purgeOperationalAndLedgerRecords, 
   purgeAllOperationalAndLedgerRecords, 
@@ -1438,6 +1443,11 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   // Miller Attached Bill Viewer Modal
   const [viewingMillerBill, setViewingMillerBill] = useState<{ isOpen: boolean; photoUrl: string; title: string; poNo?: string; billNo?: string } | null>(null);
 
+  // Order Correction & Audit Change Logs modals
+  const [editingCorrectionOrder, setEditingCorrectionOrder] = useState<any | null>(null);
+  const [changeLogsOrder, setChangeLogsOrder] = useState<any | null>(null);
+  const isVerifiedAdmin = !isMerchant && getVerifiedUserRole() === 'admin';
+
   // Form / Action states
   const [isCopied, setIsCopied] = useState(false);
   const [isMailCopied, setIsMailCopied] = useState(false);
@@ -2135,13 +2145,25 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     let unsubProc: (() => void) | null = null;
 
     try {
-      unsubPlaced = onSnapshot(collection(db, 'placed_orders'), () => {
-        if (isMounted) loadOrders();
-      }, (err) => console.warn('Placed orders snapshot notice:', err?.message || err));
+      const uid = auth.currentUser?.uid;
+      const placedTarget = isMerchant
+        ? (uid ? query(collection(db, 'placed_orders'), where('buyerIds', 'array-contains', uid)) : null)
+        : collection(db, 'placed_orders');
+      const procTarget = isMerchant
+        ? (uid ? query(collection(db, 'procurement_requests'), where('buyerId', '==', uid)) : null)
+        : collection(db, 'procurement_requests');
 
-      unsubProc = onSnapshot(collection(db, 'procurement_requests'), () => {
-        if (isMounted) loadOrders();
-      }, (err) => console.warn('Procurement requests snapshot notice in PlacedOrders:', err?.message || err));
+      if (placedTarget) {
+        unsubPlaced = onSnapshot(placedTarget, () => {
+          if (isMounted) loadOrders();
+        }, (err) => console.warn('Placed orders snapshot notice:', err?.message || err));
+      }
+
+      if (procTarget) {
+        unsubProc = onSnapshot(procTarget, () => {
+          if (isMounted) loadOrders();
+        }, (err) => console.warn('Procurement requests snapshot notice in PlacedOrders:', err?.message || err));
+      }
     } catch (e) {
       console.warn('Real-time listener setup notice in PlacedOrders:', e);
     }
@@ -4199,6 +4221,38 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                         <Truck className="w-3.5 h-3.5" />
                         {order.liftingRecords && order.liftingRecords.length > 0 ? `Lifting To (${order.liftingRecords.length})` : "Lifting To"}
                       </button>
+
+                      {/* Edit Order button (Verified Admin only) */}
+                      {isVerifiedAdmin && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingCorrectionOrder(order);
+                          }}
+                          className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-500/10 hover:bg-amber-600 text-amber-700 dark:text-amber-300 hover:text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all border border-amber-500/25 shadow-2xs cursor-pointer"
+                          title="Correct buyer spelling, transfer sub-order to another buyer, or edit sub-order details with audit log"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          Edit Order
+                        </button>
+                      )}
+
+                      {/* Change Logs button */}
+                      {!isMerchant && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setChangeLogsOrder(order);
+                          }}
+                          className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-500/10 hover:bg-slate-700 text-slate-700 dark:text-slate-300 hover:text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all border border-slate-500/25 shadow-2xs cursor-pointer"
+                          title="View chronological order edit and buyer transfer audit trail"
+                        >
+                          <History className="w-3.5 h-3.5" />
+                          Change Logs
+                        </button>
+                      )}
 
                       {/* Delete single placed order button (Admin only) */}
                       {!isMerchant && (
@@ -6289,6 +6343,49 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           </div>
         </AnimatePresence>,
         document.body
+      )}
+
+      {editingCorrectionOrder && (
+        <EditPlacedOrderModal
+          order={editingCorrectionOrder}
+          trackingRecord={trackingRecordMap[editingCorrectionOrder.id]}
+          isOpen={Boolean(editingCorrectionOrder)}
+          onClose={() => setEditingCorrectionOrder(null)}
+          onOrderUpdated={(updatedOrder: any) => {
+            setEditingCorrectionOrder(updatedOrder);
+            setCurrentPlacedOrders((prev) =>
+              prev.map((o) =>
+                String(o.id || '').replace(/^#/, '') ===
+                String(updatedOrder.id || '').replace(/^#/, '')
+                  ? updatedOrder
+                  : o
+              )
+            );
+          }}
+          onSuccess={(plan: CorrectionPlan) => {
+            setCurrentPlacedOrders((prev) =>
+              prev.map((o) =>
+                String(o.id || '').replace(/^#/, '') === plan.parentOrderId
+                  ? plan.mergedOrderData
+                  : o
+              )
+            );
+            setToastMessage(
+              plan.actionType === 'BUYER_TRANSFERRED'
+                ? `Buyer transferred (${plan.subOrderId}) & Ledger synchronized.`
+                : `Order ${plan.poNumber} corrected & Ledger synchronized.`
+            );
+            setTimeout(() => setToastMessage(null), 5000);
+          }}
+        />
+      )}
+
+      {changeLogsOrder && (
+        <PlacedOrderChangeLogsModal
+          order={changeLogsOrder}
+          isOpen={Boolean(changeLogsOrder)}
+          onClose={() => setChangeLogsOrder(null)}
+        />
       )}
 
       {renderDeleteAllModal()}

@@ -27,7 +27,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR, resolveBuyerProfile, syncCurrentMerchantProfile } from '../lib/utils';
-import { auth, getCollectionDocs, setCollectionDoc, addCollectionDoc } from '../lib/firebase';
+import { auth, getCollectionDocs, getCurrentCallerRole, setCollectionDoc, addCollectionDoc } from '../lib/firebase';
 import { useCart } from '../context/CartContext';
 import RicePouchGraphic from '../components/RicePouchGraphic';
 import { getDeliveryLocations, getSelectedDeliveryLocationId, setSelectedDeliveryLocationId, DeliveryLocation, addDeliveryLocation } from '../utils/deliveryLocations';
@@ -807,7 +807,10 @@ export default function StoreManagement() {
             }
           } catch (e) {}
         }
-        const cloudStakeholders = await getCollectionDocs('stakeholders').catch(() => []);
+        const callerRole = getCurrentCallerRole();
+        const cloudStakeholders = (callerRole === 'admin' || callerRole === 'employee')
+          ? await getCollectionDocs('stakeholders').catch(() => [])
+          : [];
         (cloudStakeholders || []).forEach((cs: any) => {
           if (cs && (cs.type === 'suppliers' || String(cs.id || '').startsWith('SUP')) && cs.name) {
             const exists = loadedSuppliers.find(s => s.id === cs.id);
@@ -910,12 +913,14 @@ export default function StoreManagement() {
     async function loadData() {
       const startTime = Date.now();
       try {
-        // Load placed orders
-        const cloudPlaced = await getCollectionDocs('placed_orders').catch(() => []);
+        const callerRole = getCurrentCallerRole();
+        const canQueryOrders = callerRole === 'admin' || callerRole === 'employee' || (callerRole === 'merchant' && Boolean(auth.currentUser));
+        // Load placed orders only when session allows scoped or admin/staff read
+        const cloudPlaced = canQueryOrders ? await getCollectionDocs('placed_orders').catch(() => []) : [];
         const localPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
         
         // Load procurement requests
-        const cloudProcurements = await getCollectionDocs('procurement_requests').catch(() => []);
+        const cloudProcurements = canQueryOrders ? await getCollectionDocs('procurement_requests').catch(() => []) : [];
         const localProcurements = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
 
         if (isMounted) {

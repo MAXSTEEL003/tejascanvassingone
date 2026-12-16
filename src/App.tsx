@@ -144,26 +144,33 @@ export default function App() {
     } catch (e) {}
   }, []);
 
-  // Sync deleted arrival sheets tombstones from Firestore on initial app boot
+  // Sync deleted arrival sheets tombstones from Firestore only for authenticated Admin/Staff sessions
   useEffect(() => {
+    let active = true;
     try {
-      if (typeof window !== 'undefined') {
-        import('./lib/firebase').then(({ db }) => {
-          import('firebase/firestore').then(({ doc, getDoc }) => {
-            getDoc(doc(db, 'app_metadata', 'deleted_arrival_sheets')).then(snap => {
-              if (snap && snap.exists()) {
-                const ids = snap.data()?.ids;
-                if (Array.isArray(ids) && ids.length > 0) {
-                  import('./lib/utils').then(({ addDeletedSheetIds }) => {
-                    addDeletedSheetIds(ids);
-                  });
-                }
-              }
-            }).catch(() => {});
-          });
+      const verifiedRole = getVerifiedUserRole();
+      if (typeof window !== 'undefined' && (verifiedRole === 'admin' || verifiedRole === 'employee')) {
+        import('./lib/firebase').then(async ({ auth, db }) => {
+          if (typeof auth.authStateReady === 'function') {
+            await Promise.race([
+              auth.authStateReady(),
+              new Promise((resolve) => setTimeout(resolve, 1500))
+            ]).catch(() => {});
+          }
+          if (!active || !auth.currentUser) return;
+          const { doc, getDoc } = await import('firebase/firestore');
+          const snap = await getDoc(doc(db, 'app_metadata', 'deleted_arrival_sheets'));
+          if (snap && snap.exists()) {
+            const ids = snap.data()?.ids;
+            if (Array.isArray(ids) && ids.length > 0) {
+              const { addDeletedSheetIds } = await import('./lib/utils');
+              addDeletedSheetIds(ids);
+            }
+          }
         }).catch(() => {});
       }
     } catch (e) {}
+    return () => { active = false; };
   }, []);
 
   // Support custom admin subdomain (admin.tejascanvassing.com)
@@ -266,8 +273,8 @@ export default function App() {
               </Route>
             </Route>
 
-            {/* Miller / Supplier Dedicated Portal Routes (Miller + Admin Preview, Public Can Access or Authenticate) */}
-            <Route element={<MillerRoute allowPublic={true} />}>
+            {/* Miller / Supplier Dedicated Portal Routes (Deferred until Firebase Auth migration completes) */}
+            <Route element={<MillerRoute allowPublic={false} />}>
               <Route path="/miller" element={<MillerPortalView />} />
               <Route path="/miller-portal" element={<Navigate to="/miller" replace />} />
               <Route path="/supplier-portal" element={<Navigate to="/miller" replace />} />

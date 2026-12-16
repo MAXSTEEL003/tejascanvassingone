@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { NavLink, useNavigate, useLocation } from 'react-router-dom';
-import { performSecureLogout, getVerifiedUserRole } from '../lib/auth';
+import { performSecureLogout, getVerifiedUserRole, ENABLE_MILLER_PORTAL } from '../lib/auth';
 import { 
   ShoppingCart, 
   Package, 
@@ -138,7 +138,10 @@ export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
     };
   }, []);
 
-  const filteredNavItems = navItems.filter(item => item.roles.includes(role)).map(item => {
+  const filteredNavItems = navItems
+    .filter(item => item.roles.includes(role))
+    .filter(item => ENABLE_MILLER_PORTAL || item.path !== '/miller')
+    .map(item => {
     if (role === 'employee') {
       if (item.path === '/inventory') return { ...item, label: 'Brand Rates' };
       if (item.path === '/schedule') return { ...item, label: 'Assigned Work' };
@@ -152,7 +155,7 @@ export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
     } catch (err) {
       console.error('Logout error:', err);
     }
-    navigate(role === 'employee' ? '/login?portal=employee' : role === 'miller' ? '/login?portal=miller' : '/login?portal=admin');
+    navigate(role === 'employee' ? '/login?portal=employee' : (role === 'miller' && ENABLE_MILLER_PORTAL) ? '/login?portal=miller' : '/login?portal=admin');
   };
 
   return (

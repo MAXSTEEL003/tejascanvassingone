@@ -14,28 +14,31 @@ export interface AuthenticatedUser {
 const TOKEN_KEY = 'tejas_auth_token_v1';
 const SESSION_USER_KEY = 'tejas_auth_user_v1';
 
+// Miller Portal feature flag (deferred while focusing on main application Firestore security).
+// Does NOT affect App A <-> App B supplier PO dispatch or /miller-updates webhook integrations.
+export const ENABLE_MILLER_PORTAL =
+  String((typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_ENABLE_MILLER_PORTAL) || '')
+    .toLowerCase()
+    .trim() === 'true';
+
 // Authorized Google accounts allowed to access the full Admin portal
 export function getAuthorizedAdminGoogleEmails(): string[] {
   const envEmail1 = (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_ADMIN_GOOGLE_EMAIL_1) || '';
   const envEmail2 = (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_ADMIN_GOOGLE_EMAIL_2) || '';
-  
-  let storedTrusted: string | null = null;
-  try {
-    if (typeof window !== 'undefined') {
-      storedTrusted = localStorage.getItem('admin_trusted_employee_email');
-    }
-  } catch {}
 
-  // Account 1: Owner's primary account
-  const ownerAccount = (envEmail1 || 'nani@tejasc.in').toLowerCase().trim();
-
-  // Account 2: Trusted employee account
-  const trustedAccount = (storedTrusted || envEmail2 || 'nani@tejasc.in').toLowerCase().trim();
-
-  // Account 3: Active company admin account
-  const activeAdminAccount = 'nani@tejasc.in';
-
-  return [ownerAccount, trustedAccount, activeAdminAccount].filter(Boolean);
+  return Array.from(
+    new Set(
+      [
+        'tejasadinarayan@gmail.com',
+        'tejascanvassing@gmail.com',
+        'nani@tejasc.in',
+        envEmail1,
+        envEmail2,
+      ]
+        .map((e) => String(e || '').toLowerCase().trim())
+        .filter(Boolean)
+    )
+  );
 }
 
 export function isAuthorizedAdminGoogleAccount(email?: string | null): boolean {
@@ -144,10 +147,20 @@ export async function getValidAuthToken(forceRefresh = true): Promise<string | n
       // Check currently signed-in Firebase user
       if (auth.currentUser) {
         const userEmail = (auth.currentUser.email || '').toLowerCase().trim();
-        const isGoogleAdmin = isAuthorizedAdminGoogleAccount(userEmail);
+        let isGoogleOrCustomAdmin = isAuthorizedAdminGoogleAccount(userEmail);
+        let hasValidCustomClaimAdmin = false;
 
-        // Only mint and return a Firebase ID token if this is an authorized Google Admin account
-        if (isGoogleAdmin) {
+        if (!isGoogleOrCustomAdmin && typeof auth.currentUser.getIdTokenResult === 'function') {
+          try {
+            const tokenRes = await auth.currentUser.getIdTokenResult(false);
+            hasValidCustomClaimAdmin = Boolean(
+              tokenRes?.claims?.role === 'admin' && tokenRes?.claims?.admin === true
+            );
+          } catch {}
+        }
+
+        // Only mint and return a Firebase ID token if this is an authorized Admin session
+        if (isGoogleOrCustomAdmin || hasValidCustomClaimAdmin) {
           try {
             const idToken = await auth.currentUser.getIdToken(forceRefresh);
             if (idToken) {
@@ -174,14 +187,25 @@ export async function getValidAuthToken(forceRefresh = true): Promise<string | n
             auth.authStateReady(),
             new Promise((_, reject) => setTimeout(() => reject(new Error('Auth ready timeout')), 1500))
           ]);
-          if (auth.currentUser && isAuthorizedAdminGoogleAccount(auth.currentUser.email)) {
-            const idToken = await auth.currentUser.getIdToken(forceRefresh);
-            if (idToken) {
+          if (auth.currentUser) {
+            let isAllowedAfterReady = isAuthorizedAdminGoogleAccount(auth.currentUser.email);
+            if (!isAllowedAfterReady && typeof auth.currentUser.getIdTokenResult === 'function') {
               try {
-                sessionStorage.setItem(TOKEN_KEY, idToken);
-                localStorage.setItem(TOKEN_KEY, idToken);
+                const tokenRes = await auth.currentUser.getIdTokenResult(false);
+                isAllowedAfterReady = Boolean(
+                  tokenRes?.claims?.role === 'admin' && tokenRes?.claims?.admin === true
+                );
               } catch {}
-              return idToken;
+            }
+            if (isAllowedAfterReady) {
+              const idToken = await auth.currentUser.getIdToken(forceRefresh);
+              if (idToken) {
+                try {
+                  sessionStorage.setItem(TOKEN_KEY, idToken);
+                  localStorage.setItem(TOKEN_KEY, idToken);
+                } catch {}
+                return idToken;
+              }
             }
           }
         } catch (e) {
@@ -289,6 +313,7 @@ export function getVerifiedUserRole(): 'admin' | 'employee' | 'merchant' | 'mill
   if (token) {
     const user = parseTokenPayload(token);
     if (user && user.role) {
+      if (user.role === 'miller' && !ENABLE_MILLER_PORTAL) return null;
       return user.role;
     }
   }
@@ -301,6 +326,7 @@ export function getVerifiedUserRole(): 'admin' | 'employee' | 'merchant' | 'mill
         try {
           const parsed = JSON.parse(storedUser);
           if (parsed && (parsed.role === 'admin' || parsed.role === 'employee' || parsed.role === 'merchant' || parsed.role === 'miller')) {
+            if (parsed.role === 'miller' && !ENABLE_MILLER_PORTAL) return null;
             if (parsed.role === 'admin') {
               if (parsed.email && isAuthorizedAdminGoogleAccount(parsed.email)) {
                 return 'admin';
@@ -499,9 +525,24 @@ export async function loginWithServer(
   username: string,
   password: string,
   roleHint?: 'admin' | 'employee' | 'merchant' | 'miller'
-): Promise<{ success: boolean; token?: string; user?: AuthenticatedUser; error?: string }> {
+): Promise<{
+  success: boolean;
+  token?: string;
+  firebaseCustomToken?: string;
+  firebaseAuthAvailable?: boolean;
+  firebaseAuthError?: string;
+  user?: AuthenticatedUser;
+  error?: string;
+}> {
   const cleanUser = String(username || '').trim();
   const cleanPass = String(password || '').trim();
+
+  if (roleHint === 'miller' && !ENABLE_MILLER_PORTAL) {
+    return {
+      success: false,
+      error: 'Miller Portal is temporarily disabled for security maintenance. Main application operations remain active.',
+    };
+  }
 
   // Helper to check locally assigned employee credentials
   const checkAssignedEmployeeLocal = (): AuthenticatedUser | null => {
@@ -616,7 +657,14 @@ export async function loginWithServer(
 
     if (res.ok && data && data.success && data.token) {
       setAuthSession(data.token, data.user);
-      return { success: true, token: data.token, user: data.user };
+      return {
+        success: true,
+        token: data.token,
+        firebaseCustomToken: data.firebaseCustomToken,
+        firebaseAuthAvailable: data.firebaseAuthAvailable,
+        firebaseAuthError: data.firebaseAuthError,
+        user: data.user,
+      };
     }
 
     if (data && data.error && res.status !== 502 && res.status !== 503 && res.status !== 404) {
@@ -673,8 +721,14 @@ export async function loginWithServer(
     return { success: false, error: 'Invalid Employee credentials or cannot reach authentication server.' };
   }
 
-  // Handle Miller (Supplier) Authentication with assigned username & password
+  // Handle Miller (Supplier) Authentication only when feature flag is enabled
   if (roleHint === 'miller') {
+    if (!ENABLE_MILLER_PORTAL) {
+      return {
+        success: false,
+        error: 'Miller Portal is temporarily disabled for security maintenance.',
+      };
+    }
     try {
       const { getRegisteredSuppliers } = await import('./utils');
       let suppliers = getRegisteredSuppliers();
@@ -835,6 +889,95 @@ export async function loginWithServer(
   const token = createClientAuthToken(merchantUser);
   setAuthSession(token, merchantUser);
   return { success: true, token, user: merchantUser };
+}
+
+/**
+ * Establishes a real Firebase Auth session for non-Google logins so all client-side
+ * Firestore reads and writes carry a verified `request.auth` identity and role claims.
+ * Never silently ignores total Firebase authentication failure.
+ */
+export async function establishFirebaseSession(options: {
+  customToken?: string;
+  email?: string;
+  password?: string;
+  allowCreateAccount?: boolean;
+}): Promise<{ success: boolean; uid?: string; idToken?: string; code?: string; error?: string }> {
+  try {
+    const { auth } = await import('./firebase');
+    const {
+      signInWithCustomToken,
+      signInWithEmailAndPassword,
+      createUserWithEmailAndPassword,
+    } = await import('firebase/auth');
+
+    if (options.customToken) {
+      try {
+        const cred = await signInWithCustomToken(auth, options.customToken);
+        const idToken = await cred.user.getIdToken(true);
+        return { success: true, uid: cred.user.uid, idToken };
+      } catch (customErr: any) {
+        console.warn('[Firebase Auth] Custom token sign-in failed:', customErr?.code || customErr?.message);
+        if (!options.email || !options.password) {
+          return {
+            success: false,
+            code: customErr?.code,
+            error: customErr?.message || 'Failed to verify server Firebase session token.',
+          };
+        }
+      }
+    }
+
+    if (options.email && options.password) {
+      try {
+        const cred = await signInWithEmailAndPassword(auth, options.email, options.password);
+        const idToken = await cred.user.getIdToken(true);
+        return { success: true, uid: cred.user.uid, idToken };
+      } catch (signInErr: any) {
+        const errCode = signInErr?.code || '';
+        const shouldAttemptProvision =
+          options.allowCreateAccount &&
+          (errCode === 'auth/user-not-found' || errCode === 'auth/invalid-credential');
+
+        if (shouldAttemptProvision) {
+          try {
+            const created = await createUserWithEmailAndPassword(auth, options.email, options.password);
+            const idToken = await created.user.getIdToken(true);
+            return { success: true, uid: created.user.uid, idToken };
+          } catch (createErr: any) {
+            if (createErr?.code === 'auth/email-already-in-use') {
+              return {
+                success: false,
+                code: 'auth/wrong-password',
+                error: 'Incorrect Firebase account password for this email/account.',
+              };
+            }
+            return {
+              success: false,
+              code: createErr?.code,
+              error: createErr?.message || 'Unable to create Firebase authentication session.',
+            };
+          }
+        }
+
+        return {
+          success: false,
+          code: errCode,
+          error:
+            errCode === 'auth/wrong-password' || errCode === 'auth/invalid-credential'
+              ? 'Invalid account password. Access Denied.'
+              : signInErr?.message || 'Firebase sign-in failed.',
+        };
+      }
+    }
+
+    return { success: false, error: 'Missing Firebase authentication credentials.' };
+  } catch (err: any) {
+    return {
+      success: false,
+      code: err?.code,
+      error: err?.message || 'Unexpected Firebase authentication error.',
+    };
+  }
 }
 
 // Verify sensitive admin action

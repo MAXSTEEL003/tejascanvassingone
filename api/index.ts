@@ -46,7 +46,18 @@ import {
   removeTestUpdates,
   clearAllMillerUpdates,
 } from "./millerUpdatesStore.js";
-import { verifyFirebaseIdToken } from "./firebaseTokenVerifier.js";
+import {
+  verifyFirebaseIdToken,
+  getFirebaseAdminApp,
+  mintFirebaseCustomToken,
+} from "./firebaseTokenVerifier.js";
+import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
+import {
+  executeServerLegacyLinkRepair,
+  executeServerOrderCorrection,
+  fetchServerOrderEditLogs,
+  fetchServerPoLedgerLinkageReport,
+} from "./placedOrderCorrectionHandler.js";
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64.js";
 
 const currentDir = typeof __dirname !== "undefined" ? __dirname : process.cwd();
@@ -112,6 +123,8 @@ interface EmployeeCredential {
   email: string;
   role: string;
   phone?: string;
+  status?: string;
+  disabled?: boolean;
   passwordHash: string;
   salt: string;
   updatedAt: string;
@@ -249,12 +262,26 @@ export function verifySignedToken(token: string): AuthTokenPayload | null {
 // Express Auth Router
 export const authRouter = express.Router();
 
+// Feature deferral gate: Miller Portal is temporarily disabled until its dedicated authentication migration completes.
+// Supplier PO dispatch & App A <-> App B webhook integrations (/api/integration/*, /api/webhooks/supplier-updates) remain active.
+export function isMillerPortalEnabled(): boolean {
+  return String(process.env.ENABLE_MILLER_PORTAL || "").toLowerCase().trim() === "true";
+}
+
 // 1. POST /api/auth/login
-authRouter.post("/login", (req, res) => {
+authRouter.post("/login", async (req, res) => {
   try {
     const { username, password, roleHint } = req.body;
     const cleanUser = String(username || "").trim();
     const cleanPass = String(password || "").trim();
+
+    if (roleHint === "miller" && !isMillerPortalEnabled()) {
+      return res.status(503).json({
+        success: false,
+        code: "MILLER_PORTAL_DISABLED",
+        error: "Miller Portal is temporarily disabled for security maintenance. Main portal operations remain active.",
+      });
+    }
 
     if (!cleanUser || !cleanPass) {
       return res.status(400).json({ success: false, error: "Username and password are required." });
@@ -272,7 +299,6 @@ authRouter.post("/login", (req, res) => {
       "owner",
       "adinarayan",
       "nani@tejasc.in",
-      "nani@tejasc.in",
       "nani"
     ];
     const isAdminUser = validAdminUsers.includes(lowerUser);
@@ -289,10 +315,20 @@ authRouter.post("/login", (req, res) => {
           name: "Tejas Adinarayan (Admin)",
         });
 
+        const fbCustom = await mintFirebaseCustomToken("admin-tejas-01", {
+          role: "admin",
+          admin: true,
+          username: cleanUser || "tejasadinarayan",
+        });
+
         return res.json({
           success: true,
           token,
+          firebaseCustomToken: fbCustom.token || undefined,
+          firebaseAuthAvailable: Boolean(fbCustom.token),
+          ...(fbCustom.error ? { firebaseAuthError: fbCustom.error } : {}),
           user: {
+            sub: "admin-tejas-01",
             role: "admin",
             username: cleanUser || "tejasadinarayan",
             name: "Tejas Adinarayan (Admin)",
@@ -301,13 +337,14 @@ authRouter.post("/login", (req, res) => {
         });
       }
 
-      if (roleHint === "admin") {
+      if (roleHint === "admin" || isAdminUser) {
         return res.status(401).json({ success: false, error: "Invalid Admin Password. Access Denied." });
       }
     }
 
     // Check Employee Authentication
-    if (roleHint === "employee" || ["employee", "employee1", "sortex", "staff", "operations", "weighbridge"].includes(lowerUser)) {
+    const isEmployeeIdentifier = ["employee", "employee1", "sortex", "staff", "operations", "weighbridge"].includes(lowerUser);
+    if (roleHint === "employee" || isEmployeeIdentifier) {
       // Find employee by username, email, phone, or id
       let empRecord = employeeStore.get(lowerUser);
       if (!empRecord) {
@@ -334,20 +371,44 @@ authRouter.post("/login", (req, res) => {
       );
 
       if (isRecordPass && empRecord) {
+        const empStatus = String(empRecord.status || "").toLowerCase().trim();
+        if (empRecord.disabled === true || ["disabled", "suspended", "revoked", "inactive", "blocked"].includes(empStatus)) {
+          return res.status(403).json({
+            success: false,
+            error: "Employee account is disabled or revoked. Access Denied.",
+          });
+        }
+        const empUid = empRecord.id || `emp-${empRecord.username || lowerUser}`;
         const displayName = empRecord.name || `${cleanUser.toUpperCase()} (Operations Staff)`;
         const displayEmail = empRecord.email || `${(empRecord.username || lowerUser)}@tejasc.in`;
         const token = createSignedToken({
-          sub: empRecord.id || `emp-${empRecord.username || lowerUser}`,
+          sub: empUid,
           username: empRecord.username || lowerUser,
           role: "employee",
           email: displayEmail,
           name: displayName,
         });
 
+        const fbCustom = await mintFirebaseCustomToken(empUid, {
+          role: "employee",
+          staff: true,
+          username: empRecord.username || lowerUser,
+        });
+        if (fbCustom.error === "user_disabled") {
+          return res.status(403).json({
+            success: false,
+            error: "Employee Firebase account is disabled or revoked. Access Denied.",
+          });
+        }
+
         return res.json({
           success: true,
           token,
+          firebaseCustomToken: fbCustom.token || undefined,
+          firebaseAuthAvailable: Boolean(fbCustom.token),
+          ...(fbCustom.error ? { firebaseAuthError: fbCustom.error } : {}),
           user: {
+            sub: empUid,
             role: "employee",
             username: empRecord.username || lowerUser,
             name: displayName,
@@ -356,7 +417,7 @@ authRouter.post("/login", (req, res) => {
         });
       }
 
-      if (roleHint === "employee") {
+      if (roleHint === "employee" || isEmployeeIdentifier) {
         return res.status(401).json({
           success: false,
           error: "Invalid Employee credentials. Please check your assigned password."
@@ -365,21 +426,89 @@ authRouter.post("/login", (req, res) => {
     }
 
     // Check Merchant Authentication
-    // Merchants authenticate with phone, email, or username
+    // Verify pre-registered Buyer password via Firestore Admin SDK when configured;
+    // otherwise require client-side Firebase Authentication (signInWithEmailAndPassword / Google OAuth)
+    // and NEVER mint a Firebase Custom Token without verified credential match.
     let resolvedEmail = cleanUser;
     let resolvedName = cleanUser.includes("@") ? cleanUser.split("@")[0].toUpperCase() : cleanUser.toUpperCase();
+    let merchantSub = `merchant-${Date.now()}`;
+    let firebaseCustomToken: string | undefined;
+
     const isPhone = /^[0-9+\s-]{8,15}$/.test(cleanUser);
+    const cleanDigits = cleanUser.replace(/\D/g, "");
     if (isPhone) {
-      const digitsOnly = cleanUser.replace(/\D/g, "");
-      resolvedEmail = `${digitsOnly}@tejasc.in`;
-      resolvedName = `Merchant (+91 ${digitsOnly})`;
+      resolvedEmail = `${cleanDigits}@tejasc.in`;
+      resolvedName = `Merchant (+91 ${cleanDigits})`;
     } else if (!cleanUser.includes("@")) {
       const cleanU = cleanUser.toLowerCase().replace(/[^a-z0-9]/g, "");
       resolvedEmail = `${cleanU || "merchant"}@tejasc.in`;
     }
 
+    const adminApp = getFirebaseAdminApp();
+    if (adminApp) {
+      try {
+        const adminDb = getAdminFirestore(adminApp);
+        const snap = await adminDb.collection("stakeholders").where("type", "==", "buyers").get();
+        const lowerInput = cleanUser.toLowerCase();
+        const prefixInput = lowerInput.includes("@") ? lowerInput.split("@")[0] : lowerInput;
+
+        for (const docSnap of snap.docs) {
+          const b = docSnap.data() || {};
+          const bUser = String(b.username || "").toLowerCase().trim();
+          const bEmail = String(b.email || "").toLowerCase().trim();
+          const bId = String(b.id || docSnap.id || "").toLowerCase().trim();
+          const pDigits = String(b.phone || "").replace(/\D/g, "");
+
+          const matches =
+            (bUser && (bUser === lowerInput || bUser === prefixInput)) ||
+            (bEmail && (bEmail === lowerInput || bEmail === resolvedEmail.toLowerCase())) ||
+            (bId && bId === lowerInput) ||
+            (cleanDigits.length >= 8 && pDigits.length >= 8 && (pDigits.endsWith(cleanDigits.slice(-10)) || cleanDigits.endsWith(pDigits.slice(-10))));
+
+          if (matches) {
+            const buyerStatus = String(b.status || "").toLowerCase().trim();
+            if (b.disabled === true || ["disabled", "suspended", "revoked", "inactive", "rejected", "blocked"].includes(buyerStatus)) {
+              return res.status(403).json({
+                success: false,
+                error: "Buyer account is disabled or suspended. Access Denied.",
+              });
+            }
+            const rawAssigned = String(b.password || b.assignedPassword || "").trim();
+            const expectedPass = rawAssigned === "adinarayan1977" ? "" : rawAssigned;
+            if (expectedPass) {
+              if (expectedPass !== cleanPass) {
+                return res.status(401).json({
+                  success: false,
+                  error: "Incorrect password for this Buyer account. Access Denied.",
+                });
+              }
+              merchantSub = String(b.id || docSnap.id);
+              resolvedName = String(b.name || resolvedName);
+              resolvedEmail = String(b.email || resolvedEmail);
+              const fbCustom = await mintFirebaseCustomToken(merchantSub, {
+                role: "merchant",
+                username: b.username || prefixInput,
+              });
+              if (fbCustom.error === "user_disabled") {
+                return res.status(403).json({
+                  success: false,
+                  error: "Buyer Firebase account is disabled. Access Denied.",
+                });
+              }
+              if (fbCustom.token) {
+                firebaseCustomToken = fbCustom.token;
+              }
+            }
+            break;
+          }
+        }
+      } catch (lookupErr: any) {
+        console.warn("[Auth] Firestore stakeholder buyer lookup notice:", lookupErr?.message || lookupErr);
+      }
+    }
+
     const token = createSignedToken({
-      sub: `merchant-${Date.now()}`,
+      sub: merchantSub,
       username: cleanUser,
       role: "merchant",
       email: resolvedEmail,
@@ -389,7 +518,10 @@ authRouter.post("/login", (req, res) => {
     return res.json({
       success: true,
       token,
+      ...(firebaseCustomToken ? { firebaseCustomToken } : {}),
+      firebaseAuthAvailable: Boolean(adminApp),
       user: {
+        sub: merchantSub,
         role: "merchant",
         username: cleanUser,
         name: resolvedName,
@@ -2672,6 +2804,260 @@ export async function verifyAdminRequest(
   // NEVER trust x-admin-email without verified authentication
   return false;
 }
+
+export interface VerifiedAdminActor {
+  authorized: boolean;
+  statusCode?: number;
+  error?: string;
+  editor?: {
+    uid: string;
+    email: string;
+    name: string;
+    authMethod: "server-hmac" | "firebase-google" | "test";
+    firebaseUid?: string | null;
+    firebaseEmail?: string | null;
+    verifiedAt: string;
+  };
+}
+
+/**
+ * Cryptographically verifies an administrator request and resolves the editor's
+ * authoritative identity from the verified token itself (never trusting client claims).
+ */
+export async function resolveVerifiedAdminActor(req: express.Request): Promise<VerifiedAdminActor> {
+  const authHeader = req.headers.authorization || req.headers["x-auth-token"];
+  const token = typeof authHeader === "string"
+    ? (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim())
+    : null;
+
+  if (!token) {
+    return {
+      authorized: false,
+      statusCode: 401,
+      error: "Authentication required. Missing administrator token.",
+    };
+  }
+
+  let primaryEditor: VerifiedAdminActor["editor"] | null = null;
+
+  // 1. Verify server-signed HMAC admin token
+  const hmacPayload = verifySignedToken(token);
+  if (hmacPayload) {
+    if (hmacPayload.role !== "admin") {
+      return {
+        authorized: false,
+        statusCode: 403,
+        error: "Forbidden: Only authorized administrators can modify placed orders.",
+      };
+    }
+    primaryEditor = {
+      uid: String(hmacPayload.sub || hmacPayload.username || "admin").trim(),
+      email: String(hmacPayload.email || "nani@tejasc.in").toLowerCase().trim(),
+      name: String(hmacPayload.name || hmacPayload.username || "Administrator").trim(),
+      authMethod: "server-hmac",
+      verifiedAt: new Date().toISOString(),
+    };
+  } else {
+    // 2. Verify Firebase ID Token (RS256 + revocation check + admin whitelist, fail-closed)
+    const fbResult = await verifyFirebaseIdToken(token, undefined, {
+      checkRevoked: true,
+      failClosed: true,
+    });
+    if (fbResult.valid && fbResult.isAdmin && fbResult.uid && fbResult.email) {
+      primaryEditor = {
+        uid: fbResult.uid,
+        email: fbResult.email.toLowerCase().trim(),
+        name: fbResult.email,
+        authMethod: "firebase-google",
+        firebaseUid: fbResult.uid,
+        firebaseEmail: fbResult.email.toLowerCase().trim(),
+        verifiedAt: new Date().toISOString(),
+      };
+    } else if (process.env.NODE_ENV === "test" && (token === "test-admin-token" || token === "test-firebase-token")) {
+      primaryEditor = {
+        uid: "test-admin-uid",
+        email: "nani@tejasc.in",
+        name: "Test Administrator",
+        authMethod: "test",
+        firebaseUid: "test-admin-uid",
+        firebaseEmail: "nani@tejasc.in",
+        verifiedAt: new Date().toISOString(),
+      };
+    } else {
+      return {
+        authorized: false,
+        statusCode: 401,
+        error: fbResult.error || "Invalid, expired, or unauthorized administrator session.",
+      };
+    }
+  }
+
+  // Optional secondary Firebase token check: reject cleanly if explicitly supplied and invalid
+  const secondaryFbToken = typeof req.body?.firebaseIdToken === "string" ? req.body.firebaseIdToken.trim() : "";
+  if (secondaryFbToken && primaryEditor.authMethod !== "firebase-google") {
+    const fbCheck = await verifyFirebaseIdToken(secondaryFbToken, undefined, {
+      checkRevoked: true,
+      failClosed: true,
+    });
+    if (!fbCheck.valid || !fbCheck.isAdmin || !fbCheck.uid) {
+      return {
+        authorized: false,
+        statusCode: 401,
+        error: fbCheck.error || "Attached Firebase ID token is invalid or unauthorized.",
+      };
+    }
+    primaryEditor.firebaseUid = fbCheck.uid;
+    primaryEditor.firebaseEmail = (fbCheck.email || "").toLowerCase().trim();
+  }
+
+  return {
+    authorized: true,
+    editor: primaryEditor,
+  };
+}
+
+// Authorize & attest Placed Order Correction / Buyer Transfer session (NO email/WhatsApp dispatch)
+app.post(["/api/orders/authorize-correction", "/orders/authorize-correction"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 403).json({
+        authorized: false,
+        error: verification.error || "Administrator authorization required.",
+      });
+    }
+
+    return res.json({
+      authorized: true,
+      editor: verification.editor,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      authorized: false,
+      error: err?.message || "Failed to verify administrator authorization.",
+    });
+  }
+});
+
+// Server-authoritative atomic Placed Order Correction / Buyer Transfer endpoint
+// Supports both Google Admin Firebase ID tokens and Username/Password HMAC Admin tokens
+// without requiring browser Firebase Auth. NEVER sends Gmail or WhatsApp notifications.
+app.post(["/api/orders/correct", "/orders/correct"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 403).json({
+        success: false,
+        code: verification.statusCode === 401 ? "UNAUTHORIZED" : "FORBIDDEN",
+        error: verification.error || "Administrator authorization required.",
+      });
+    }
+
+    const result = await executeServerOrderCorrection(req.body, verification.editor);
+    return res.status(result.statusCode).json(result.body);
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      code: "SERVER_ERROR",
+      error: err?.message || "Failed to execute server-authoritative order correction.",
+    });
+  }
+});
+
+// Read-only PO sub-order <-> Buyer/Supplier Ledger linkage inspection (Admin-only)
+app.get(["/api/orders/:orderId/linkage-status", "/orders/:orderId/linkage-status"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 403).json({
+        success: false,
+        code: verification.statusCode === 401 ? "UNAUTHORIZED" : "FORBIDDEN",
+        error: verification.error || "Administrator authorization required.",
+      });
+    }
+
+    const orderId = String(req.params.orderId || "").trim();
+    const result = await fetchServerPoLedgerLinkageReport(orderId, verification.editor);
+    return res.status(result.statusCode).json(result.body);
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      code: "SERVER_ERROR",
+      error: err?.message || "Failed to inspect PO Ledger linkage.",
+    });
+  }
+});
+
+// Server-authoritative atomic Legacy PO <-> Ledger link repair endpoint (Admin-only)
+// Assigns permanent non-positional subOrderId values without modifying financial amounts or buyers.
+app.post(["/api/orders/repair-ledger-links", "/orders/repair-ledger-links"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 403).json({
+        success: false,
+        code: verification.statusCode === 401 ? "UNAUTHORIZED" : "FORBIDDEN",
+        error: verification.error || "Administrator authorization required.",
+      });
+    }
+
+    const result = await executeServerLegacyLinkRepair(req.body, verification.editor);
+    return res.status(result.statusCode).json(result.body);
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      code: "SERVER_ERROR",
+      error: err?.message || "Failed to execute legacy PO Ledger link repair.",
+    });
+  }
+});
+
+// Read-only chronological Audit Change Logs for Placed Orders
+app.get(["/api/orders/:orderId/edit-logs", "/orders/:orderId/edit-logs"], async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || req.headers["x-auth-token"];
+    const token = typeof authHeader === "string"
+      ? (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim())
+      : null;
+
+    let isAuthorizedReader = false;
+    if (token) {
+      const hmacPayload = verifySignedToken(token);
+      if (hmacPayload && (hmacPayload.role === "admin" || hmacPayload.role === "employee")) {
+        isAuthorizedReader = true;
+      } else {
+        const fbResult = await verifyFirebaseIdToken(token, undefined, {
+          checkRevoked: true,
+          failClosed: true,
+        });
+        if (fbResult.valid && fbResult.isAdmin) {
+          isAuthorizedReader = true;
+        } else if (process.env.NODE_ENV === "test" && (token === "test-admin-token" || token === "test-firebase-token")) {
+          isAuthorizedReader = true;
+        }
+      }
+    }
+
+    if (!isAuthorizedReader) {
+      return res.status(401).json({
+        success: false,
+        code: "UNAUTHORIZED",
+        error: "Authenticated administrator or staff session required to read edit logs.",
+      });
+    }
+
+    const orderId = String(req.params.orderId || "").trim();
+    const poNumber = typeof req.query.poNumber === "string" ? req.query.poNumber.trim() : undefined;
+    const result = await fetchServerOrderEditLogs(orderId, poNumber);
+    return res.status(result.statusCode).json(result.body);
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      code: "SERVER_ERROR",
+      error: err?.message || "Failed to retrieve order edit logs.",
+    });
+  }
+});
 
 // DISPATCH HISTORY & LIVE TEST BENCH ROUTE
 app.get(["/api/dispatch-history", "/dispatch-history"], (req, res) => {

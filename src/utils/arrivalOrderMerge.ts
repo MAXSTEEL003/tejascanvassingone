@@ -8,11 +8,12 @@
  * - Safely compute grouped PO totals without collapsing to ₹0 when sub-order quantities are missing
  */
 
-import { getSubOrderStableKey, verifySubOrderUniqueness } from './orderNotificationMerge';
+import { getSubOrderStableKey, verifySubOrderUniqueness } from './orderNotificationMerge.js';
 
 export interface SubOrderArrivalSpec {
   targetKey?: string;
   id?: string;
+  subOrderId?: string;
   supplierSubOrderNo?: string;
   subOrderNo?: string;
   buyerRequestNo?: string;
@@ -132,6 +133,7 @@ export function resolveUniqueSubOrderIndex(
 
   // Candidate ID tokens sorted by strict priority (persistent -> explicit -> targetKey)
   const rawTokens = [
+    normalizedSpec.subOrderId,
     normalizedSpec.supplierSubOrderNo,
     normalizedSpec.subOrderNo,
     normalizedSpec.id,
