@@ -152,17 +152,43 @@ async function run() {
       assert.strictEqual(badAdminRes.status, 401);
     });
 
-    await test("7. Merchant login NEVER mints unverified Custom Token without Admin SDK stakeholder password verification", async () => {
-      const merchRes = await fetch(`${baseUrl}/api/auth/login`, {
+    await test("7. Merchant login strictly rejects nonexistent/unverified accounts with 401 and NEVER mints tokens", async () => {
+      const nonExistentRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "nonexistent_audit_buyer_00", password: "some-password", roleHint: "merchant" }),
+      });
+      assert.strictEqual(nonExistentRes.status, 401);
+      const nonExistentJson = await nonExistentRes.json();
+      assert.strictEqual(nonExistentJson.success, false);
+      assert.strictEqual(nonExistentJson.token, undefined);
+      assert.strictEqual(nonExistentJson.firebaseCustomToken, undefined);
+
+      const unverifiedPhoneRes = await fetch(`${baseUrl}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username: "9876543210", password: "some-password", roleHint: "merchant" }),
       });
-      assert.strictEqual(merchRes.status, 200);
-      const merchJson = await merchRes.json();
-      assert.strictEqual(merchJson.success, true);
-      assert.strictEqual(merchJson.user.role, "merchant");
-      assert.strictEqual(merchJson.firebaseCustomToken, undefined);
+      assert.strictEqual(unverifiedPhoneRes.status, 401);
+      const unverifiedPhoneJson = await unverifiedPhoneRes.json();
+      assert.strictEqual(unverifiedPhoneJson.success, false);
+      assert.strictEqual(unverifiedPhoneJson.token, undefined);
+      assert.strictEqual(unverifiedPhoneJson.firebaseCustomToken, undefined);
+
+      const forgedIdTokenRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: "forged@buyer.example",
+          password: "",
+          roleHint: "merchant",
+          firebaseIdToken: "not.a.valid.firebase.jwt",
+        }),
+      });
+      assert.strictEqual(forgedIdTokenRes.status, 401);
+      const forgedJson = await forgedIdTokenRes.json();
+      assert.strictEqual(forgedJson.success, false);
+      assert.strictEqual(forgedJson.token, undefined);
     });
 
     await test("8. mintFirebaseCustomToken handles missing Admin SDK gracefully and validates UIDs", async () => {
@@ -188,7 +214,8 @@ async function run() {
       const dashSrc = fs.readFileSync(path.join(process.cwd(), "src", "views", "OrdersDashboard.tsx"), "utf8");
       assert.ok(dashSrc.includes("buyerIds: orderBuyerIds"), "OrdersDashboard must preserve buyerIds on grouped orders");
       const placedSrc = fs.readFileSync(path.join(process.cwd(), "src", "views", "PlacedOrders.tsx"), "utf8");
-      assert.ok(placedSrc.includes("where('buyerIds', 'array-contains', uid)"), "PlacedOrders merchant listener must scope queries");
+      assert.ok(placedSrc.includes("/api/buyer/my-orders"), "PlacedOrders Buyer My Orders must read via server projection");
+      assert.ok(!placedSrc.includes("query(collection(db, 'placed_orders'), where('buyerIds', 'array-contains', uid))"), "PlacedOrders must not attach direct buyer placed_orders listener");
     });
 
     await test("11. Disabled employee account cannot obtain HMAC or Custom Token (HTTP 403)", async () => {

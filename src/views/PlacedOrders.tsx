@@ -62,7 +62,7 @@ import {
   type SubOrderArrivalSpec
 } from '../utils/arrivalOrderMerge';
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
-import { verifyActionWithServer, getVerifiedUserRole } from '../lib/auth';
+import { verifyActionWithServer, getVerifiedUserRole, getValidAuthToken } from '../lib/auth';
 import { generateSupplierPOEmailHtml, generateSupplierPOA4PrintHtml, printPoDocument, resolveBuyerProfile, formatPoDate, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
 import { buildPoPdfDocument, getPoPdfFileName } from '../utils/poPdfGenerator';
 import { TC_COMPANY_LOGO_BASE64 } from '../utils/logoBase64';
@@ -1509,10 +1509,23 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
       const b = String(item.buyer || item.buyerName || '').trim().toLowerCase();
       const em = String(item.buyerEmail || item.email || item.companyEmail || '').trim().toLowerCase();
       const uid = String(item.userId || item.buyerId || '').trim().toLowerCase();
+      const buyerIdsArr = Array.isArray(item.buyerIds)
+        ? item.buyerIds.map((x: any) => String(x || '').trim().toLowerCase()).filter(Boolean)
+        : [];
+      const callerIds = Array.from(new Set([
+        normUid,
+        activeBuyer?.id ? String(activeBuyer.id).trim().toLowerCase() : '',
+      ].filter(Boolean)));
       const ph = String(item.phone || item.customerPhone || item.recipientPhone || '').replace(/\D/g, '');
 
-      if (normUid && uid && uid === normUid) return true;
-      if (activeBuyer?.id && uid && uid === String(activeBuyer.id).toLowerCase()) return true;
+      // Enforce immutable ID isolation when explicit buyerId/userId exists so sibling
+      // sub-orders in grouped POs never leak via substring names or shared phone numbers.
+      if (uid && callerIds.length > 0) {
+        return callerIds.includes(uid);
+      }
+      if (callerIds.length > 0 && buyerIdsArr.length > 0 && !item.originalOrders) {
+        return buyerIdsArr.some((id: string) => callerIds.includes(id));
+      }
       if (normEmail && em && em === normEmail) return true;
       if (activeBuyerPhone && ph && ph.length >= 7 && activeBuyerPhone.length >= 7) {
         if (ph === activeBuyerPhone || ph.endsWith(activeBuyerPhone) || activeBuyerPhone.endsWith(ph)) return true;
@@ -2002,6 +2015,53 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
 
   const loadOrders = async () => {
     try {
+      // Verified Buyers use the server-side buyer projection (/api/buyer/my-orders) exclusively
+      // so grouped PO documents never cross the Firestore wire with sibling buyers' private fields.
+      if (isMerchant) {
+        setIsLoading(true);
+        let token: string | null = null;
+        try {
+          if (typeof auth.authStateReady === 'function') {
+            await Promise.race([
+              auth.authStateReady(),
+              new Promise((r) => setTimeout(r, 1500)),
+            ]).catch(() => {});
+          }
+          token = (await auth.currentUser?.getIdToken().catch(() => null)) || (await getValidAuthToken());
+        } catch {}
+
+        if (token) {
+          try {
+            const res = await fetch('/api/buyer/my-orders?limit=50', {
+              headers: { Authorization: `Bearer ${token}` },
+              cache: 'no-store',
+            });
+            if (res.ok) {
+              const payload = await res.json();
+              if (payload?.success && Array.isArray(payload.orders)) {
+                setCurrentPlacedOrders(payload.orders);
+                return;
+              }
+            }
+            if (res.status === 401 || res.status === 403) {
+              setCurrentPlacedOrders([]);
+              return;
+            }
+          } catch (apiErr) {
+            console.warn('Buyer My Orders projection endpoint unavailable:', apiErr);
+          }
+        }
+
+        // Strict offline/startup fallback: own procurement_requests ONLY (never unscoped placed_orders)
+        const uid = (auth.currentUser?.uid || localStorage.getItem('userId') || '').trim();
+        const ownProcs = await getCollectionDocs('procurement_requests', false).catch(() => []);
+        const filteredOwnProcs = (ownProcs || []).filter(
+          (p: any) => p && uid && (String(p.buyerId || '') === uid || String(p.userId || '') === uid)
+        );
+        setCurrentPlacedOrders(filteredOwnProcs);
+        return;
+      }
+
       const merchantName = (localStorage.getItem('userName') || '').trim().toLowerCase();
       const merchantEmail = (localStorage.getItem('userEmail') || '').trim().toLowerCase();
       const merchantUserId = (localStorage.getItem('userId') || '').trim().toLowerCase();
@@ -2015,9 +2075,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
       const savedProcurements = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
       const localArrivals = JSON.parse(localStorage.getItem('arrival_entry_data_v4') || '[]');
 
-      const localOrders = isMerchant
-        ? buildMerchantOrders(effectiveSavedPlaced, savedProcurements, localArrivals, merchantName, merchantEmail, merchantUserId)
-        : buildAdminOrders(effectiveSavedPlaced, savedProcurements, localArrivals);
+      const localOrders = buildAdminOrders(effectiveSavedPlaced, savedProcurements, localArrivals);
 
       if (localOrders.length > 0) {
         setCurrentPlacedOrders(localOrders);
@@ -2146,8 +2204,10 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
 
     try {
       const uid = auth.currentUser?.uid;
+      // Buyers never listen directly on placed_orders (multi-buyer docs blocked by Firestore rules);
+      // their procurement_requests updates re-trigger loadOrders() -> /api/buyer/my-orders.
       const placedTarget = isMerchant
-        ? (uid ? query(collection(db, 'placed_orders'), where('buyerIds', 'array-contains', uid)) : null)
+        ? null
         : collection(db, 'placed_orders');
       const procTarget = isMerchant
         ? (uid ? query(collection(db, 'procurement_requests'), where('buyerId', '==', uid)) : null)

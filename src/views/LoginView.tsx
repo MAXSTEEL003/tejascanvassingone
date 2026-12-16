@@ -266,21 +266,44 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
         resolvedEmail = rawInput;
       }
 
-      // Authenticate securely with Express backend
-      const serverAuth = await loginWithServer(resolvedEmail, cleanPass, 'merchant');
-      if (!serverAuth.success) {
+      // Authenticate securely with Express backend first for Admin-assigned Buyer accounts
+      let serverAuth = await loginWithServer(resolvedEmail, cleanPass, 'merchant');
+      let fbSession: { success: boolean; uid?: string; idToken?: string; code?: string; error?: string };
+
+      if (serverAuth.success) {
+        fbSession = await establishFirebaseSession({
+          customToken: serverAuth.firebaseCustomToken,
+          email: resolvedEmail,
+          password: cleanPass,
+          allowCreateAccount: false,
+        });
+      } else if (serverAuth.code === 'INVALID_CREDENTIALS') {
+        // Fallback ONLY for buyers whose password resides in Firebase Auth (Sign-Up users);
+        // never auto-create accounts during Sign-In, then exchange verified Firebase ID token with server.
+        fbSession = await establishFirebaseSession({
+          email: resolvedEmail,
+          password: cleanPass,
+          allowCreateAccount: false,
+        });
+        if (!fbSession.success || !fbSession.uid || !fbSession.idToken) {
+          clearAuthSession();
+          setErrorMsg(fbSession.error || 'Invalid credentials or unregistered account. Please Sign Up if new.');
+          setLoading(false);
+          return;
+        }
+        serverAuth = await loginWithServer(resolvedEmail, cleanPass, 'merchant', fbSession.idToken);
+        if (!serverAuth.success) {
+          clearAuthSession();
+          setErrorMsg(serverAuth.error || 'Unable to verify merchant session. Access Denied.');
+          setLoading(false);
+          return;
+        }
+      } else {
         setErrorMsg(serverAuth.error || 'Invalid credentials.');
         setLoading(false);
         return;
       }
 
-      // Establish real Firebase Auth session (required for buyer Firestore ownership rules)
-      const fbSession = await establishFirebaseSession({
-        customToken: serverAuth.firebaseCustomToken,
-        email: resolvedEmail,
-        password: cleanPass,
-        allowCreateAccount: Boolean(matchedBuyer),
-      });
       if (!fbSession.success || !fbSession.uid || !fbSession.idToken) {
         clearAuthSession();
         setErrorMsg(fbSession.error || 'Unable to verify Firebase account credentials. Access Denied.');
@@ -379,7 +402,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
         }
       }
 
-      const serverAuth = await loginWithServer(emailVal, passVal, 'merchant');
+      const serverAuth = await loginWithServer(emailVal, passVal, 'merchant', fbIdToken);
       if (fbIdToken || serverAuth.token) {
         setAuthSession(serverAuth.token || fbIdToken, {
           sub: userUid,
@@ -420,13 +443,10 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           : { buyers: [], suppliers: [], employees: [] };
         if (!Array.isArray(parsedStakeholders.buyers)) parsedStakeholders.buyers = [];
 
-        // Check if buyer profile already exists with same phone number or email to avoid duplicate users
+        // Only update an entry if it belongs to this exact Firebase UID (never merge by phone number to prevent impersonation)
         const existingBuyerIndex = parsedStakeholders.buyers.findIndex((b: any) => {
           if (!b) return false;
-          const bDigits = (b.phone || '').replace(/\D/g, '');
-          return (cleanPhoneDigits && bDigits && bDigits === cleanPhoneDigits) || 
-                 (b.id === userUid) || 
-                 (b.email && emailVal && b.email.toLowerCase() === emailVal.toLowerCase());
+          return b.id === userUid;
         });
 
         if (existingBuyerIndex >= 0) {
@@ -434,6 +454,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           targetStakeholder = {
             ...existing,
             id: userUid,
+            name: existing.name || name,
             phone: existing.phone || phone,
             username: existing.username || defaultUsername,
             password: safeBuyerPass || existing.password || '',
@@ -446,7 +467,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
         } else {
           parsedStakeholders.buyers = [
             newStakeholder, 
-            ...parsedStakeholders.buyers.filter((b: any) => b.id !== userUid && b.email?.toLowerCase() !== emailVal.toLowerCase())
+            ...parsedStakeholders.buyers.filter((b: any) => b.id !== userUid)
           ];
         }
         localStorage.setItem('stakeholders_v2', JSON.stringify(parsedStakeholders));
@@ -630,18 +651,13 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       }
 
       const idToken = await user.getIdToken(true);
-      const matched = resolveBuyerProfile(userEmail);
-      const finalName = matched?.name || userName;
+      const finalName = userName || userEmail.split('@')[0].toUpperCase();
 
       localStorage.setItem('userRole', 'merchant');
       localStorage.setItem('userEmail', userEmail);
       localStorage.setItem('userName', finalName);
       localStorage.setItem('userId', userUid);
       localStorage.setItem('tejas_intro_viewed', 'true');
-
-      if (matched) {
-        syncCurrentMerchantProfile(matched);
-      }
 
       setAuthSession(idToken, {
         sub: userUid,

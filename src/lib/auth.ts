@@ -524,9 +524,11 @@ export function getCurrentMillerName(): string {
 export async function loginWithServer(
   username: string,
   password: string,
-  roleHint?: 'admin' | 'employee' | 'merchant' | 'miller'
+  roleHint?: 'admin' | 'employee' | 'merchant' | 'miller',
+  firebaseIdToken?: string
 ): Promise<{
   success: boolean;
+  code?: string;
   token?: string;
   firebaseCustomToken?: string;
   firebaseAuthAvailable?: boolean;
@@ -639,7 +641,12 @@ export async function loginWithServer(
       headers: {
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ username: cleanUser, password: cleanPass, roleHint }),
+      body: JSON.stringify({
+        username: cleanUser,
+        password: cleanPass,
+        roleHint,
+        ...(firebaseIdToken ? { firebaseIdToken } : {}),
+      }),
     });
 
     let data: any = null;
@@ -668,7 +675,7 @@ export async function loginWithServer(
     }
 
     if (data && data.error && res.status !== 502 && res.status !== 503 && res.status !== 404) {
-      return { success: false, error: data.error };
+      return { success: false, code: data.code, error: data.error };
     }
   } catch (err: any) {
     console.warn('Network error reaching /api/auth/login, using client fallback:', err);
@@ -846,8 +853,8 @@ export async function loginWithServer(
       if (matchedBuyer) {
         const rawPass = String(matchedBuyer.password || matchedBuyer.assignedPassword || '').trim();
         const expectedPass = rawPass === 'adinarayan1977' ? '' : rawPass;
-        // If password is not assigned, let them sign in without requiring a password
-        if (!expectedPass || expectedPass === cleanPass) {
+        // Require verified matching password; never accept passwordless or nonexistent buyer logins
+        if (expectedPass && expectedPass === cleanPass) {
           const resolvedBuyerUser: AuthenticatedUser = {
             sub: matchedBuyer.id,
             username: matchedBuyer.username || prefixInput,
@@ -872,23 +879,11 @@ export async function loginWithServer(
     console.warn('Error checking assigned buyer credentials:', err);
   }
 
-  // Merchant fallback - accept phone/email/username registration without crashing
-  const isPhone = /^[0-9+\s-]{8,15}$/.test(cleanUser);
-  const resolvedEmail = isPhone 
-    ? `${cleanUser.replace(/\D/g, '')}@tejasc.in` 
-    : (cleanUser.includes('@') ? cleanUser : `${cleanUser.toLowerCase().replace(/[^a-z0-9]/g, '') || 'buyer'}@tejasc.in`);
-  const cleanName = cleanUser.includes('@') ? cleanUser.split('@')[0].toUpperCase() : cleanUser.toUpperCase();
-  const resolvedName = cleanName || 'AUTHORIZED MERCHANT';
-
-  const merchantUser: AuthenticatedUser = {
-    username: cleanUser.includes('@') ? cleanUser.split('@')[0] : cleanUser,
-    role: 'merchant',
-    name: resolvedName,
-    email: resolvedEmail,
+  return {
+    success: false,
+    code: 'INVALID_CREDENTIALS',
+    error: 'Invalid merchant credentials or authentication server unreachable.',
   };
-  const token = createClientAuthToken(merchantUser);
-  setAuthSession(token, merchantUser);
-  return { success: true, token, user: merchantUser };
 }
 
 /**

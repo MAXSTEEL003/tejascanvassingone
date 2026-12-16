@@ -52,12 +52,14 @@ import {
   mintFirebaseCustomToken,
 } from "./firebaseTokenVerifier.js";
 import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
+import { getAuth as getAdminAuth } from "firebase-admin/auth";
 import {
   executeServerLegacyLinkRepair,
   executeServerOrderCorrection,
   fetchServerOrderEditLogs,
   fetchServerPoLedgerLinkageReport,
 } from "./placedOrderCorrectionHandler.js";
+import { handleBuyerMyOrdersRequest } from "./buyerMyOrdersHandler.js";
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64.js";
 
 const currentDir = typeof __dirname !== "undefined" ? __dirname : process.cwd();
@@ -271,9 +273,10 @@ export function isMillerPortalEnabled(): boolean {
 // 1. POST /api/auth/login
 authRouter.post("/login", async (req, res) => {
   try {
-    const { username, password, roleHint } = req.body;
+    const { username, password, roleHint, firebaseIdToken } = req.body;
     const cleanUser = String(username || "").trim();
     const cleanPass = String(password || "").trim();
+    const cleanFbIdToken = typeof firebaseIdToken === "string" ? firebaseIdToken.trim() : "";
 
     if (roleHint === "miller" && !isMillerPortalEnabled()) {
       return res.status(503).json({
@@ -283,7 +286,7 @@ authRouter.post("/login", async (req, res) => {
       });
     }
 
-    if (!cleanUser || !cleanPass) {
+    if (!cleanUser || (!cleanPass && !(roleHint === "merchant" && cleanFbIdToken))) {
       return res.status(400).json({ success: false, error: "Username and password are required." });
     }
 
@@ -426,13 +429,16 @@ authRouter.post("/login", async (req, res) => {
     }
 
     // Check Merchant Authentication
-    // Verify pre-registered Buyer password via Firestore Admin SDK when configured;
-    // otherwise require client-side Firebase Authentication (signInWithEmailAndPassword / Google OAuth)
-    // and NEVER mint a Firebase Custom Token without verified credential match.
+    // Fail-closed: Only issue signed session credentials when either:
+    // (A) Firebase Admin SDK cryptographically verifies a pre-authenticated Firebase ID token
+    //     for a non-disabled Firebase Buyer account, OR
+    // (B) A registered active Buyer in Firestore `stakeholders` matches an Admin-assigned password.
+    // Nonexistent or unverified merchant identities MUST be rejected with HTTP 401.
     let resolvedEmail = cleanUser;
     let resolvedName = cleanUser.includes("@") ? cleanUser.split("@")[0].toUpperCase() : cleanUser.toUpperCase();
-    let merchantSub = `merchant-${Date.now()}`;
+    let merchantSub = "";
     let firebaseCustomToken: string | undefined;
+    let merchantVerified = false;
 
     const isPhone = /^[0-9+\s-]{8,15}$/.test(cleanUser);
     const cleanDigits = cleanUser.replace(/\D/g, "");
@@ -445,7 +451,94 @@ authRouter.post("/login", async (req, res) => {
     }
 
     const adminApp = getFirebaseAdminApp();
-    if (adminApp) {
+    if (!adminApp) {
+      return res.status(401).json({
+        success: false,
+        code: "INVALID_CREDENTIALS",
+        error: "Unauthorized: Invalid merchant credentials or Firebase verification required.",
+      });
+    }
+
+    if (cleanFbIdToken) {
+      try {
+        const decoded = await getAdminAuth(adminApp).verifyIdToken(cleanFbIdToken, true);
+        if (!decoded?.uid) {
+          return res.status(401).json({
+            success: false,
+            code: "INVALID_FIREBASE_TOKEN",
+            error: "Unauthorized: Invalid Firebase buyer session.",
+          });
+        }
+
+        const adminDb = getAdminFirestore(adminApp);
+        const directDoc = await adminDb.collection("stakeholders").doc(decoded.uid).get().catch(() => null);
+        let matchedStakeholder: { id: string; data: Record<string, any> } | null = null;
+        if (directDoc && directDoc.exists) {
+          matchedStakeholder = { id: directDoc.id, data: directDoc.data() || {} };
+        } else if (decoded.email && decoded.email_verified === true) {
+          const emailLower = decoded.email.toLowerCase().trim();
+          const emailSnap = await adminDb
+            .collection("stakeholders")
+            .where("type", "==", "buyers")
+            .where("email", "==", emailLower)
+            .limit(2)
+            .get()
+            .catch(() => null);
+          if (emailSnap && emailSnap.size === 1) {
+            const d = emailSnap.docs[0];
+            matchedStakeholder = { id: d.id, data: d.data() || {} };
+          }
+        }
+
+        if (matchedStakeholder) {
+          const b = matchedStakeholder.data;
+          const buyerType = String(b.type || "buyers").toLowerCase().trim();
+          if (buyerType !== "buyers") {
+            return res.status(403).json({
+              success: false,
+              code: "ROLE_MISMATCH",
+              error: "Account is not authorized for Buyer Portal access.",
+            });
+          }
+          const buyerStatus = String(b.status || "").toLowerCase().trim();
+          if (b.disabled === true || ["disabled", "suspended", "revoked", "inactive", "rejected", "blocked"].includes(buyerStatus)) {
+            return res.status(403).json({
+              success: false,
+              error: "Buyer account is disabled or suspended. Access Denied.",
+            });
+          }
+          const stId = String(b.id || matchedStakeholder.id).trim();
+          const boundUid = String(b.firebaseUid || "").trim();
+          const looksLikeOtherAuthUid =
+            stId.length >= 20 && !stId.startsWith("BUY-") && !stId.startsWith("usr-") && stId !== decoded.uid;
+          if ((boundUid && boundUid !== decoded.uid) || looksLikeOtherAuthUid) {
+            return res.status(403).json({
+              success: false,
+              code: "IDENTITY_CONFLICT",
+              error: "Buyer identity binding conflict. Access Denied.",
+            });
+          }
+          merchantSub = stId;
+          resolvedName = String(b.name || decoded.name || resolvedName);
+          resolvedEmail = String(decoded.email || b.email || resolvedEmail);
+        } else {
+          merchantSub = decoded.uid;
+          resolvedName = String(decoded.name || resolvedName);
+          resolvedEmail = String(decoded.email || resolvedEmail);
+        }
+        merchantVerified = true;
+      } catch (fbVerifyErr: any) {
+        const msg = String(fbVerifyErr?.code || fbVerifyErr?.message || "");
+        const isDisabledOrRevoked = msg.includes("user-disabled") || msg.includes("id-token-revoked");
+        return res.status(isDisabledOrRevoked ? 403 : 401).json({
+          success: false,
+          code: isDisabledOrRevoked ? "ACCOUNT_DISABLED" : "INVALID_FIREBASE_TOKEN",
+          error: isDisabledOrRevoked
+            ? "Buyer Firebase account is disabled or revoked. Access Denied."
+            : "Invalid Firebase authentication token. Access Denied.",
+        });
+      }
+    } else {
       try {
         const adminDb = getAdminFirestore(adminApp);
         const snap = await adminDb.collection("stakeholders").where("type", "==", "buyers").get();
@@ -475,36 +568,56 @@ authRouter.post("/login", async (req, res) => {
             }
             const rawAssigned = String(b.password || b.assignedPassword || "").trim();
             const expectedPass = rawAssigned === "adinarayan1977" ? "" : rawAssigned;
-            if (expectedPass) {
-              if (expectedPass !== cleanPass) {
-                return res.status(401).json({
-                  success: false,
-                  error: "Incorrect password for this Buyer account. Access Denied.",
-                });
-              }
-              merchantSub = String(b.id || docSnap.id);
-              resolvedName = String(b.name || resolvedName);
-              resolvedEmail = String(b.email || resolvedEmail);
-              const fbCustom = await mintFirebaseCustomToken(merchantSub, {
-                role: "merchant",
-                username: b.username || prefixInput,
+            if (!expectedPass) {
+              return res.status(401).json({
+                success: false,
+                code: "INVALID_CREDENTIALS",
+                error: "Password authentication is not configured for this Buyer profile. Sign in with verified Firebase credentials.",
               });
-              if (fbCustom.error === "user_disabled") {
-                return res.status(403).json({
-                  success: false,
-                  error: "Buyer Firebase account is disabled. Access Denied.",
-                });
-              }
-              if (fbCustom.token) {
-                firebaseCustomToken = fbCustom.token;
-              }
             }
+            if (expectedPass !== cleanPass) {
+              return res.status(401).json({
+                success: false,
+                code: "WRONG_PASSWORD",
+                error: "Incorrect password for this Buyer account. Access Denied.",
+              });
+            }
+            merchantSub = String(b.id || docSnap.id);
+            resolvedName = String(b.name || resolvedName);
+            resolvedEmail = String(b.email || resolvedEmail);
+            const fbCustom = await mintFirebaseCustomToken(merchantSub, {
+              role: "merchant",
+              username: b.username || prefixInput,
+            });
+            if (fbCustom.error === "user_disabled") {
+              return res.status(403).json({
+                success: false,
+                error: "Buyer Firebase account is disabled. Access Denied.",
+              });
+            }
+            if (fbCustom.token) {
+              firebaseCustomToken = fbCustom.token;
+            }
+            merchantVerified = true;
             break;
           }
         }
       } catch (lookupErr: any) {
         console.warn("[Auth] Firestore stakeholder buyer lookup notice:", lookupErr?.message || lookupErr);
+        return res.status(503).json({
+          success: false,
+          code: "AUTH_LOOKUP_UNAVAILABLE",
+          error: "Unable to verify merchant account at this time.",
+        });
       }
+    }
+
+    if (!merchantVerified || !merchantSub) {
+      return res.status(401).json({
+        success: false,
+        code: "INVALID_CREDENTIALS",
+        error: "Unauthorized: Invalid merchant credentials or account not registered.",
+      });
     }
 
     const token = createSignedToken({
@@ -3008,6 +3121,23 @@ app.post(["/api/orders/repair-ledger-links", "/orders/repair-ledger-links"], asy
       success: false,
       code: "SERVER_ERROR",
       error: err?.message || "Failed to execute legacy PO Ledger link repair.",
+    });
+  }
+});
+
+// Secure server-side projection for authenticated Buyer "My Orders":
+// Never exposes grouped PO sibling buyers' details, batch totals, or unrelated records.
+app.get(["/api/buyer/my-orders", "/buyer/my-orders"], async (req, res) => {
+  try {
+    return await handleBuyerMyOrdersRequest(req, res, {
+      verifyHmacToken: (token: string) => verifySignedToken(token),
+    });
+  } catch (err: any) {
+    console.error("Error in /api/buyer/my-orders:", err);
+    return res.status(500).json({
+      success: false,
+      code: "SERVER_ERROR",
+      error: "Failed to load buyer orders projection.",
     });
   }
 });

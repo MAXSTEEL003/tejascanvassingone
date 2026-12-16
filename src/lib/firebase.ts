@@ -455,7 +455,12 @@ async function waitForFirebaseAuthIfSessionPresent(): Promise<void> {
 async function getScopedCollectionSnapshots(collectionName: string): Promise<any[]> {
   const callerRole = getCurrentCallerRole();
   const uid = auth.currentUser?.uid || (typeof window !== 'undefined' ? localStorage.getItem('userId') : null);
-  const merchantOwnerCollections = ['placed_orders', 'orders', 'procurement_requests', 'buyer_registration_requests'];
+  // Buyers must NEVER query placed_orders directly (grouped POs contain sibling buyer data);
+  // Buyer My Orders reads exclusively through GET /api/buyer/my-orders.
+  if (callerRole === 'merchant' && collectionName === 'placed_orders') {
+    return [];
+  }
+  const merchantOwnerCollections = ['orders', 'procurement_requests', 'buyer_registration_requests'];
 
   if (callerRole === 'merchant' && merchantOwnerCollections.includes(collectionName)) {
     if (!auth.currentUser) return [];
@@ -463,11 +468,6 @@ async function getScopedCollectionSnapshots(collectionName: string): Promise<any
       getDocs(query(collection(db, collectionName), where('buyerId', '==', auth.currentUser.uid))).catch(() => null),
       getDocs(query(collection(db, collectionName), where('userId', '==', auth.currentUser.uid))).catch(() => null),
     ];
-    if (collectionName === 'placed_orders') {
-      queries.push(
-        getDocs(query(collection(db, collectionName), where('buyerIds', 'array-contains', auth.currentUser.uid))).catch(() => null)
-      );
-    }
     if (auth.currentUser.emailVerified && auth.currentUser.email) {
       queries.push(
         getDocs(query(collection(db, collectionName), where('buyerEmail', '==', auth.currentUser.email))).catch(() => null),
