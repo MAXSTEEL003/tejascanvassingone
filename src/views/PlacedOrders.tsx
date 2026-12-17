@@ -69,6 +69,8 @@ import { TC_COMPANY_LOGO_BASE64 } from '../utils/logoBase64';
 import EmailTrackingModal, { getStatusBadgeConfig } from '../components/EmailTrackingModal';
 import { dispatchPurchaseOrderEmail } from '../services/poEmailClient';
 import { dispatchOrderPlacedWhatsApp } from '../lib/whatsapp';
+import { retryDurableOrderNotifications } from '../services/durableNotificationClient';
+import { sortOrdersNewestPlacementFirst } from '../utils/orderChronology';
 import SupplierPortalSyncModal from '../components/SupplierPortalSyncModal';
 import BuyerLedgerModal from '../components/BuyerLedgerModal';
 import EditPlacedOrderModal from '../components/EditPlacedOrderModal';
@@ -971,36 +973,49 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
 
       const emailHtml = generateSupplierPOEmailHtml(supplierName, order, subOrders);
       const poSender = order.companyEmail || localStorage.getItem('companyEmail') || 'nani@tejasc.in';
+      const poSubject = `Tejas Canvassing: Purchase Order #${order.id} - ${supplierName}`;
 
-      const dispatchRes = await dispatchPurchaseOrderEmail({
-        to: poRecipient,
-        from: poSender,
-        subject: `Tejas Canvassing: Purchase Order #${order.id} - ${supplierName}`,
-        html: emailHtml,
+      const durableRes = await retryDurableOrderNotifications({
         orderId: order.id,
         poNumber: order.id,
-        batchId: order.id,
-        supplierName: supplierName,
-        orderDetails: order,
+        channel: 'email',
+        forceResendEmail: true,
+        emailRequest: {
+          to: poRecipient,
+          from: poSender,
+          subject: poSubject,
+          html: emailHtml,
+          supplierName,
+          poNumber: order.id,
+        },
       });
 
-      if (dispatchRes.success && (dispatchRes.isLiveSent || dispatchRes.status === 'Sent')) {
+      const emailOutcome = durableRes.emailResult;
+      const isEmailSent = Boolean(emailOutcome && emailOutcome.status === 'Sent');
+
+      if (isEmailSent) {
+        const nowIso = new Date().toISOString();
         const emailSuccessFields = {
           purchaseOrderSent: true,
-          purchaseOrderSentAt: new Date().toISOString(),
+          // Preserve original purchaseOrderSentAt and NEVER overwrite officialPlacedAt / placedAt / createdAt
+          purchaseOrderSentAt: order.purchaseOrderSentAt || nowIso,
+          lastEmailDispatchedAt: nowIso,
           poEmailStatus: 'Sent' as const,
           poEmailError: null,
-          smtpMessageId: dispatchRes.messageId || null,
+          smtpMessageId: emailOutcome?.messageId || order.smtpMessageId || null,
           sellerEmail: poRecipient
         };
-        await runPlacedOrderTransaction(order.id, () => ({
-          updateFields: emailSuccessFields
+        await runPlacedOrderTransaction(order.id, (currentDoc) => ({
+          updateFields: {
+            ...emailSuccessFields,
+            purchaseOrderSentAt: currentDoc?.purchaseOrderSentAt || emailSuccessFields.purchaseOrderSentAt,
+          }
         }));
         setCurrentPlacedOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...emailSuccessFields } : o));
         fetchTrackingRecords();
       } else {
-        let errorMsg = dispatchRes.error || 'Live email transmission failed.';
-        if (errorMsg.toLowerCase().includes('unauthorized') || errorMsg.toLowerCase().includes('admin privileges')) {
+        let errorMsg = emailOutcome?.error || durableRes.error || 'Live email transmission failed.';
+        if (errorMsg.toLowerCase().includes('unauthorized') || errorMsg.toLowerCase().includes('admin privileges') || durableRes.httpStatus === 401) {
           errorMsg = 'Admin authentication required. Please sign in with an authorized Admin account to dispatch purchase orders.';
         }
 
@@ -1059,8 +1074,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         ? order.originalOrders
         : [order];
 
-      const updatedSubsOutcomes = await Promise.all(subs.map(async (sub: any) => {
-        const stableKey = getSubOrderStableKey(sub);
+      const whatsappRetryPayloads = subs.map((sub: any) => {
         const buyerName = (sub.buyer || order.buyer || '').trim();
         const prof = buyerName ? resolveBuyerProfile(buyerName) : null;
         const rawPhone = String(sub.phone || (prof ? prof.phone : '') || '').replace(/\D/g, '');
@@ -1068,7 +1082,46 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         if (rawPhone.length === 10) targetPhone = `91${rawPhone}`;
         else if (rawPhone.length === 12 && rawPhone.startsWith('91')) targetPhone = rawPhone;
 
-        if (!targetPhone) {
+        const brand = (sub.brand || sub.product || order.brand || order.product || 'Rice').replace(/\(\d+.*$/, '').trim();
+        const qty = String(parseFloat(sub.qty || order.qty || 0) || sub.qty || order.qty || '');
+        const rate = String(parseFloat(sub.rate || order.rate || 0) || sub.rate || order.rate || '');
+
+        return {
+          to: targetPhone,
+          buyerName: buyerName || 'Valued Buyer',
+          brand,
+          qty,
+          rate,
+          poNumber: order.id,
+          subOrderId: sub.id,
+          supplierSubOrderNo: sub.supplierSubOrderNo,
+          subOrderNo: sub.subOrderNo,
+          buyerRequestNo: sub.buyerRequestNo,
+          orderNo: sub.orderNo,
+        };
+      });
+
+      const durableRes = await retryDurableOrderNotifications({
+        orderId: order.id,
+        poNumber: order.id,
+        channel: 'whatsapp',
+        whatsappRequests: whatsappRetryPayloads,
+      });
+
+      if (durableRes.httpStatus === 401 || durableRes.httpStatus === 403 || (durableRes.error && durableRes.whatsappResults.length === 0)) {
+        throw new Error(durableRes.error || 'Admin authentication required to retry WhatsApp notifications.');
+      }
+
+      const updatedSubsOutcomes = subs.map((sub: any) => {
+        const stableKey = getSubOrderStableKey(sub);
+        const match = durableRes.whatsappResults.find(
+          (w) =>
+            (sub.id && w.subOrderId === sub.id) ||
+            (sub.supplierSubOrderNo && w.supplierSubOrderNo === sub.supplierSubOrderNo) ||
+            w.jobId?.endsWith(`__${stableKey}`)
+        );
+        if (!match) {
+          const alreadyOk = sub.whatsappStatus === 'Delivered' || sub.whatsappStatus === 'Accepted' || sub.whatsappSent;
           return {
             stableKey,
             subId: sub.id || null,
@@ -1076,29 +1129,23 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
             subOrderNo: sub.subOrderNo || null,
             buyerRequestNo: sub.buyerRequestNo || null,
             orderNo: sub.orderNo || null,
-            phone: '',
-            whatsappSent: false,
-            whatsappStatus: 'Failed' as const,
-            whatsappError: `No valid 10-digit phone number found for buyer "${buyerName || 'Unknown'}"`
+            phone: sub.phone || '',
+            whatsappSent: alreadyOk,
+            whatsappStatus: alreadyOk ? (sub.whatsappStatus || 'Accepted') : ('Failed' as const),
+            whatsappError: alreadyOk ? undefined : (durableRes.error || 'No retry outcome recorded'),
+            whatsappMessageId: sub.whatsappMessageId,
+            whatsappSentAt: sub.whatsappSentAt,
           };
         }
 
-        const brand = (sub.brand || sub.product || order.brand || order.product || 'Rice').replace(/\(\d+.*$/, '').trim();
-        const qty = parseFloat(sub.qty || order.qty || 0);
-        const rate = parseFloat(sub.rate || order.rate || 0);
-        const poNum = order.id;
+        const isAccepted = match.status === 'Accepted' || match.status === 'Sent' || match.status === 'Delivered' || match.status === 'Read';
+        const mappedStatus =
+          match.status === 'Delivered' || match.status === 'Read'
+            ? ('Delivered' as const)
+            : isAccepted
+            ? ('Accepted' as const)
+            : ('Failed' as const);
 
-        const waRes = await dispatchOrderPlacedWhatsApp({
-          phone: targetPhone,
-          buyerName: buyerName || 'Valued Buyer',
-          orderId: poNum,
-          brand,
-          qty,
-          rate,
-          poNumber: poNum
-        });
-
-        const isAccepted = waRes.success && (waRes.deliveryStatus === 'Accepted' || waRes.status === 200);
         return {
           stableKey,
           subId: sub.id || null,
@@ -1106,14 +1153,14 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           subOrderNo: sub.subOrderNo || null,
           buyerRequestNo: sub.buyerRequestNo || null,
           orderNo: sub.orderNo || null,
-          phone: targetPhone,
+          phone: match.recipient || sub.phone || '',
           whatsappSent: isAccepted,
-          whatsappStatus: waRes.deliveryStatus || (isAccepted ? ('Accepted' as const) : ('Failed' as const)),
-          whatsappError: waRes.error,
-          whatsappMessageId: waRes.messageId,
-          whatsappSentAt: isAccepted ? new Date().toISOString() : sub.whatsappSentAt
+          whatsappStatus: mappedStatus,
+          whatsappError: isAccepted ? undefined : (match.error || 'WhatsApp notification failed'),
+          whatsappMessageId: match.messageId || sub.whatsappMessageId,
+          whatsappSentAt: isAccepted ? (sub.whatsappSentAt || new Date().toISOString()) : sub.whatsappSentAt,
         };
-      }));
+      });
 
       // Atomic transaction: Read fresh document inside transaction, match sub-orders strictly by stable unique ID,
       // and update notification outcomes without overwriting concurrent sub-order modifications.
@@ -1467,25 +1514,9 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   const [poLogs, setPoLogs] = useState<string[]>([]);
   const [sendingSuccess, setSendingSuccess] = useState(false);
 
-  // Load orders from Firestore + local fallback
-  const parseCustomDate = (obj: any): number => {
-    if (!obj) return 0;
-    const dateStr = obj.purchaseOrderSentAt || obj.createdAt || obj.placedAt || obj.date;
-    if (!dateStr) return 0;
-    if (typeof dateStr === 'number') return dateStr;
-    const parsed = Date.parse(dateStr);
-    if (!isNaN(parsed)) return parsed;
-    return parseOperationalDate(dateStr)?.timestamp || 0;
-  };
-
-  const sortNewestFirst = (arr: any[]) => {
-    return [...arr].sort((a: any, b: any) => {
-      const timeA = parseCustomDate(a);
-      const timeB = parseCustomDate(b);
-      if (timeA !== timeB) return timeB - timeA;
-      return String(b.id || '').localeCompare(String(a.id || ''));
-    });
-  };
+  // Sort permanently by immutable original placement time (newest first);
+  // NEVER re-sort on email/WhatsApp resend or order/ledger edits.
+  const sortNewestFirst = (arr: any[]) => sortOrdersNewestPlacementFirst(arr);
 
   const buildMerchantOrders = (
     placedList: any[], 

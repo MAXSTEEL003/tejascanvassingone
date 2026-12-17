@@ -61,6 +61,20 @@ import {
 } from "./placedOrderCorrectionHandler.js";
 import { handleBuyerMyOrdersRequest } from "../src/server/buyerMyOrdersHandler.js";
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64.js";
+import {
+  DurableStorageUnavailableError,
+  NotificationReliabilityService,
+  classifyProviderOutcomeError,
+  getDefaultNotificationAdapter,
+  validateIndianMobileForWhatsApp,
+  verifyDurableStorageStatus,
+  type EmailDispatchJobPayload,
+  type EmailProviderSendResult,
+  type NotificationActor,
+  type NotificationChannel,
+  type WhatsAppDispatchJobPayload,
+  type WhatsAppProviderSendResult,
+} from "./notificationReliabilityService.js";
 
 const currentDir = typeof __dirname !== "undefined" ? __dirname : process.cwd();
 const isVercel = Boolean(process.env.VERCEL || process.env.NOW_REGION || process.env.AWS_LAMBDA_FUNCTION_NAME);
@@ -961,7 +975,21 @@ export function verifyMetaSignature(
   appSecret: string | undefined | null
 ): { valid: boolean; error?: string; code?: number } {
   if (!appSecret) {
-    console.warn("[WhatsApp Webhook] META_APP_SECRET is not configured on server. Allowing webhook payload without HMAC signature verification. Set META_APP_SECRET in Vercel to enforce strict signature validation.");
+    const mustFailClosed =
+      process.env.VERCEL_ENV === "production" ||
+      process.env.REQUIRE_META_WEBHOOK_SIGNATURE === "true" ||
+      (process.env.NODE_ENV === "production" && process.env.ALLOW_UNSIGNED_META_WEBHOOK !== "true");
+
+    if (mustFailClosed) {
+      console.error("[WhatsApp Webhook] Rejecting webhook: META_APP_SECRET is required in production.");
+      return {
+        valid: false,
+        error: "Webhook signature verification misconfigured: META_APP_SECRET is missing.",
+        code: 500,
+      };
+    }
+
+    console.warn("[WhatsApp Webhook] META_APP_SECRET is not configured in non-production environment. Set META_APP_SECRET in Vercel to enforce strict HMAC signature validation.");
     return { valid: true };
   }
 
@@ -1048,13 +1076,14 @@ export function handleGetVerification(req: express.Request, res: express.Respons
   return res.status(403).type("text/plain").send("Forbidden: Invalid verification request or token mismatch.");
 }
 
-// Status update callback type
+// Status update callback type (may return Promise for durable Firestore persistence)
 export type StatusUpdateCallback = (
   metaMessageId: string,
   status: "sent" | "delivered" | "read" | "failed",
   timestamp: string,
-  errors?: any[]
-) => void;
+  errors?: any[],
+  recipientMasked?: string
+) => void | Promise<any>;
 
 let onStatusUpdateListener: StatusUpdateCallback | null = null;
 
@@ -1077,7 +1106,7 @@ export function extractRawBody(req: any): Buffer | null {
 }
 
 // POST Webhook Reception Handler
-export function handlePostWebhook(req: express.Request, res: express.Response) {
+export async function handlePostWebhook(req: express.Request, res: express.Response) {
   const sigHeader = (req.headers["x-hub-signature-256"] || req.get("x-hub-signature-256")) as string | undefined;
   const appSecret = process.env.META_APP_SECRET;
 
@@ -1113,6 +1142,7 @@ export function handlePostWebhook(req: express.Request, res: express.Response) {
   const entries = Array.isArray(payload.entry) ? payload.entry : [];
   let processedStatusesCount = 0;
   let processedMessagesCount = 0;
+  const pendingStatusPersists: Promise<any>[] = [];
 
   for (const entry of entries) {
     const changes = Array.isArray(entry.changes) ? entry.changes : [];
@@ -1163,10 +1193,19 @@ export function handlePostWebhook(req: express.Request, res: express.Response) {
             preview: `Status changed to ${statusState}`,
           });
 
-          // Notify listener to correlate with dispatchHistory
+          // Notify listener to correlate with dispatchHistory + persist to Firestore
           if (onStatusUpdateListener) {
             try {
-              onStatusUpdateListener(statusId, statusState, statusTime, status.errors);
+              const maybePromise = onStatusUpdateListener(
+                statusId,
+                statusState,
+                statusTime,
+                status.errors,
+                maskPhoneNumber(status.recipient_id)
+              );
+              if (maybePromise && typeof (maybePromise as Promise<any>).then === "function") {
+                pendingStatusPersists.push(Promise.resolve(maybePromise));
+              }
             } catch (listenerErr) {
               console.warn("[WhatsApp Webhook] Status listener error:", listenerErr);
             }
@@ -1225,6 +1264,10 @@ export function handlePostWebhook(req: express.Request, res: express.Response) {
         }
       }
     }
+  }
+
+  if (pendingStatusPersists.length > 0) {
+    await Promise.allSettled(pendingStatusPersists);
   }
 
   // Prompt acknowledgement: Meta expects HTTP 200 within a few seconds
@@ -1314,7 +1357,17 @@ app.use(["/api/webhooks/whatsapp", "/webhooks/whatsapp"], whatsappWebhookRouter)
 
 // Health check endpoints for container and Cloud Run readiness/liveness probes
 app.all(["/api/health", "/health", "/healthz", "/_ah/health", "/readyz", "/livez"], (req, res) => {
-  res.status(200).json({ status: "ok", timestamp: new Date().toISOString() });
+  const storageHealth = verifyDurableStorageStatus();
+  res.status(200).json({
+    status: "ok",
+    timestamp: new Date().toISOString(),
+    durableNotificationStorage: {
+      configured: storageHealth.configured,
+      adapterKind: storageHealth.adapterKind,
+      projectId: storageHealth.projectId,
+      failClosedProtected: storageHealth.failClosedProtected,
+    },
+  });
 });
 
 // AI Chat Bot endpoint for business data insights
@@ -1483,8 +1536,8 @@ function recordDispatch(item: Omit<DispatchLogItem, "id" | "timestamp">) {
   return logEntry;
 }
 
-// Correlate incoming Meta WhatsApp status updates with dispatchHistory
-setStatusUpdateListener((metaMessageId, status, timestamp, errors) => {
+// Correlate incoming Meta WhatsApp status updates with dispatchHistory and Firestore notification tracking
+setStatusUpdateListener(async (metaMessageId, status, timestamp, errors, recipientMasked) => {
   const item = dispatchHistory.find((d) => d.metaMessageId === metaMessageId);
   if (item) {
     item.deliveryStatus = status;
@@ -1503,6 +1556,18 @@ setStatusUpdateListener((metaMessageId, status, timestamp, errors) => {
       item.errorMessage = err?.message || err?.title || "Message delivery failed";
       item.details = `WhatsApp delivery failed: ${item.errorMessage} (Code: ${item.errorCode})`;
     }
+  }
+
+  try {
+    await getDefaultNotificationService().handleMetaWebhookStatusEvent({
+      metaMessageId,
+      status,
+      metaTimestamp: timestamp,
+      recipientMasked,
+      errors,
+    });
+  } catch (persistErr: any) {
+    console.warn("[WhatsApp Webhook] Could not persist status event to Firestore:", persistErr?.message || persistErr);
   }
 });
 
@@ -1700,12 +1765,18 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
           ? nodemailer.createTransport({
               service: "gmail",
               auth: { user: smtpUser, pass: smtpPass },
+              connectionTimeout: 6000,
+              greetingTimeout: 6000,
+              socketTimeout: 8000,
             })
           : nodemailer.createTransport({
               host: cleanHost,
               port: cleanPort,
               secure: cleanPort === 465,
               auth: { user: smtpUser, pass: smtpPass },
+              connectionTimeout: 6000,
+              greetingTimeout: 6000,
+              socketTimeout: 8000,
             });
 
         const attachments: any[] = [];
@@ -1905,8 +1976,61 @@ app.post(["/api/update-gmail-oauth-credentials", "/update-gmail-oauth-credential
 });
 
 // 6. PO EMAIL TRACKING LIST & STATS (Section 7, 10)
-app.get(["/api/po-tracking", "/po-tracking"], (req, res) => {
-  const records = getAllTrackingRecords();
+app.get(["/api/po-tracking", "/po-tracking"], async (req, res) => {
+  const localRecords = getAllTrackingRecords();
+  const mergedMap = new Map<string, any>();
+  localRecords.forEach((r) => {
+    if (r.orderId) mergedMap.set(r.orderId, r);
+  });
+
+  // Merge durable Firestore notification_jobs so tracking survives serverless cold starts
+  try {
+    await triggerPiggybackNotificationRecovery();
+    const jobs = await getDefaultNotificationService().getAllJobs();
+    jobs.forEach((job) => {
+      const existing = mergedMap.get(job.orderId) || {
+        orderId: job.orderId,
+        poRef: job.poNumber || job.orderId,
+        supplierName: job.recipientName,
+        recipientEmail: job.channel === "email" ? job.recipient : "",
+        status: "Queued",
+        queuedAt: job.createdAt,
+        openCount: 0,
+        attempts: job.attemptCount,
+        maxAttempts: 5,
+        timeline: [],
+        lastUpdated: job.updatedAt,
+      };
+      if (job.channel === "email") {
+        existing.status =
+          job.status === "Sent"
+            ? "Sent"
+            : job.status === "Failed" || job.status === "Uncertain"
+            ? "Bounced/Failed"
+            : job.status;
+        existing.sentAt = job.sentAt || existing.sentAt;
+        existing.gmailMessageId = job.providerMessageId || existing.gmailMessageId;
+        existing.threadId = job.threadId || existing.threadId;
+        existing.failureReason = job.lastErrorMessage || existing.failureReason;
+        existing.attempts = Math.max(existing.attempts || 0, job.attemptCount || 0);
+        existing.lastUpdated = job.updatedAt || existing.lastUpdated;
+      } else if (job.channel === "whatsapp") {
+        existing.whatsappSent =
+          job.status === "Accepted" || job.status === "Sent" || job.status === "Delivered" || job.status === "Read"
+            ? true
+            : existing.whatsappSent;
+        existing.whatsappStatus = job.status === "Read" ? "Delivered" : job.status;
+        existing.whatsappMessageId = job.providerMessageId || existing.whatsappMessageId;
+        existing.whatsappSentAt = job.acceptedAt || existing.whatsappSentAt;
+        existing.whatsappError = job.lastErrorMessage || existing.whatsappError;
+      }
+      mergedMap.set(job.orderId, existing);
+    });
+  } catch (err: any) {
+    console.warn("[/api/po-tracking] Notice reading durable jobs:", err?.message || err);
+  }
+
+  const records = Array.from(mergedMap.values());
   const stats = {
     total: records.length,
     queued: records.filter(r => r.status === 'Queued' || r.status === 'Sending').length,
@@ -1975,9 +2099,44 @@ app.get(["/api/po-tracking/check-bounces", "/po-tracking/check-bounces"], async 
 });
 
 // 8. GET SPECIFIC PO TRACKING RECORD (Section 7)
-app.get(["/api/po-tracking/:orderId", "/po-tracking/:orderId"], (req, res) => {
+app.get(["/api/po-tracking/:orderId", "/po-tracking/:orderId"], async (req, res) => {
   const orderId = req.params.orderId;
-  const record = getTrackingRecord(orderId);
+  let record: any = getTrackingRecord(orderId);
+  if (!record) {
+    try {
+      const history = await getDefaultNotificationService().getOrderNotificationHistory(orderId, orderId);
+      const emailJob = history.jobs.find((j) => j.channel === "email");
+      if (emailJob) {
+        record = {
+          orderId: emailJob.orderId,
+          poRef: emailJob.poNumber || emailJob.orderId,
+          supplierName: emailJob.recipientName,
+          recipientEmail: emailJob.recipient,
+          status:
+            emailJob.status === "Sent"
+              ? "Sent"
+              : emailJob.status === "Failed" || emailJob.status === "Uncertain"
+              ? "Bounced/Failed"
+              : emailJob.status,
+          queuedAt: emailJob.createdAt,
+          sentAt: emailJob.sentAt || undefined,
+          gmailMessageId: emailJob.providerMessageId || undefined,
+          threadId: emailJob.threadId || undefined,
+          failureReason: emailJob.lastErrorMessage || undefined,
+          attempts: emailJob.attemptCount,
+          maxAttempts: 5,
+          openCount: 0,
+          timeline: history.logs.map((l) => ({
+            event: l.eventType,
+            timestamp: l.timestampIso,
+            details: l.details,
+            source: "backend",
+          })),
+          lastUpdated: emailJob.updatedAt,
+        };
+      }
+    } catch {}
+  }
   if (!record) {
     return res.status(404).json({ success: false, error: `Tracking record for order ${orderId} not found.` });
   }
@@ -2000,6 +2159,12 @@ app.post(["/api/po-tracking/:orderId/mark-sent", "/po-tracking/:orderId/mark-sen
 
 // 9. MANUAL RETRY ACTION FOR RECOVERY AFTER FAILURE (Section 9, 12)
 app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], async (req, res) => {
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({
+      success: false,
+      error: "Unauthorized: Admin privileges required for purchase order retry.",
+    });
+  }
   const orderId = req.params.orderId;
   const record = getTrackingRecord(orderId);
   if (!record) {
@@ -2072,12 +2237,18 @@ app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], asy
         ? nodemailer.createTransport({
             service: "gmail",
             auth: { user: smtpUser, pass: smtpPass },
+            connectionTimeout: 6000,
+            greetingTimeout: 6000,
+            socketTimeout: 8000,
           })
         : nodemailer.createTransport({
             host: cleanHost,
             port: cleanPort,
             secure: cleanPort === 465,
             auth: { user: smtpUser, pass: smtpPass },
+            connectionTimeout: 6000,
+            greetingTimeout: 6000,
+            socketTimeout: 8000,
           });
 
       const retryAttachments: any[] = [];
@@ -2541,24 +2712,19 @@ app.get(["/api/track-open", "/track-open"], (req, res) => {
   return res.end(transparentGif);
 });
 
-// Helper for formatting phone numbers to E.164 and WhatsApp format
+// Strictly validates & formats Indian mobile numbers without any silent fallback phone number
 function formatPhoneNumber(phone: string) {
-  let digits = String(phone || "").replace(/[^0-9]/g, "");
-  while (digits.startsWith("0")) digits = digits.substring(1);
-  while (digits.startsWith("9191") && digits.length > 12) {
-    digits = digits.substring(2);
+  const check = validateIndianMobileForWhatsApp(phone);
+  if (check.valid && check.e164 && check.digits && check.national) {
+    return { valid: true as const, e164: check.e164, digits: check.digits, national: check.national };
   }
-  if (digits.length === 10) {
-    return { e164: `+91${digits}`, digits: `91${digits}`, national: digits };
-  }
-  if (digits.startsWith("91") && digits.length === 12) {
-    return { e164: `+${digits}`, digits, national: digits.substring(2) };
-  }
-  if (digits.length > 10) {
-    const last10 = digits.slice(-10);
-    return { e164: `+91${last10}`, digits: `91${last10}`, national: last10 };
-  }
-  return { e164: "+919945351166", digits: "919945351166", national: "9945351166" };
+  return {
+    valid: false as const,
+    error: check.error || "Invalid Indian mobile number.",
+    e164: "",
+    digits: "",
+    national: "",
+  };
 }
 
 export function getMetaWhatsAppCredentials() {
@@ -2631,7 +2797,17 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
     return res.status(400).json({ error: "Recipient phone number ('to') and order notification details are required." });
   }
 
-  const { e164, digits } = formatPhoneNumber(String(to));
+  const phoneFormatted = formatPhoneNumber(String(to));
+  if (!phoneFormatted.valid) {
+    return res.status(400).json({
+      success: false,
+      gateway: "meta_whatsapp",
+      status: "Failed",
+      errorCode: "INVALID_PHONE",
+      error: phoneFormatted.error,
+    });
+  }
+  const { e164, digits } = phoneFormatted;
   const waDirectUrl = `https://api.whatsapp.com/send?phone=${digits}&text=${encodeURIComponent(message || "")}`;
 
   // 1. Check for Meta WhatsApp Cloud API Credentials on server
@@ -2651,7 +2827,8 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
             "Authorization": `Bearer ${activeToken}`,
             "Content-Type": "application/json"
           },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(8500),
         });
         const text = await response.text();
         let parsed: any = {};
@@ -3141,6 +3318,606 @@ app.get(["/api/buyer/my-orders", "/buyer/my-orders"], async (req, res) => {
     });
   }
 });
+
+async function executeServerPoEmailSend(
+  payload: EmailDispatchJobPayload,
+  ctx?: { orderId?: string; correlationId?: string; effectiveToken?: string }
+): Promise<EmailProviderSendResult> {
+  const disallowedCc = new Set(["tejasadinarayan@gmail.com", "tejascanvassing@gmail.com"]);
+  const recipientEmail = String(payload.to || "").trim();
+  const poRef = String(payload.poNumber || ctx?.orderId || "").trim();
+  const supplier = String(payload.supplierName || "Supplier").trim();
+
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!recipientEmail || !emailRegex.test(recipientEmail)) {
+    return {
+      success: false,
+      status: "Failed",
+      errorCode: "INVALID_SUPPLIER_EMAIL",
+      errorMessage: "Supplier email address is missing or invalid.",
+      retryable: false,
+      uncertain: false,
+    };
+  }
+
+  const adminEmails = [
+    ...(payload.cc ? String(payload.cc).split(",").map((s) => s.trim()) : []),
+    process.env.GMAIL_SENDER_EMAIL || process.env.GMAIL_USER_EMAIL || "nani@tejasc.in",
+    process.env.SMTP_FROM,
+    process.env.SMTP_USER,
+    ...(payload.from ? [String(payload.from).trim()] : []),
+  ];
+  const uniqueCc = Array.from(
+    new Set(
+      adminEmails
+        .filter(Boolean)
+        .map((e) => String(e).trim().toLowerCase())
+        .filter((e) => e && e !== recipientEmail.toLowerCase() && !disallowedCc.has(e))
+    )
+  ).join(", ");
+
+  const finalSubject = payload.subject || `Tejas Canvassing: Purchase Order ${poRef} - ${supplier}`;
+  const finalHtml = payload.html || `<p>Purchase Order ${poRef} from Tejas Canvassing</p>`;
+  const finalText = payload.text || `Official Purchase Order ${poRef} for ${supplier}.`;
+
+  const isTestEnv = process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
+  if (isTestEnv && process.env.FORCE_REAL_NOTIFICATION_EXECUTOR_IN_TEST !== "true") {
+    return {
+      success: true,
+      status: "Sent",
+      messageId: `test_smtp_${Date.now()}@gmail.com`,
+      method: "test_environment",
+    };
+  }
+
+  const smtpUser = (
+    process.env.SMTP_USER ||
+    process.env.GMAIL_SENDER_EMAIL ||
+    process.env.GMAIL_USER_EMAIL ||
+    process.env.GMAIL_USER ||
+    "nani@tejasc.in"
+  ).trim();
+  const rawSmtpPass = (
+    process.env.SMTP_PASS ||
+    process.env.GMAIL_APP_PASSWORD ||
+    process.env.GMAIL_PASS ||
+    ""
+  ).trim();
+  const smtpPass = rawSmtpPass.replace(/\s+/g, "");
+  const hasSmtpConfig = Boolean(smtpUser && smtpPass);
+  const isServerOAuthConfigured = isGmailOAuthConfigured();
+  const hasClientToken = Boolean(ctx?.effectiveToken);
+
+  let lastClassified: ReturnType<typeof classifyProviderOutcomeError> | null = null;
+
+  if (isServerOAuthConfigured || hasClientToken) {
+    try {
+      const sendResult = await sendEmailViaGmailApi({
+        to: recipientEmail,
+        cc: uniqueCc || "nani@tejasc.in",
+        subject: finalSubject,
+        htmlContent: finalHtml,
+        textContent: finalText,
+        accessToken: isServerOAuthConfigured ? undefined : ctx?.effectiveToken,
+      });
+      return {
+        success: true,
+        status: "Sent",
+        messageId: sendResult.id,
+        threadId: sendResult.threadId,
+        method: "gmail_api",
+      };
+    } catch (gmailErr: any) {
+      lastClassified = classifyProviderOutcomeError("email", {
+        httpStatus: gmailErr?.httpStatus,
+        errorCode: gmailErr?.errorCode,
+        message: gmailErr?.message || "Gmail API failed",
+        isTimeout: gmailErr?.name === "TimeoutError" || gmailErr?.name === "AbortError",
+      });
+    }
+  }
+
+  if (hasSmtpConfig && !lastClassified?.uncertain) {
+    try {
+      const nodemailer = await import("nodemailer");
+      const cleanHost = (process.env.SMTP_HOST || "smtp.gmail.com").trim();
+      const cleanPort = parseInt(process.env.SMTP_PORT || "465", 10);
+      const transporter = cleanHost.includes("gmail")
+        ? nodemailer.createTransport({
+            service: "gmail",
+            auth: { user: smtpUser, pass: smtpPass },
+            connectionTimeout: 6000,
+            greetingTimeout: 6000,
+            socketTimeout: 8000,
+          })
+        : nodemailer.createTransport({
+            host: cleanHost,
+            port: cleanPort,
+            secure: cleanPort === 465,
+            auth: { user: smtpUser, pass: smtpPass },
+            connectionTimeout: 6000,
+            greetingTimeout: 6000,
+            socketTimeout: 8000,
+          });
+
+      const attachments: any[] = [];
+      if (finalHtml.includes("cid:company-logo") || finalHtml.includes("cid:logo")) {
+        attachments.push({
+          filename: "logo.png",
+          content: Buffer.from(TC_COMPANY_LOGO_BASE64.replace(/^data:image\/png;base64,/, ""), "base64"),
+          cid: "company-logo",
+        });
+      }
+
+      const info = await transporter.sendMail({
+        from: `"Tejas Canvassing" <${process.env.SMTP_FROM || smtpUser}>`,
+        to: recipientEmail,
+        cc: uniqueCc || process.env.SMTP_FROM || smtpUser,
+        subject: finalSubject,
+        html: finalHtml,
+        text: finalText,
+        attachments: attachments.length > 0 ? attachments : undefined,
+      });
+
+      return {
+        success: true,
+        status: "Sent",
+        messageId: info.messageId,
+        method: "smtp",
+      };
+    } catch (smtpErr: any) {
+      lastClassified = classifyProviderOutcomeError("email", {
+        errorCode: smtpErr?.code || smtpErr?.responseCode,
+        message: smtpErr?.message || "SMTP dispatch failed",
+        isTimeout: smtpErr?.code === "ETIMEDOUT",
+      });
+    }
+  }
+
+  return {
+    success: false,
+    status: lastClassified?.uncertain ? "Uncertain" : "Failed",
+    errorCode: lastClassified?.errorCode || "EMAIL_PROVIDER_UNAVAILABLE",
+    errorMessage:
+      lastClassified?.errorMessage ||
+      "Neither Gmail API nor SMTP transporter could deliver the message.",
+    retryable: lastClassified?.retryable ?? true,
+    uncertain: lastClassified?.uncertain ?? false,
+  };
+}
+
+async function executeServerWhatsAppSend(
+  payload: WhatsAppDispatchJobPayload
+): Promise<WhatsAppProviderSendResult> {
+  const phoneCheck = validateIndianMobileForWhatsApp(payload.to);
+  if (!phoneCheck.valid || !phoneCheck.digits || !phoneCheck.e164) {
+    return {
+      success: false,
+      status: "Failed",
+      errorCode: "INVALID_PHONE",
+      errorMessage: phoneCheck.error || "Invalid Indian mobile number.",
+      retryable: false,
+      uncertain: false,
+    };
+  }
+
+  const metaCreds = getMetaWhatsAppCredentials();
+  const activePhoneId = metaCreds.phoneId || process.env.META_WHATSAPP_PHONE_NUMBER_ID || "";
+  const activeToken = metaCreds.token || process.env.META_WHATSAPP_TOKEN || "";
+  const activeTemplate =
+    payload.templateName ||
+    metaCreds.templateName ||
+    (process.env.META_WHATSAPP_TEMPLATE_NAME &&
+    process.env.META_WHATSAPP_TEMPLATE_NAME !== "order_placed_notification"
+      ? process.env.META_WHATSAPP_TEMPLATE_NAME
+      : "") ||
+    "order_notify";
+  const activeLang = String(payload.languageCode || process.env.META_WHATSAPP_LANGUAGE_CODE || "en").trim() || "en";
+
+  if (!activePhoneId || !activeToken) {
+    return {
+      success: false,
+      status: "Failed",
+      errorCode: "SERVER_CREDENTIALS_MISSING",
+      errorMessage:
+        "Meta WhatsApp Cloud API credentials (phone number ID or token) are not configured on the server.",
+      retryable: true,
+      uncertain: false,
+    };
+  }
+
+  const pBuyer = String(payload.buyerName || "").trim();
+  const pBrand = String(payload.brand || "").trim();
+  const pQty = String(payload.qty || "").trim();
+  const pRate = String(payload.rate || "").trim();
+
+  if (!pBuyer || !pBrand || !pQty || !pRate) {
+    return {
+      success: false,
+      status: "Failed",
+      errorCode: "INVALID_TEMPLATE_PARAMS",
+      errorMessage: `Template "${activeTemplate}" requires 4 parameters: buyerName, brand, qty, rate.`,
+      retryable: false,
+      uncertain: false,
+    };
+  }
+
+  const metaPayload = {
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: phoneCheck.digits,
+    type: "template",
+    template: {
+      name: activeTemplate,
+      language: { code: activeLang },
+      components: [
+        {
+          type: "body",
+          parameters: [pBuyer, pBrand, pQty, pRate].map((p) => ({
+            type: "text",
+            text: String(p),
+          })),
+        },
+      ],
+    },
+  };
+
+  try {
+    const response = await fetch(`https://graph.facebook.com/v21.0/${activePhoneId}/messages`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${activeToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(metaPayload),
+      signal: AbortSignal.timeout(8500),
+    });
+
+    const text = await response.text();
+    let metaData: any = {};
+    try {
+      metaData = JSON.parse(text);
+    } catch {
+      metaData = { raw: text };
+    }
+
+    if (response.ok && !metaData.error) {
+      return {
+        success: true,
+        status: "Accepted",
+        messageId: metaData.messages?.[0]?.id || "accepted",
+        formattedPhone: phoneCheck.e164,
+        metaResponse: metaData,
+      };
+    }
+
+    const classified = classifyProviderOutcomeError("whatsapp", {
+      httpStatus: response.status,
+      errorCode: metaData.error?.code || response.status,
+      message:
+        metaData.error?.message ||
+        metaData.error?.error_user_msg ||
+        `Meta WhatsApp API error (HTTP ${response.status})`,
+    });
+
+    return {
+      success: false,
+      status: classified.uncertain ? "Uncertain" : "Failed",
+      formattedPhone: phoneCheck.e164,
+      errorCode: classified.errorCode,
+      errorMessage: classified.errorMessage,
+      retryable: classified.retryable,
+      uncertain: classified.uncertain,
+      metaResponse: metaData,
+    };
+  } catch (err: any) {
+    const classified = classifyProviderOutcomeError("whatsapp", {
+      message: err?.message || "Failed to reach Meta WhatsApp Cloud API",
+      isTimeout: err?.name === "TimeoutError" || err?.name === "AbortError",
+      isNetworkReset: true,
+    });
+
+    return {
+      success: false,
+      status: classified.uncertain ? "Uncertain" : "Failed",
+      formattedPhone: phoneCheck.e164,
+      errorCode: classified.errorCode,
+      errorMessage: classified.errorMessage,
+      retryable: classified.retryable,
+      uncertain: classified.uncertain,
+    };
+  }
+}
+
+let cachedNotificationService: NotificationReliabilityService | null = null;
+let lastPiggybackRecoveryMs = 0;
+
+export function resetDefaultNotificationService() {
+  cachedNotificationService = null;
+}
+
+export function getDefaultNotificationService(): NotificationReliabilityService {
+  const storageStatus = verifyDurableStorageStatus();
+  if (cachedNotificationService) {
+    if (
+      storageStatus.isHostedOrProduction &&
+      cachedNotificationService.getAdapterKind() !== "firestore-admin" &&
+      !storageStatus.configured
+    ) {
+      throw new DurableStorageUnavailableError(storageStatus.message);
+    }
+    return cachedNotificationService;
+  }
+
+  const adapter = getDefaultNotificationAdapter();
+  cachedNotificationService = new NotificationReliabilityService(
+    {
+      sendEmail: (payload, ctx) => executeServerPoEmailSend(payload, ctx),
+      sendWhatsApp: (payload) => executeServerWhatsAppSend(payload),
+    },
+    adapter
+  );
+  return cachedNotificationService;
+}
+
+function handleNotificationRouteError(res: express.Response, err: any, fallbackMessage: string) {
+  if (err instanceof DurableStorageUnavailableError || err?.code === "DURABLE_STORAGE_UNAVAILABLE") {
+    return res.status(503).json({
+      success: false,
+      code: "DURABLE_STORAGE_UNAVAILABLE",
+      error: err?.message || "Durable Firestore notification storage is unavailable.",
+    });
+  }
+  return res.status(500).json({
+    success: false,
+    code: "SERVER_ERROR",
+    error: err?.message || fallbackMessage,
+  });
+}
+
+async function triggerPiggybackNotificationRecovery() {
+  const status = verifyDurableStorageStatus();
+  if (!status.configured) return;
+  const now = Date.now();
+  if (now - lastPiggybackRecoveryMs < 30_000) return;
+  lastPiggybackRecoveryMs = now;
+  try {
+    await getDefaultNotificationService().recoverStalledJobs(
+      { uid: "system-piggyback", name: "Automatic Server Recovery" },
+      { limit: 5, concurrency: 2, maxWallTimeMs: 4000 }
+    );
+  } catch (err: any) {
+    console.warn("[Piggyback Recovery Notice]:", err?.message || err);
+  }
+}
+
+function verifyCronBearerSecret(req: express.Request): boolean {
+  const cronSecret = String(process.env.CRON_SECRET || "").trim();
+  if (!cronSecret) return false;
+  const authHeader = String(req.headers.authorization || "");
+  if (!authHeader.startsWith("Bearer ")) return false;
+  const presented = authHeader.slice(7).trim();
+  if (!presented) return false;
+  const a = Buffer.from(presented, "utf8");
+  const b = Buffer.from(cronSecret, "utf8");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// Durable backend notification dispatch & tracking routes
+app.post(["/api/orders/:orderId/dispatch-notifications", "/orders/:orderId/dispatch-notifications"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 401).json({
+        success: false,
+        code: verification.statusCode === 401 ? "UNAUTHORIZED" : "FORBIDDEN",
+        error: verification.error || "Administrator authentication required for durable notification dispatch.",
+      });
+    }
+
+    const orderId = String(req.params.orderId || req.body?.orderId || "").trim();
+    const actor: NotificationActor = {
+      uid: verification.editor.uid,
+      email: verification.editor.email,
+      name: verification.editor.name,
+      authMethod: verification.editor.authMethod,
+    };
+
+    const result = await getDefaultNotificationService().dispatchOrderNotificationsDurable({
+      orderId,
+      poNumber: req.body?.poNumber || orderId,
+      orderSnapshot: req.body?.orderSnapshot,
+      actor,
+      isRetry: Boolean(req.body?.isRetry),
+      retryChannel: req.body?.retryChannel || "all",
+      targetSubOrderKey: req.body?.targetSubOrderKey,
+      forceResendEmail: Boolean(req.body?.forceResendEmail),
+      forceResendWhatsApp: Boolean(req.body?.forceResendWhatsApp),
+      emailRequest: req.body?.emailRequest,
+      whatsappRequests: Array.isArray(req.body?.whatsappRequests) ? req.body.whatsappRequests : [],
+    });
+
+    return res.status(200).json(result);
+  } catch (err: any) {
+    console.error("[Durable Notification Dispatch Error]:", err);
+    return handleNotificationRouteError(res, err, "Failed to execute durable notification dispatch.");
+  }
+});
+
+app.post(["/api/orders/:orderId/notifications/retry", "/orders/:orderId/notifications/retry"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 401).json({
+        success: false,
+        code: verification.statusCode === 401 ? "UNAUTHORIZED" : "FORBIDDEN",
+        error: verification.error || "Administrator authentication required to retry notifications.",
+      });
+    }
+
+    const orderId = String(req.params.orderId || "").trim();
+    const channelRaw = String(req.body?.channel || "all").toLowerCase();
+    const retryChannel: NotificationChannel | "all" =
+      channelRaw === "email" || channelRaw === "whatsapp" ? channelRaw : "all";
+
+    const actor: NotificationActor = {
+      uid: verification.editor.uid,
+      email: verification.editor.email,
+      name: verification.editor.name,
+      authMethod: verification.editor.authMethod,
+    };
+
+    const service = getDefaultNotificationService();
+    const existing = await service.getOrderNotificationHistory(orderId, req.body?.poNumber);
+    const storedEmailJob = existing.jobs.find((j) => j.channel === "email");
+    const storedWaJobs = existing.jobs.filter((j) => j.channel === "whatsapp");
+
+    const result = await service.dispatchOrderNotificationsDurable({
+      orderId,
+      poNumber: req.body?.poNumber || orderId,
+      actor,
+      isRetry: true,
+      retryChannel,
+      targetSubOrderKey: req.body?.targetSubOrderKey,
+      forceResendEmail: Boolean(req.body?.forceResendEmail),
+      forceResendWhatsApp: Boolean(req.body?.forceResendWhatsApp),
+      emailRequest: req.body?.emailRequest || storedEmailJob?.emailPayload,
+      whatsappRequests:
+        Array.isArray(req.body?.whatsappRequests) && req.body.whatsappRequests.length > 0
+          ? req.body.whatsappRequests
+          : storedWaJobs.map((j) => j.whatsappPayload).filter(Boolean),
+    });
+
+    return res.status(200).json(result);
+  } catch (err: any) {
+    console.error("[Notification Retry Error]:", err);
+    return handleNotificationRouteError(res, err, "Failed to retry order notifications.");
+  }
+});
+
+app.get(["/api/orders/:orderId/notification-logs", "/orders/:orderId/notification-logs"], async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || req.headers["x-auth-token"];
+    const token =
+      typeof authHeader === "string"
+        ? authHeader.startsWith("Bearer ")
+          ? authHeader.slice(7).trim()
+          : authHeader.trim()
+        : null;
+
+    let isAuthorizedReader = false;
+    if (token) {
+      const hmacPayload = verifySignedToken(token);
+      if (hmacPayload && (hmacPayload.role === "admin" || hmacPayload.role === "employee")) {
+        isAuthorizedReader = true;
+      } else {
+        const fbResult = await verifyFirebaseIdToken(token, undefined, {
+          checkRevoked: true,
+          failClosed: true,
+        });
+        if (fbResult.valid && fbResult.isAdmin) {
+          isAuthorizedReader = true;
+        } else if (process.env.NODE_ENV === "test" && (token === "test-admin-token" || token === "test-firebase-token")) {
+          isAuthorizedReader = true;
+        }
+      }
+    }
+
+    if (!isAuthorizedReader) {
+      return res.status(401).json({
+        success: false,
+        code: "UNAUTHORIZED",
+        error: "Authenticated administrator or staff session required to read notification logs.",
+      });
+    }
+
+    const orderId = String(req.params.orderId || "").trim();
+    const poNumber = typeof req.query.poNumber === "string" ? req.query.poNumber.trim() : undefined;
+    const service = getDefaultNotificationService();
+    const history = await service.getOrderNotificationHistory(orderId, poNumber);
+
+    return res.status(200).json({
+      success: true,
+      orderId,
+      poNumber: poNumber || orderId,
+      persistenceMode: service.getAdapterKind(),
+      placementMeta: history.placementMeta,
+      jobs: history.jobs,
+      logs: history.logs,
+    });
+  } catch (err: any) {
+    console.error("[Notification Logs Error]:", err);
+    return handleNotificationRouteError(res, err, "Failed to load order notification logs.");
+  }
+});
+
+// Admin-only recovery trigger
+app.post(["/api/admin/notifications/recover", "/admin/notifications/recover"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 401).json({
+        success: false,
+        code: verification.statusCode === 401 ? "UNAUTHORIZED" : "FORBIDDEN",
+        error: verification.error || "Administrator authentication required.",
+      });
+    }
+
+    const summary = await getDefaultNotificationService().recoverStalledJobs({
+      uid: verification.editor.uid,
+      email: verification.editor.email,
+      name: verification.editor.name,
+      authMethod: verification.editor.authMethod,
+    });
+    return res.status(200).json({ success: true, ...summary });
+  } catch (err: any) {
+    return handleNotificationRouteError(res, err, "Failed to recover pending notification jobs.");
+  }
+});
+
+// Scheduled cron recovery endpoint (CRON_SECRET Bearer required, or verified Admin session)
+const handleScheduledCronRecovery = async (req: express.Request, res: express.Response) => {
+  try {
+    let actor: NotificationActor | null = null;
+
+    if (verifyCronBearerSecret(req)) {
+      actor = {
+        uid: "vercel-cron-scheduler",
+        name: "Scheduled Durable Recovery Cron",
+        authMethod: "cron-secret",
+      };
+    } else {
+      const verification = await resolveVerifiedAdminActor(req);
+      if (verification.authorized && verification.editor) {
+        actor = {
+          uid: verification.editor.uid,
+          email: verification.editor.email,
+          name: verification.editor.name,
+          authMethod: verification.editor.authMethod,
+        };
+      }
+    }
+
+    if (!actor) {
+      return res.status(401).json({
+        success: false,
+        code: "UNAUTHORIZED",
+        error: "Unauthorized: Valid CRON_SECRET bearer token or authenticated Admin session required.",
+      });
+    }
+
+    const summary = await getDefaultNotificationService().recoverStalledJobs(actor, {
+      limit: 10,
+      concurrency: 2,
+      maxWallTimeMs: 20_000,
+    });
+    return res.status(200).json({ success: true, ...summary });
+  } catch (err: any) {
+    return handleNotificationRouteError(res, err, "Scheduled notification recovery failed.");
+  }
+};
+app.get(["/api/cron/recover-notifications", "/cron/recover-notifications"], handleScheduledCronRecovery);
+app.post(["/api/cron/recover-notifications", "/cron/recover-notifications"], handleScheduledCronRecovery);
 
 // Read-only chronological Audit Change Logs for Placed Orders
 app.get(["/api/orders/:orderId/edit-logs", "/orders/:orderId/edit-logs"], async (req, res) => {

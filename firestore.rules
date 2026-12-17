@@ -122,6 +122,7 @@ service cloud.firestore {
         'origin',
         'createdAt',
         'placedAt',
+        'officialPlacedAt',
         'buyer',
         'buyerId',
         'buyerIds',
@@ -355,6 +356,18 @@ service cloud.firestore {
     // Audit trail for Placed Order Corrections & Buyer Transfers:
     // Strictly read-only to Admin/Staff clients; ONLY the trusted backend Firebase Admin SDK writes logs
     match /placed_order_edit_logs/{logId} {
+      allow read: if isAdmin() || isStaff();
+      allow create, update, delete: if false;
+    }
+
+    // Durable backend notification jobs (Email & WhatsApp) and chronological notification logs:
+    // Read-only to Admin/Staff clients; ONLY the trusted backend Firebase Admin SDK writes jobs & logs
+    match /notification_jobs/{jobId} {
+      allow read: if isAdmin() || isStaff();
+      allow create, update, delete: if false;
+    }
+
+    match /notification_logs/{logId} {
       allow read: if isAdmin() || isStaff();
       allow create, update, delete: if false;
     }

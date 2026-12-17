@@ -1,11 +1,12 @@
 import assert from 'assert';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { buildPoLedgerPdfDocument, buildPendingLoadingsPdfDocument } from '../src/utils/poLedgerPdfGenerator';
 import { buildPoPdfDocument } from '../src/utils/poPdfGenerator';
 import type { OperationalPO } from '../src/utils/orderOperations';
 
-const ARTIFACT_DIR = 'C:/Users/user/.gemini/antigravity/brain/5d5c0bb4-191c-4e1d-b747-e1febec6fd7e';
+const ARTIFACT_DIR = path.join(os.tmpdir(), 'tejas-canvassing-po-ledger-pdf-tests');
 const SAMPLE_SINGLE_PDF = path.join(ARTIFACT_DIR, 'PO_Ledger_Sample_SinglePage.pdf');
 const SAMPLE_MULTI_PDF = path.join(ARTIFACT_DIR, 'PO_Ledger_Sample_MultiPage.pdf');
 const SAMPLE_PENDING_SINGLE_PDF = path.join(ARTIFACT_DIR, 'Pending_Loadings_Sample_SinglePage.pdf');

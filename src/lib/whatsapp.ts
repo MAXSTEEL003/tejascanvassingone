@@ -75,7 +75,7 @@ export async function dispatchOrderPlacedWhatsApp(
   params: WhatsAppOrderNotificationParams
 ): Promise<WhatsAppDispatchResult> {
   const targetPhone = formatIndianWhatsAppPhone(params.to || params.phone);
-  if (!targetPhone || targetPhone.length !== 12) {
+  if (!targetPhone || !isValidIndianPhone(targetPhone)) {
     return {
       success: false,
       status: 400,

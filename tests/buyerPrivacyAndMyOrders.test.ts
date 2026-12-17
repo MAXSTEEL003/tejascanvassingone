@@ -421,15 +421,16 @@ async function run() {
     } else {
       console.log("INFO: Set FIRESTORE_EMULATOR_HOST to execute Test #7 (real Firebase Emulator check).");
     }
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
 
   console.log(`\n=== SUMMARY: ${passed} passed, ${failed} failed ===`);
-  process.exit(failed > 0 ? 1 : 0);
+  process.exitCode = failed > 0 ? 1 : 0;
 }
 
 run().catch((err) => {
   console.error("Fatal error:", err);
-  process.exit(1);
+  process.exitCode = 1;
 });

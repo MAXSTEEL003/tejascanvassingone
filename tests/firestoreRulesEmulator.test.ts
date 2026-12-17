@@ -1,0 +1,245 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { initializeTestEnvironment, assertFails, assertSucceeds } from "@firebase/rules-unit-testing";
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, getDocs } from "firebase/firestore";
+
+async function runEmulatorRulesTests() {
+  console.log("=== TEJAS CANVASSING: LIVE FIRESTORE EMULATOR SECURITY RULES TESTS ===");
+
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST;
+  if (!emulatorHost) {
+    throw new Error(
+      "FIRESTORE_EMULATOR_HOST is not set. Run via `firebase emulators:exec --only firestore`."
+    );
+  }
+
+  const [host, portStr] = emulatorHost.split(":");
+  const rules = fs.readFileSync(path.resolve(process.cwd(), "firestore.rules"), "utf8");
+  const testEnv = await initializeTestEnvironment({
+    projectId: "tejascanvssingstore",
+    firestore: {
+      rules,
+      host,
+      port: Number(portStr) || 8080,
+    },
+  });
+
+  let passed = 0;
+  let failed = 0;
+
+  async function test(name: string, fn: () => Promise<void>) {
+    try {
+      await fn();
+      console.log(`✅ PASS: ${name}`);
+      passed++;
+    } catch (err: any) {
+      console.error(`❌ FAIL: ${name} ->`, err?.message || err);
+      failed++;
+    }
+  }
+
+  try {
+    await testEnv.clearFirestore();
+
+    // Seed baseline production-shaped records bypassing rules (simulating backend Admin SDK)
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, "placed_orders", "TC-EMU-100"), {
+        id: "TC-EMU-100",
+        poNumber: "TC-EMU-100",
+        purchaseOrderNo: "TC-EMU-100",
+        supplier: "MAHENDRA RICE INDUSTRIES",
+        seller: "MAHENDRA RICE INDUSTRIES",
+        origin: "MAHENDRA RICE INDUSTRIES",
+        officialPlacedAt: "2026-11-25T10:00:00.000Z",
+        placedAt: "2026-11-25T10:00:00.000Z",
+        createdAt: "2026-11-25T10:00:00.000Z",
+        buyer: "BUYER ALPHA TRADERS",
+        buyerId: "uid-buyer-a",
+        buyerIds: ["uid-buyer-a", "uid-buyer-b"],
+        qty: 100,
+        rate: 8500,
+        totalAmount: 850000,
+        status: "Approved",
+        poEmailStatus: "Sent",
+        purchaseOrderSent: true,
+      });
+
+      await setDoc(doc(db, "notification_jobs", "TC-EMU-100__email__supplier"), {
+        id: "TC-EMU-100__email__supplier",
+        orderId: "TC-EMU-100",
+        poNumber: "TC-EMU-100",
+        channel: "email",
+        status: "Sent",
+        recipient: "miller@example.com",
+      });
+
+      await setDoc(doc(db, "notification_logs", "log_emu_1"), {
+        id: "log_emu_1",
+        orderId: "TC-EMU-100",
+        poNumber: "TC-EMU-100",
+        channel: "email",
+        eventType: "EMAIL_SENT",
+        status: "Sent",
+        timestampIso: "2026-11-25T10:00:05.000Z",
+      });
+
+      await setDoc(doc(db, "placed_order_edit_logs", "edit_emu_1"), {
+        id: "edit_emu_1",
+        parentOrderId: "TC-EMU-100",
+        poNumber: "TC-EMU-100",
+        actionType: "BUYER_TRANSFERRED",
+        timestampIso: "2026-11-25T11:00:00.000Z",
+      });
+
+      await setDoc(doc(db, "ledgers", "LED-EMU-1"), {
+        id: "LED-EMU-1",
+        purchaseOrderNo: "TC-EMU-100",
+        subOrderId: "SUB-A",
+        partyType: "Buyer",
+        partyName: "BUYER ALPHA TRADERS",
+        buyerId: "uid-buyer-a",
+        qty: 50,
+        rate: 8500,
+        amount: 425000,
+        isLifted: false,
+      });
+
+      await setDoc(doc(db, "orders", "ORD-BUYER-A"), {
+        id: "ORD-BUYER-A",
+        buyerId: "uid-buyer-a",
+        buyer: "BUYER ALPHA TRADERS",
+        status: "Pending Approval",
+      });
+
+      await setDoc(doc(db, "procurement_requests", "PROC-BUYER-A"), {
+        id: "PROC-BUYER-A",
+        buyerId: "uid-buyer-a",
+        buyer: "BUYER ALPHA TRADERS",
+        status: "Pending Approval",
+      });
+    });
+
+    const unauthDb = testEnv.unauthenticatedContext().firestore();
+    const adminDb = testEnv
+      .authenticatedContext("uid-admin-1", {
+        email: "nani@tejasc.in",
+        email_verified: true,
+        role: "admin",
+        admin: true,
+      })
+      .firestore();
+    const staffDb = testEnv
+      .authenticatedContext("uid-staff-1", {
+        email: "operations@riceaggregator.com",
+        email_verified: true,
+        role: "employee",
+      })
+      .firestore();
+    const buyerADb = testEnv
+      .authenticatedContext("uid-buyer-a", {
+        email: "buyerA@example.com",
+        email_verified: true,
+        role: "merchant",
+      })
+      .firestore();
+    const buyerBDb = testEnv
+      .authenticatedContext("uid-buyer-b", {
+        email: "buyerB@example.com",
+        email_verified: true,
+        role: "merchant",
+      })
+      .firestore();
+
+    await test("1. Admin can read notification_jobs, notification_logs, and placed_order_edit_logs", async () => {
+      await assertSucceeds(getDoc(doc(adminDb, "notification_jobs", "TC-EMU-100__email__supplier")));
+      await assertSucceeds(getDoc(doc(adminDb, "notification_logs", "log_emu_1")));
+      await assertSucceeds(getDoc(doc(adminDb, "placed_order_edit_logs", "edit_emu_1")));
+    });
+
+    await test("2. Staff (employee) has read-only access to notification_jobs, notification_logs, and placed_orders", async () => {
+      await assertSucceeds(getDoc(doc(staffDb, "notification_jobs", "TC-EMU-100__email__supplier")));
+      await assertSucceeds(getDoc(doc(staffDb, "notification_logs", "log_emu_1")));
+      await assertSucceeds(getDoc(doc(staffDb, "placed_orders", "TC-EMU-100")));
+    });
+
+    await test("3. Buyers and unauthenticated callers CANNOT read notification_jobs, notification_logs, or placed_orders", async () => {
+      await assertFails(getDoc(doc(buyerADb, "notification_jobs", "TC-EMU-100__email__supplier")));
+      await assertFails(getDoc(doc(buyerADb, "notification_logs", "log_emu_1")));
+      await assertFails(getDoc(doc(buyerADb, "placed_orders", "TC-EMU-100")));
+      await assertFails(getDoc(doc(buyerADb, "placed_order_edit_logs", "edit_emu_1")));
+      await assertFails(getDocs(collection(buyerADb, "notification_logs")));
+      await assertFails(getDoc(doc(unauthDb, "notification_logs", "log_emu_1")));
+    });
+
+    await test("4. Direct client writes (create/update/delete) to notification_jobs, notification_logs, and edit_logs are rejected even for Admin & Staff", async () => {
+      await assertFails(setDoc(doc(adminDb, "notification_jobs", "FORGED-JOB"), { status: "Sent" }));
+      await assertFails(updateDoc(doc(adminDb, "notification_jobs", "TC-EMU-100__email__supplier"), { status: "Failed" }));
+      await assertFails(setDoc(doc(adminDb, "notification_logs", "FORGED-LOG"), { eventType: "EMAIL_SENT" }));
+      await assertFails(deleteDoc(doc(adminDb, "notification_logs", "log_emu_1")));
+      await assertFails(setDoc(doc(staffDb, "notification_logs", "FORGED-STAFF"), { status: "Sent" }));
+      await assertFails(setDoc(doc(buyerADb, "notification_logs", "FORGED-BUYER"), { status: "Sent" }));
+    });
+
+    await test("5. Immutability of officialPlacedAt, placedAt, and createdAt is enforced on placed_orders while operational status updates succeed", async () => {
+      await assertFails(
+        updateDoc(doc(adminDb, "placed_orders", "TC-EMU-100"), {
+          officialPlacedAt: "2026-12-01T00:00:00.000Z",
+        })
+      );
+      await assertFails(
+        updateDoc(doc(adminDb, "placed_orders", "TC-EMU-100"), {
+          placedAt: "2026-12-01T00:00:00.000Z",
+        })
+      );
+      await assertFails(
+        updateDoc(doc(adminDb, "placed_orders", "TC-EMU-100"), {
+          createdAt: "2026-12-01T00:00:00.000Z",
+        })
+      );
+      await assertSucceeds(
+        updateDoc(doc(adminDb, "placed_orders", "TC-EMU-100"), {
+          poEmailStatus: "Sent",
+          lastEmailDispatchedAt: "2026-11-26T08:00:00.000Z",
+        })
+      );
+    });
+
+    await test("6. Existing Buyer Privacy rules isolate Buyers on orders & procurement_requests and deny direct Ledger access", async () => {
+      await assertSucceeds(getDoc(doc(buyerADb, "orders", "ORD-BUYER-A")));
+      await assertSucceeds(getDoc(doc(buyerADb, "procurement_requests", "PROC-BUYER-A")));
+      await assertFails(getDoc(doc(buyerBDb, "orders", "ORD-BUYER-A")));
+      await assertFails(getDoc(doc(buyerBDb, "procurement_requests", "PROC-BUYER-A")));
+      await assertFails(getDoc(doc(buyerADb, "ledgers", "LED-EMU-1")));
+    });
+
+    await test("7. Existing Ledger permissions preserve Admin lifting while denying Staff/Buyer access and tampered buyer ownership", async () => {
+      await assertSucceeds(getDoc(doc(adminDb, "ledgers", "LED-EMU-1")));
+      await assertFails(getDoc(doc(staffDb, "ledgers", "LED-EMU-1")));
+      await assertFails(getDoc(doc(buyerADb, "ledgers", "LED-EMU-1")));
+      await assertSucceeds(
+        updateDoc(doc(adminDb, "ledgers", "LED-EMU-1"), {
+          isLifted: true,
+          liftingShopName: "SRI SAI TRADERS",
+          partyName: "SRI SAI TRADERS",
+        })
+      );
+      await assertFails(
+        updateDoc(doc(adminDb, "ledgers", "LED-EMU-1"), {
+          buyerId: "uid-hijacked",
+        })
+      );
+    });
+  } finally {
+    await testEnv.cleanup();
+  }
+
+  console.log(`\n=== FIRESTORE EMULATOR RULES SUMMARY: ${passed} passed, ${failed} failed ===`);
+  process.exitCode = failed > 0 ? 1 : 0;
+}
+
+runEmulatorRulesTests().catch((err) => {
+  console.error("Fatal emulator rules test error:", err);
+  process.exitCode = 1;
+});

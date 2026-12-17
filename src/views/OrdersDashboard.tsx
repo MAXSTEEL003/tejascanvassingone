@@ -12,6 +12,7 @@ import { doc, deleteDoc, collection, getDocs, getDocsFromServer, onSnapshot } fr
 import SearchableSelect from '../components/SearchableSelect';
 import { generateSupplierPOEmailHtml, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
 import { dispatchOrderPlacedWhatsApp, sanitizeBrandName } from '../lib/whatsapp';
+import { triggerDurableOrderNotifications } from '../services/durableNotificationClient';
 import {
   invalidateOperationalOrdersCache,
   generateRandomPoNumber,
@@ -2203,7 +2204,7 @@ export default function OrdersDashboard() {
     const supplierProfile = resolveSupplierProfile(effectiveSupplier);
     const targetSupplierEmail = (supplierProfile?.email || '').trim();
     const isSupplierEmailValid = isAuthenticSupplierEmail(targetSupplierEmail);
-    const sentTimestamp = new Date().toISOString();
+    const officialPlacedAt = new Date().toISOString();
     const orderBuyerIds = Array.from(new Set(enrichedSelected.map((s: any) => s?.buyerId || s?.userId).filter(Boolean)));
     const orderBuyerEmails = Array.from(new Set(enrichedSelected.map((s: any) => s?.buyerEmail || s?.email).filter(Boolean)));
 
@@ -2215,8 +2216,9 @@ export default function OrdersDashboard() {
       ...(orderBuyerIds.length === 1 ? { buyerId: orderBuyerIds[0], userId: orderBuyerIds[0] } : {}),
       ...(orderBuyerIds.length > 0 ? { buyerIds: orderBuyerIds } : {}),
       ...(orderBuyerEmails.length === 1 ? { buyerEmail: orderBuyerEmails[0] } : {}),
-      createdAt: new Date().toISOString(),
-      placedAt: new Date().toISOString(),
+      officialPlacedAt,
+      createdAt: officialPlacedAt,
+      placedAt: officialPlacedAt,
       date: (() => {
         const d = new Date();
         const day = d.getDate();
@@ -2301,31 +2303,38 @@ export default function OrdersDashboard() {
     // Clear selection immediately
     setSelectedOrders([]);
 
-    // 2. Persist to Firestore placed_orders & mark as approved and clean procurement_requests across all devices
+    // 2. Persist complete PO to Firestore placed_orders BEFORE dispatching notifications
     addDeletedProcurementIds(selectedOrders);
-    setCollectionDoc('placed_orders', batchId, groupedOrder).then(() => {
-      // Step 10: Trigger outbound API integration to Application B (Keshar Kali Supplier Portal)
-      try {
-        const authToken = getAuthToken();
-        const adminUser = getAuthUser();
-        fetch('/api/integration/sync-po', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {}),
-            'x-admin-email': adminUser?.email || 'nani@tejasc.in',
-          },
-          body: JSON.stringify({ poNumber: batchId }),
-        }).catch(err => {
-          console.warn('[Supplier Portal Sync] Outbound dispatch notice:', err?.message || err);
-        });
-      } catch (syncErr) {
-        console.warn('[Supplier Portal Sync] Dispatch error:', syncErr);
-      }
-    }).catch(() => { });
+    const validAuthToken = await getValidAuthToken();
+    try {
+      await Promise.race([
+        setCollectionDoc('placed_orders', batchId, groupedOrder),
+        new Promise((resolve) => setTimeout(resolve, 4000))
+      ]);
+    } catch {}
+
+    // Trigger outbound API integration to Application B (Keshar Kali Supplier Portal)
+    try {
+      const adminUser = getAuthUser();
+      const syncToken = validAuthToken || getAuthToken();
+      fetch('/api/integration/sync-po', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(syncToken ? { 'Authorization': `Bearer ${syncToken}` } : {}),
+          'x-admin-email': adminUser?.email || 'nani@tejasc.in',
+        },
+        body: JSON.stringify({ poNumber: batchId }),
+      }).catch(err => {
+        console.warn('[Supplier Portal Sync] Outbound dispatch notice:', err?.message || err);
+      });
+    } catch (syncErr) {
+      console.warn('[Supplier Portal Sync] Dispatch error:', syncErr);
+    }
+
     Promise.allSettled([
       ...selectedOrders.map(async id => {
-        await setCollectionDoc('procurement_requests', id, { status: 'Approved', placedAt: new Date().toISOString() }).catch(() => { });
+        await setCollectionDoc('procurement_requests', id, { status: 'Approved', placedAt: officialPlacedAt }).catch(() => { });
         await deleteCollectionDoc('procurement_requests', id).catch(() => { });
       }),
       ...selectedOrders.map(id => deleteCollectionDoc('placed_orders', id))
@@ -2336,8 +2345,9 @@ export default function OrdersDashboard() {
       console.error("Failed to automatically generate commercial ledger entries:", err);
     });
 
-    // 4. INDEPENDENT NOTIFICATION EXECUTION (Promise.allSettled: Email cannot block WhatsApp)
-    const validAuthToken = await getValidAuthToken();
+    // 4. BACKEND-CONTROLLED DURABLE NOTIFICATION DISPATCH
+    // Handed to the backend in a single durable request after PO save so Gmail & WhatsApp
+    // execute independently even if the browser navigates or closes immediately.
     const subOrders = enrichedSelected;
     const emailHtml = generateSupplierPOEmailHtml(effectiveSupplier, groupedOrder, subOrders);
     const poSubject = `Tejas Canvassing: Purchase Order ${groupedOrder.id} - ${effectiveSupplier}`;
@@ -2348,74 +2358,25 @@ export default function OrdersDashboard() {
 
     const poPlainText = `Official Purchase Order: ${groupedOrder.id}\nSupplier: ${effectiveSupplier}\nTotal Quantity: ${groupedOrder.qty} QTLS\nTotal Value: ${groupedOrder.total}\n\nSub-Order Particulars:\n${subOrdersSummaryText}\n\n--\nTejas Canvassing Grain Brokerage`;
 
-    // 4A. Task: Supplier PO Email Dispatch
-    const emailDispatchPromise = (async () => {
-      if (!isSupplierEmailValid || !targetSupplierEmail) {
-        const errorMsg = `Supplier email is missing or not configured for "${effectiveSupplier}".`;
-        console.warn(`[PO Email Dispatch] ${errorMsg}`);
-        return {
-          type: 'email' as const,
-          success: false,
-          status: 'Failed' as const,
-          error: errorMsg,
-          recipient: targetSupplierEmail || 'None'
-        };
-      }
+    const durableEmailRequest = {
+      to: isSupplierEmailValid ? targetSupplierEmail : '',
+      from: localStorage.getItem('companyEmail') || 'nani@tejasc.in',
+      subject: poSubject,
+      html: emailHtml,
+      text: poPlainText,
+      supplierName: effectiveSupplier,
+      poNumber: groupedOrder.id,
+    };
 
-      try {
-        const dispatchRes = await dispatchPurchaseOrderEmail({
-          to: targetSupplierEmail,
-          from: localStorage.getItem('companyEmail') || 'nani@tejasc.in',
-          subject: poSubject,
-          html: emailHtml,
-          text: poPlainText,
-          batchId: groupedOrder.id,
-          poNumber: groupedOrder.id,
-          orderId: groupedOrder.id,
-          supplierName: effectiveSupplier,
-          orderDetails: groupedOrder,
-          authToken: validAuthToken || undefined
-        });
-
-        if (dispatchRes.success && (dispatchRes.isLiveSent || dispatchRes.status === 'Sent' || dispatchRes.messageId)) {
-          return {
-            type: 'email' as const,
-            success: true,
-            status: 'Sent' as const,
-            messageId: dispatchRes.messageId,
-            method: dispatchRes.method,
-            recipient: targetSupplierEmail
-          };
-        } else {
-          return {
-            type: 'email' as const,
-            success: false,
-            status: 'Failed' as const,
-            error: dispatchRes.error || 'Server email dispatch failed.',
-            recipient: targetSupplierEmail
-          };
-        }
-      } catch (err: any) {
-        return {
-          type: 'email' as const,
-          success: false,
-          status: 'Failed' as const,
-          error: err?.message || 'Email dispatch exception occurred.',
-          recipient: targetSupplierEmail
-        };
-      }
-    })();
-
-    // 4B. Tasks: Buyer WhatsApp Dispatches (one per unique subOrder)
     const adminRawPhone = (typeof window !== 'undefined' ? localStorage.getItem('userPhone') : '')?.replace(/[^0-9]/g, '');
     const adminTargetPhone = adminRawPhone && adminRawPhone.length >= 10 ? `91${adminRawPhone.slice(-10)}` : '';
 
-    const whatsappDispatchPromises = enrichedSelected.map(async (subOrder: any) => {
+    const durableWaRequests = enrichedSelected.map((subOrder: any) => {
       const subBuyer = (subOrder.buyer || '').trim();
       const prof = resolveBuyerProfile(subBuyer);
       const orderPhoneDigits = (subOrder.phone || '').replace(/[^0-9]/g, '');
       const profPhoneDigits = (prof.phone || '').replace(/[^0-9]/g, '');
-      
+
       let targetPhone = '';
       if (orderPhoneDigits.length >= 10 && !orderPhoneDigits.startsWith('000') && orderPhoneDigits !== '9845012345' && orderPhoneDigits !== '9845000000') {
         targetPhone = `91${orderPhoneDigits.slice(-10)}`;
@@ -2424,161 +2385,88 @@ export default function OrdersDashboard() {
       }
 
       const itemBrand = sanitizeBrandName(subOrder.product || subOrder.brand);
-      const itemQty = parseFloat(String(subOrder.qty || ''));
-      const itemRate = parseFloat(String(subOrder.rate || ''));
-      const itemRef = subOrder.supplierSubOrderNo || subOrder.orderNo || subOrder.buyerRequestNo || subOrder.id || groupedOrder.id;
+      const itemQty = String(parseFloat(String(subOrder.qty || '')) || subOrder.qty || '');
+      const itemRate = String(parseFloat(String(subOrder.rate || '')) || subOrder.rate || '');
 
-      if (!targetPhone) {
-        const errorMsg = `Buyer phone number is missing or invalid for "${subBuyer || 'Buyer'}".`;
-        console.warn(`[WhatsApp Dispatch] ${errorMsg}`);
-        return {
-          subOrderId: subOrder.id,
-          subOrderNo: itemRef,
-          buyerName: subBuyer,
-          recipient: '',
-          success: false,
-          status: 'Failed' as const,
-          error: errorMsg,
-          adminCopySent: false
-        };
-      }
-
-      if (!subBuyer || !itemBrand || isNaN(itemQty) || itemQty <= 0 || isNaN(itemRate) || itemRate <= 0) {
-        const errorMsg = `Order particulars incomplete (brand, quantity, or rate) for buyer "${subBuyer}".`;
-        console.warn(`[WhatsApp Dispatch] ${errorMsg}`);
-        return {
-          subOrderId: subOrder.id,
-          subOrderNo: itemRef,
-          buyerName: subBuyer,
-          recipient: targetPhone,
-          success: false,
-          status: 'Failed' as const,
-          error: errorMsg,
-          adminCopySent: false
-        };
-      }
-
-      const buyerWhatsappMsg = `Hello ${subBuyer},\n\nOrder placed successfully.\n\nBrand: ${itemBrand}\nQuantity: ${itemQty} QTL\nRate: ₹${itemRate}/QTL\n\nThank you,\nTejas Canvassing`;
-
-      let waRes: any = null;
-      try {
-        waRes = await dispatchOrderPlacedWhatsApp({
-          to: targetPhone,
-          buyerName: subBuyer,
-          brand: itemBrand,
-          qty: itemQty,
-          rate: itemRate,
-          orderId: itemRef,
-          poNumber: groupedOrder.id,
-          customMessage: buyerWhatsappMsg,
-          authToken: validAuthToken || undefined
-        });
-      } catch (err: any) {
-        waRes = { success: false, status: 0, error: err?.message || 'WhatsApp network dispatch failed' };
-      }
-
-      // Admin copy dispatch (completely independent, does NOT determine customer delivery status!)
-      let adminCopySent = false;
-      if (adminTargetPhone && adminTargetPhone !== targetPhone) {
-        try {
-          const adminRes = await dispatchOrderPlacedWhatsApp({
-            to: adminTargetPhone,
-            buyerName: 'Tejas (Admin Copy)',
-            brand: itemBrand,
-            qty: itemQty,
-            rate: itemRate,
-            orderId: itemRef,
-            poNumber: groupedOrder.id,
-            customMessage: `Hello Tejas,\n\nOrder placed successfully.\n\nBuyer: ${subBuyer}\nBrand: ${itemBrand}\nQuantity: ${itemQty} QTL\nRate: ₹${itemRate}/QTL\nPO Ref: ${groupedOrder.id}\n\nThank you,\nTejas Canvassing`,
-            authToken: validAuthToken || undefined
-          });
-          adminCopySent = Boolean(adminRes?.success);
-        } catch {}
-      }
-
-      const customerSuccess = Boolean(waRes && waRes.success);
       return {
-        subOrderId: subOrder.id,
-        subOrderNo: itemRef,
+        to: targetPhone,
         buyerName: subBuyer,
-        recipient: targetPhone,
-        success: customerSuccess,
-        status: customerSuccess ? ('Accepted' as const) : ('Failed' as const),
-        messageId: waRes?.messageId,
-        errorCode: waRes?.errorCode,
-        error: customerSuccess ? undefined : (waRes?.error || 'WhatsApp message rejected by provider'),
-        adminCopySent
+        brand: itemBrand,
+        qty: itemQty,
+        rate: itemRate,
+        poNumber: groupedOrder.id,
+        subOrderId: subOrder.id,
+        supplierSubOrderNo: subOrder.supplierSubOrderNo,
+        subOrderNo: subOrder.subOrderNo,
+        buyerRequestNo: subOrder.buyerRequestNo,
+        orderNo: subOrder.orderNo,
       };
     });
 
-    // Execute independent notifications with Promise.allSettled
-    Promise.allSettled([
-      emailDispatchPromise,
-      ...whatsappDispatchPromises
-    ]).then(async (outcomes) => {
-      const emailOutcome = outcomes[0];
-      const waOutcomes = outcomes.slice(1);
-
-      // 1. Process Email Outcome
-      let finalEmailStatus: 'Sent' | 'Failed' | 'Pending' = 'Pending';
-      let finalEmailError: string | undefined = undefined;
-      let emailMessageId: string | undefined = undefined;
-      let emailMethod: string | undefined = undefined;
-
-      if (emailOutcome.status === 'fulfilled') {
-        const val = emailOutcome.value;
-        if (val.success) {
-          finalEmailStatus = 'Sent';
-          emailMessageId = val.messageId;
-          emailMethod = val.method;
-        } else {
-          finalEmailStatus = 'Failed';
-          finalEmailError = val.error;
-        }
-      } else {
-        finalEmailStatus = 'Failed';
-        finalEmailError = emailOutcome.reason?.message || 'Email dispatch failed';
+    if (adminTargetPhone && enrichedSelected.length > 0) {
+      const lead = enrichedSelected[0];
+      const leadBrand = sanitizeBrandName(lead.product || lead.brand);
+      const leadQty = parseFloat(String(lead.qty || ''));
+      const leadRate = parseFloat(String(lead.rate || ''));
+      if (leadBrand && leadQty > 0 && leadRate > 0) {
+        dispatchOrderPlacedWhatsApp({
+          to: adminTargetPhone,
+          buyerName: `${lead.buyer || buyerName} [ADMIN COPY]`,
+          brand: leadBrand,
+          qty: leadQty,
+          rate: leadRate,
+          orderId: groupedOrder.id,
+          poNumber: groupedOrder.id,
+          authToken: validAuthToken || undefined,
+        }).catch(() => {});
       }
+    }
 
-      // 2. Process WhatsApp Outcomes per recipient
-      const updatedSubOrders = enrichedSelected.map((sub: any, idx: number) => {
-        const outcome = waOutcomes[idx];
-        if (outcome && outcome.status === 'fulfilled') {
-          const val = outcome.value as any;
-          return {
-            ...sub,
-            whatsappStatus: val.status,
-            whatsappSent: val.success,
-            whatsappSentAt: val.success ? new Date().toISOString() : undefined,
-            whatsappMessageId: val.messageId,
-            whatsappError: val.error,
-            adminCopySent: val.adminCopySent
-          };
-        } else {
-          const errReason = outcome && outcome.status === 'rejected' ? outcome.reason?.message : 'WhatsApp dispatch failed';
+    triggerDurableOrderNotifications({
+      orderId: batchId,
+      poNumber: groupedOrder.id,
+      orderSnapshot: groupedOrder,
+      emailRequest: durableEmailRequest,
+      whatsappRequests: durableWaRequests,
+      authToken: validAuthToken || undefined,
+    }).then(async (durableRes) => {
+      const emailOutcome = durableRes.emailResult;
+      const finalEmailStatus: 'Sent' | 'Failed' | 'Pending' =
+        emailOutcome?.status === 'Sent' ? 'Sent' : (emailOutcome ? 'Failed' : 'Pending');
+      const finalEmailError =
+        finalEmailStatus === 'Failed'
+          ? (emailOutcome?.error || durableRes.error || 'Email dispatch failed.')
+          : undefined;
+      const emailMessageId = emailOutcome?.messageId || undefined;
+
+      const updatedSubOrders = enrichedSelected.map((sub: any) => {
+        const subKey = getSubOrderStableKey(sub);
+        const waMatch = durableRes.whatsappResults.find(
+          (w) =>
+            (sub.id && w.subOrderId === sub.id) ||
+            (sub.supplierSubOrderNo && w.supplierSubOrderNo === sub.supplierSubOrderNo) ||
+            w.jobId?.endsWith(`__${subKey}`)
+        );
+        if (!waMatch) {
+          const fallbackErr = durableRes.error || 'WhatsApp dispatch could not complete.';
           return {
             ...sub,
             whatsappStatus: 'Failed',
             whatsappSent: false,
-            whatsappError: errReason
+            whatsappError: fallbackErr,
           };
         }
+        const ok = waMatch.status === 'Accepted' || waMatch.status === 'Sent' || waMatch.status === 'Delivered' || waMatch.status === 'Read';
+        return {
+          ...sub,
+          whatsappStatus: ok ? (waMatch.status === 'Delivered' || waMatch.status === 'Read' ? 'Delivered' : 'Accepted') : 'Failed',
+          whatsappSent: ok,
+          whatsappSentAt: ok ? new Date().toISOString() : undefined,
+          whatsappMessageId: waMatch.messageId || undefined,
+          whatsappError: ok ? undefined : (waMatch.error || durableRes.error || 'WhatsApp notification failed'),
+        };
       });
 
-      const failedWaRecipients = updatedSubOrders.filter((s: any) => s.whatsappStatus === 'Failed');
-      const acceptedWaRecipients = updatedSubOrders.filter((s: any) => s.whatsappStatus === 'Accepted');
-
-      let finalWaStatus: 'Accepted' | 'Delivered' | 'Failed' | 'Pending' = 'Pending';
-      let finalWaError: string | undefined = undefined;
-
-      if (failedWaRecipients.length === 0 && acceptedWaRecipients.length > 0) {
-        finalWaStatus = 'Accepted';
-      } else if (failedWaRecipients.length > 0) {
-        finalWaStatus = 'Failed';
-        finalWaError = failedWaRecipients.map((s: any) => `${s.buyer || 'Buyer'}: ${s.whatsappError}`).join('; ');
-      }
-
-      // 3. Persist notification diagnostics back to Firestore placed_orders atomically
       let notificationUpdate: any = null;
       await runPlacedOrderTransaction(batchId, (currentDoc) => {
         const currentOriginal = (currentDoc && Array.isArray(currentDoc.originalOrders) && currentDoc.originalOrders.length > 0)
@@ -2600,7 +2488,6 @@ export default function OrdersDashboard() {
             whatsappError: s.whatsappError,
             whatsappMessageId: s.whatsappMessageId,
             whatsappSentAt: s.whatsappSentAt,
-            adminCopySent: s.adminCopySent
           })),
           currentDoc
         );
@@ -2616,7 +2503,6 @@ export default function OrdersDashboard() {
           poEmailStatus: poStatus,
           poEmailError: poErr,
           smtpMessageId: emailMessageId || currentDoc?.smtpMessageId,
-          emailDispatchMethod: emailMethod || currentDoc?.emailDispatchMethod,
           whatsappSent: overallWaStatus === 'Accepted' || overallWaStatus === 'Delivered',
           whatsappSentAt: (overallWaStatus === 'Accepted' || overallWaStatus === 'Delivered') ? (currentDoc?.whatsappSentAt || new Date().toISOString()) : undefined,
           whatsappStatus: overallWaStatus,
@@ -2636,27 +2522,15 @@ export default function OrdersDashboard() {
           poEmailStatus: finalEmailStatus,
           poEmailError: finalEmailError || null,
           smtpMessageId: emailMessageId,
-          emailDispatchMethod: emailMethod,
-          whatsappSent: acceptedWaRecipients.length > 0,
-          whatsappSentAt: acceptedWaRecipients.length > 0 ? new Date().toISOString() : undefined,
-          whatsappStatus: finalWaStatus,
-          whatsappError: finalWaError || null,
-          originalOrders: updatedSubOrders
+          whatsappSent: updatedSubOrders.some((s: any) => s.whatsappSent),
+          whatsappStatus: durableRes.overallWaStatus || (updatedSubOrders.some((s: any) => s.whatsappStatus === 'Failed') ? 'Failed' : 'Pending'),
+          originalOrders: updatedSubOrders,
         };
       }
 
-      // 4. Update localStorage and active state
       try {
         const savedPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-        const updated = savedPlaced.map((p: any) => {
-          if (p.id === batchId) {
-            return {
-              ...p,
-              ...notificationUpdate
-            };
-          }
-          return p;
-        });
+        const updated = savedPlaced.map((p: any) => (p.id === batchId ? { ...p, ...notificationUpdate } : p));
         localStorage.setItem('placed_orders', JSON.stringify(updated));
         setPlacedOrdersList(reconcilePlacedOrdersWithCloud(cloudPlacedRef.current, updated));
         window.dispatchEvent(new CustomEvent('placed-orders-updated'));

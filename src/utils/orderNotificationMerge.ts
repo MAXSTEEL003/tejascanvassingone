@@ -247,9 +247,15 @@ export function mergeSubOrderNotificationOutcomes(
     // Mark outcome as matched
     matchedOutcomes.add(match);
 
-    const isSubAlreadySuccessful = latestSub.whatsappStatus === 'Delivered' || latestSub.whatsappStatus === 'Accepted';
-    
-    // Delayed failure guard: Do NOT downgrade an already Delivered or Accepted sub-order with a delayed failure
+    const isSubAlreadyDelivered = latestSub.whatsappStatus === 'Delivered';
+    const isSubAlreadyAccepted = latestSub.whatsappStatus === 'Accepted';
+    const isSubAlreadySuccessful = isSubAlreadyDelivered || isSubAlreadyAccepted;
+    const isUpgradeAcceptedToDelivered = isSubAlreadyAccepted && match.whatsappStatus === 'Delivered';
+
+    // Delayed failure/stale-status guard:
+    // - Never downgrade Delivered -> Accepted or Failed
+    // - Never downgrade Accepted -> Failed
+    // - Allow monotonic progression Accepted -> Delivered
     if (isSubAlreadySuccessful && match.whatsappStatus === 'Failed') {
       return {
         ...latestSub,
@@ -257,11 +263,19 @@ export function mergeSubOrderNotificationOutcomes(
       };
     }
 
+    const nextSubStatus = isSubAlreadyDelivered
+      ? 'Delivered'
+      : isUpgradeAcceptedToDelivered
+      ? 'Delivered'
+      : isSubAlreadyAccepted
+      ? 'Accepted'
+      : match.whatsappStatus;
+
     return {
       ...latestSub,
       phone: match.phone || latestSub.phone,
       whatsappSent: isSubAlreadySuccessful ? true : match.whatsappSent,
-      whatsappStatus: isSubAlreadySuccessful ? latestSub.whatsappStatus : match.whatsappStatus,
+      whatsappStatus: nextSubStatus,
       whatsappError: isSubAlreadySuccessful ? null : (match.whatsappError || null),
       whatsappMessageId: match.whatsappMessageId || latestSub.whatsappMessageId,
       whatsappSentAt: isSubAlreadySuccessful ? latestSub.whatsappSentAt : (match.whatsappSentAt || latestSub.whatsappSentAt)
