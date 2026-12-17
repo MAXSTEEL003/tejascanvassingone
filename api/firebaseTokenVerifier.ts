@@ -3,6 +3,11 @@ import crypto from "crypto";
 import fs from "fs";
 import { initializeApp, getApps, cert, applicationDefault, App } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
+import {
+  PRODUCTION_FIREBASE_API_KEY,
+  PRODUCTION_FIREBASE_PROJECT_ID,
+  isPreviewEnvironment,
+} from "../src/utils/previewIsolation.js";
 
 // Cached Google public certificates
 interface CertCache {
@@ -28,32 +33,116 @@ export function getAuthorizedAdminEmails(): string[] {
   return Array.from(new Set([...AUTHORIZED_ADMIN_EMAILS, customAdmin, envEmail1, envEmail2].filter(Boolean)));
 }
 
-export const DEFAULT_FIREBASE_API_KEY = "AIzaSyCrSNFnMxwSFIMQamZaNmwy1yWVqBU42l4";
+export const DEFAULT_FIREBASE_API_KEY = PRODUCTION_FIREBASE_API_KEY;
 
-export function getExpectedFirebaseProjectId(): string {
+export function getExpectedFirebaseProjectId(env: Record<string, any> = process.env): string {
+  if (isPreviewEnvironment(env)) {
+    const previewProj = String(
+      env.PREVIEW_FIREBASE_PROJECT_ID || env.VITE_PREVIEW_FIREBASE_PROJECT_ID || ""
+    ).trim();
+    if (!previewProj || previewProj.toLowerCase() === PRODUCTION_FIREBASE_PROJECT_ID) {
+      return "";
+    }
+    return previewProj;
+  }
+
   return (
-    process.env.FIREBASE_PROJECT_ID ||
-    process.env.VITE_FIREBASE_PROJECT_ID ||
-    "tejascanavssingstore"
+    env.FIREBASE_PROJECT_ID ||
+    env.VITE_FIREBASE_PROJECT_ID ||
+    PRODUCTION_FIREBASE_PROJECT_ID
   ).trim();
+}
+
+export function validateAdminServiceAccountMatchesProject(
+  creds: { project_id?: string; client_email?: string },
+  expectedProjectId: string,
+  env: Record<string, any> = process.env
+): { valid: boolean; error?: string } {
+  const isPreview = isPreviewEnvironment(env);
+  const target = String(expectedProjectId || "").trim();
+  const actualProject = String(creds?.project_id || "").trim();
+  const clientEmail = String(creds?.client_email || "").trim().toLowerCase();
+
+  if (!target) {
+    return {
+      valid: false,
+      error: isPreview
+        ? "Preview isolation error: PREVIEW_FIREBASE_PROJECT_ID is missing or targets Production."
+        : "Target Firebase project ID is empty.",
+    };
+  }
+
+  if (isPreview && actualProject.toLowerCase() === PRODUCTION_FIREBASE_PROJECT_ID) {
+    return {
+      valid: false,
+      error: `Preview isolation error: Firebase Admin service account belongs to Production project "${actualProject}", not staging "${target}".`,
+    };
+  }
+
+  if (actualProject && actualProject !== target) {
+    return {
+      valid: false,
+      error: `Firebase Admin service account project mismatch: expected "${target}", got "${actualProject}".`,
+    };
+  }
+
+  if (!actualProject && clientEmail) {
+    const expectedSuffix = `@${target.toLowerCase()}.iam.gserviceaccount.com`;
+    if (!clientEmail.endsWith(expectedSuffix) && clientEmail.includes(".iam.gserviceaccount.com")) {
+      return {
+        valid: false,
+        error: `Firebase Admin client_email "${clientEmail}" does not match target project "${target}".`,
+      };
+    }
+  }
+
+  return { valid: true };
 }
 
 /**
  * Initializes Firebase Admin SDK if credentials/service account are provided.
  * Caches instance so multiple calls do not re-initialize.
+ * In Preview, refuses initialization if staging project or credentials mismatch/point to Production.
  */
 let isFirebaseAdminInitAttempted = false;
+let lastFirebaseAdminInitError: string | null = null;
+
+export function getLastFirebaseAdminInitError(): string | null {
+  return lastFirebaseAdminInitError;
+}
+
+export function resetFirebaseAdminInitStateForTest(): void {
+  if (process.env.NODE_ENV === "test") {
+    isFirebaseAdminInitAttempted = false;
+    lastFirebaseAdminInitError = null;
+  }
+}
 
 export function getFirebaseAdminApp(): App | null {
+  const isPreview = isPreviewEnvironment(process.env);
+  const projectId = getExpectedFirebaseProjectId(process.env);
+
+  if (isPreview && !projectId) {
+    isFirebaseAdminInitAttempted = true;
+    lastFirebaseAdminInitError =
+      "Preview isolation error: PREVIEW_FIREBASE_PROJECT_ID is missing or resolves to Production.";
+    console.error(`[Firebase Admin Init] ${lastFirebaseAdminInitError}`);
+    return null;
+  }
+
   const apps = getApps();
   if (apps.length > 0) {
+    const existingProj = String(apps[0]?.options?.projectId || "").trim();
+    if (isPreview && (!existingProj || existingProj === PRODUCTION_FIREBASE_PROJECT_ID || existingProj !== projectId)) {
+      lastFirebaseAdminInitError = `Preview isolation error: initialized Firebase Admin app "${existingProj}" does not match Preview staging project "${projectId}".`;
+      console.error(`[Firebase Admin Init] ${lastFirebaseAdminInitError}`);
+      return null;
+    }
     return apps[0]!;
   }
   if (isFirebaseAdminInitAttempted) {
     return null;
   }
-
-  const projectId = getExpectedFirebaseProjectId();
 
   // 1. Check for Service Account JSON in environment
   const serviceAccountEnv =
@@ -81,6 +170,13 @@ export function getFirebaseAdminApp(): App | null {
       }
 
       if (parsed && (parsed.project_id || parsed.client_email)) {
+        const matchCheck = validateAdminServiceAccountMatchesProject(parsed, projectId, process.env);
+        if (!matchCheck.valid) {
+          isFirebaseAdminInitAttempted = true;
+          lastFirebaseAdminInitError = matchCheck.error || "Service account project mismatch.";
+          console.error(`[Firebase Admin Init] ${lastFirebaseAdminInitError}`);
+          return null;
+        }
         if (parsed.private_key && typeof parsed.private_key === "string") {
           parsed.private_key = parsed.private_key.replace(/\\n/g, "\n");
         }
@@ -88,12 +184,14 @@ export function getFirebaseAdminApp(): App | null {
           parsed.privateKey = parsed.privateKey.replace(/\\n/g, "\n");
         }
         isFirebaseAdminInitAttempted = true;
+        lastFirebaseAdminInitError = null;
         return initializeApp({
           credential: cert(parsed),
           projectId: parsed.project_id || projectId,
         });
       }
     } catch (e: any) {
+      lastFirebaseAdminInitError = e?.message || "Error parsing service account credentials";
       console.warn("[Firebase Admin Init] Error parsing service account credentials:", e?.message);
     }
   }
@@ -102,8 +200,16 @@ export function getFirebaseAdminApp(): App | null {
   const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
   const privateKey = process.env.FIREBASE_PRIVATE_KEY;
   if (clientEmail && privateKey) {
+    const matchCheck = validateAdminServiceAccountMatchesProject({ client_email: clientEmail }, projectId, process.env);
+    if (!matchCheck.valid) {
+      isFirebaseAdminInitAttempted = true;
+      lastFirebaseAdminInitError = matchCheck.error || "Client email project mismatch.";
+      console.error(`[Firebase Admin Init] ${lastFirebaseAdminInitError}`);
+      return null;
+    }
     try {
       isFirebaseAdminInitAttempted = true;
+      lastFirebaseAdminInitError = null;
       return initializeApp({
         credential: cert({
           projectId,
@@ -113,24 +219,30 @@ export function getFirebaseAdminApp(): App | null {
         projectId,
       });
     } catch (e: any) {
+      lastFirebaseAdminInitError = e?.message || "Error initializing with clientEmail/privateKey";
       console.warn("[Firebase Admin Init] Error initializing with clientEmail/privateKey:", e?.message);
     }
   }
 
-  // 3. Application default credentials (e.g. if GOOGLE_APPLICATION_CREDENTIALS set)
-  if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+  // 3. Application default credentials (only in non-Preview unless matching project explicitly)
+  if (process.env.GOOGLE_APPLICATION_CREDENTIALS && !isPreview) {
     try {
       isFirebaseAdminInitAttempted = true;
+      lastFirebaseAdminInitError = null;
       return initializeApp({
         credential: applicationDefault(),
         projectId,
       });
     } catch (e: any) {
+      lastFirebaseAdminInitError = e?.message || "Error initializing with applicationDefault";
       console.warn("[Firebase Admin Init] Error initializing with applicationDefault:", e?.message);
     }
   }
 
   isFirebaseAdminInitAttempted = true;
+  if (!lastFirebaseAdminInitError) {
+    lastFirebaseAdminInitError = "Firebase Admin service account credentials are not configured.";
+  }
   return null;
 }
 
@@ -199,9 +311,15 @@ export async function checkFirebaseUserAccountStatus(
   idToken: string,
   options: { failClosed?: boolean; apiKeyOverride?: string } = {}
 ): Promise<AccountStatusResult> {
+  const isPreview = isPreviewEnvironment(process.env);
   const apiKey = (
     options.apiKeyOverride !== undefined
       ? options.apiKeyOverride
+      : isPreview
+      ? (process.env.PREVIEW_FIREBASE_API_KEY ||
+         process.env.VITE_PREVIEW_FIREBASE_API_KEY ||
+         process.env.FIREBASE_API_KEY ||
+         "")
       : (process.env.FIREBASE_API_KEY ||
          process.env.VITE_FIREBASE_API_KEY ||
          DEFAULT_FIREBASE_API_KEY)
@@ -552,11 +670,21 @@ export async function verifyFirebaseIdToken(
     }
 
     // Audience & Issuer check
+    const isPreview = isPreviewEnvironment(process.env);
     const projectId = (expectedProjectId || getExpectedFirebaseProjectId()).trim();
+    if (!projectId) {
+      return { valid: false, error: "Target Firebase project ID is not configured (Preview isolation fail-closed)." };
+    }
     const expectedIss = `https://securetoken.google.com/${projectId}`;
 
-    const isValidAud = payload.aud === projectId || payload.aud === "tejascanavssingstore" || payload.aud === "tejas-canvassing";
-    const isValidIss = payload.iss === expectedIss || payload.iss === `https://securetoken.google.com/tejascanavssingstore` || payload.iss === `https://securetoken.google.com/tejas-canvassing`;
+    const isValidAud =
+      payload.aud === projectId ||
+      (!isPreview && (payload.aud === "tejascanavssingstore" || payload.aud === "tejas-canvassing"));
+    const isValidIss =
+      payload.iss === expectedIss ||
+      (!isPreview &&
+        (payload.iss === `https://securetoken.google.com/tejascanavssingstore` ||
+          payload.iss === `https://securetoken.google.com/tejas-canvassing`));
 
     if (!isValidAud) {
       return { valid: false, error: `Audience mismatch: expected ${projectId}, got ${payload.aud}` };

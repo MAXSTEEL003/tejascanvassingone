@@ -1,7 +1,16 @@
 import crypto from "crypto";
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
-import { getFirebaseAdminApp } from "./firebaseTokenVerifier.js";
-import firebaseConfig from "./firebaseAppletConfig.js";
+import {
+  getFirebaseAdminApp,
+  getExpectedFirebaseProjectId,
+  getLastFirebaseAdminInitError,
+} from "./firebaseTokenVerifier.js";
+import firebaseConfig, { getBackendPreviewIsolationStatus } from "./firebaseAppletConfig.js";
+import {
+  isNotificationDryRunMode,
+  isPreviewEnvironment,
+  validatePreviewRecipient,
+} from "../src/utils/previewIsolation.js";
 import {
   applyEmailFailureGuard,
   applyWhatsAppFailureGuard,
@@ -18,6 +27,7 @@ export type NotificationChannel = "email" | "whatsapp";
 export type NotificationJobStatus =
   | "Queued"
   | "Sending"
+  | "Simulated"
   | "Sent"
   | "Accepted"
   | "Delivered"
@@ -29,9 +39,11 @@ export type NotificationEventType =
   | "ORDER_PLACED"
   | "JOB_QUEUED"
   | "DISPATCH_ATTEMPT"
+  | "EMAIL_SIMULATED"
   | "EMAIL_SENT"
   | "EMAIL_FAILED"
   | "EMAIL_UNCERTAIN"
+  | "WHATSAPP_SIMULATED"
   | "WHATSAPP_ACCEPTED"
   | "WHATSAPP_SENT"
   | "WHATSAPP_DELIVERED"
@@ -142,7 +154,8 @@ export interface NotificationLogEntry {
 
 export interface EmailProviderSendResult {
   success: boolean;
-  status: "Sent" | "Failed" | "Uncertain";
+  status: "Sent" | "Simulated" | "Failed" | "Uncertain";
+  simulated?: boolean;
   messageId?: string;
   threadId?: string;
   method?: string;
@@ -154,7 +167,8 @@ export interface EmailProviderSendResult {
 
 export interface WhatsAppProviderSendResult {
   success: boolean;
-  status: "Accepted" | "Failed" | "Uncertain";
+  status: "Accepted" | "Simulated" | "Failed" | "Uncertain";
+  simulated?: boolean;
   messageId?: string;
   formattedPhone?: string;
   errorCode?: string;
@@ -274,11 +288,14 @@ export function verifyDurableStorageStatus(env: NodeJS.ProcessEnv = process.env)
   hasServiceAccountKey: boolean;
   failClosedProtected: boolean;
   isHostedOrProduction: boolean;
+  isPreview: boolean;
+  dryRunMode: boolean;
   message: string;
 } {
-  const adminApp = getFirebaseAdminApp();
-  const configured = Boolean(adminApp);
-  const projectId = String(firebaseConfig.projectId || "").trim() || "unknown";
+  const isPreview = isPreviewEnvironment(env);
+  const dryRunMode = isNotificationDryRunMode(env);
+  const previewIso = getBackendPreviewIsolationStatus(env);
+  const projectId = getExpectedFirebaseProjectId(env) || String(firebaseConfig.projectId || "").trim() || "unknown";
   const hasServiceAccountKey = Boolean(
     env.FIREBASE_SERVICE_ACCOUNT_KEY || env.GOOGLE_APPLICATION_CREDENTIALS
   );
@@ -288,10 +305,29 @@ export function verifyDurableStorageStatus(env: NodeJS.ProcessEnv = process.env)
       (env.VERCEL === "1" ||
         env.VERCEL_ENV === "production" ||
         env.VERCEL_ENV === "preview" ||
+        isPreview ||
         env.NODE_ENV === "production")
   );
+
+  // In Preview, fail closed immediately if staging Firebase configuration is missing or points to Production
+  if (isPreview && !previewIso.valid) {
+    return {
+      configured: false,
+      adapterKind: "unavailable",
+      projectId: previewIso.projectId || "unconfigured-preview",
+      hasServiceAccountKey,
+      failClosedProtected: true,
+      isHostedOrProduction,
+      isPreview,
+      dryRunMode,
+      message: previewIso.error || "[Preview Isolation Error] Preview staging Firebase configuration missing or invalid.",
+    };
+  }
+
+  const adminApp = getFirebaseAdminApp();
+  const configured = Boolean(adminApp);
   const allowDevMemory = Boolean(
-    isTestEnv || (!isHostedOrProduction && env.ALLOW_IN_MEMORY_NOTIFICATION_STORE === "true")
+    isTestEnv || (!isHostedOrProduction && !isPreview && env.ALLOW_IN_MEMORY_NOTIFICATION_STORE === "true")
   );
 
   if (configured) {
@@ -302,6 +338,8 @@ export function verifyDurableStorageStatus(env: NodeJS.ProcessEnv = process.env)
       hasServiceAccountKey,
       failClosedProtected: true,
       isHostedOrProduction,
+      isPreview,
+      dryRunMode,
       message: `Connected to durable Firestore Admin persistence (${projectId}).`,
     };
   }
@@ -314,10 +352,13 @@ export function verifyDurableStorageStatus(env: NodeJS.ProcessEnv = process.env)
       hasServiceAccountKey,
       failClosedProtected: !isHostedOrProduction,
       isHostedOrProduction,
+      isPreview,
+      dryRunMode,
       message: "Using explicit in-memory notification persistence (test/isolated local development mode).",
     };
   }
 
+  const adminInitErr = getLastFirebaseAdminInitError();
   return {
     configured: false,
     adapterKind: "unavailable",
@@ -325,7 +366,10 @@ export function verifyDurableStorageStatus(env: NodeJS.ProcessEnv = process.env)
     hasServiceAccountKey,
     failClosedProtected: true,
     isHostedOrProduction,
+    isPreview,
+    dryRunMode,
     message:
+      adminInitErr ||
       "Durable Firestore storage unavailable in production/hosted runtime (missing or invalid Firebase Admin credentials).",
   };
 }
@@ -924,8 +968,8 @@ export class NotificationReliabilityService {
 
       const succeededStatuses: NotificationJobStatus[] =
         params.channel === "email"
-          ? ["Sent"]
-          : ["Accepted", "Sent", "Delivered", "Read"];
+          ? ["Sent", "Simulated"]
+          : ["Accepted", "Sent", "Delivered", "Read", "Simulated"];
 
       if (existing) {
         // Prevent duplicate/automatic resend when already successful unless explicit forceResend
@@ -1272,6 +1316,34 @@ export class NotificationReliabilityService {
         };
       }
 
+      const previewEmailCheck = validatePreviewRecipient("email", emailTo);
+      if (!previewEmailCheck.allowed) {
+        const errCode = previewEmailCheck.code || "PREVIEW_REAL_RECIPIENT_BLOCKED";
+        const errMsg = previewEmailCheck.reason || "Real supplier email blocked in Preview environment.";
+        await this.commitEmailOutcome({
+          orderId: cleanOrderId,
+          poNumber,
+          jobId: emailJobId,
+          recipient: "[REDACTED_REAL_RECIPIENT]",
+          recipientName: input.emailRequest.supplierName || "Supplier",
+          status: "Failed",
+          errorCode: errCode,
+          errorMessage: errMsg,
+          retryable: false,
+          uncertain: false,
+          actor: input.actor,
+          correlationId,
+        });
+        return {
+          jobId: emailJobId,
+          status: "Failed" as const,
+          errorCode: errCode,
+          error: errMsg,
+          retryable: false,
+          uncertain: false,
+        };
+      }
+
       const lease = await this.acquireJobLease({
         jobId: emailJobId,
         orderId: cleanOrderId,
@@ -1322,11 +1394,14 @@ export class NotificationReliabilityService {
         };
       }
 
-      const finalStatus: NotificationJobStatus = res.success
-        ? "Sent"
-        : res.uncertain || res.status === "Uncertain"
-        ? "Uncertain"
-        : "Failed";
+      const finalStatus: NotificationJobStatus =
+        res.simulated || res.status === "Simulated"
+          ? "Simulated"
+          : res.success
+          ? "Sent"
+          : res.uncertain || res.status === "Uncertain"
+          ? "Uncertain"
+          : "Failed";
 
       await this.commitEmailOutcome({
         orderId: cleanOrderId,
@@ -1436,6 +1511,44 @@ export class NotificationReliabilityService {
             };
           }
 
+          const previewPhoneCheck = validatePreviewRecipient("whatsapp", phoneCheck.digits);
+          if (!previewPhoneCheck.allowed) {
+            const errCode = previewPhoneCheck.code || "PREVIEW_REAL_RECIPIENT_BLOCKED";
+            const errMsg = previewPhoneCheck.reason || "Real customer phone number blocked in Preview environment.";
+            await this.commitWhatsAppSubOrderOutcome({
+              orderId: cleanOrderId,
+              poNumber,
+              jobId: waJobId,
+              targetKey: subKey,
+              subOrderId: waReq.subOrderId,
+              supplierSubOrderNo: waReq.supplierSubOrderNo,
+              subOrderNo: waReq.subOrderNo,
+              buyerRequestNo: waReq.buyerRequestNo,
+              orderNo: waReq.orderNo,
+              recipient: "910000000000",
+              recipientName: waReq.buyerName || "Buyer",
+              status: "Failed",
+              errorCode: errCode,
+              errorMessage: errMsg,
+              retryable: false,
+              uncertain: false,
+              actor: input.actor,
+              correlationId,
+            });
+            return {
+              jobId: waJobId,
+              subOrderId: waReq.subOrderId,
+              supplierSubOrderNo: waReq.supplierSubOrderNo,
+              recipient: "[REDACTED_REAL_PHONE]",
+              buyerName: waReq.buyerName,
+              status: "Failed" as const,
+              errorCode: errCode,
+              error: errMsg,
+              retryable: false,
+              uncertain: false,
+            };
+          }
+
           const lease = await this.acquireJobLease({
             jobId: waJobId,
             orderId: cleanOrderId,
@@ -1498,11 +1611,14 @@ export class NotificationReliabilityService {
             };
           }
 
-          const finalStatus: NotificationJobStatus = res.success
-            ? "Accepted"
-            : res.uncertain || res.status === "Uncertain"
-            ? "Uncertain"
-            : "Failed";
+          const finalStatus: NotificationJobStatus =
+            res.simulated || res.status === "Simulated"
+              ? "Simulated"
+              : res.success
+              ? "Accepted"
+              : res.uncertain || res.status === "Uncertain"
+              ? "Uncertain"
+              : "Failed";
 
           await this.commitWhatsAppSubOrderOutcome({
             orderId: cleanOrderId,
@@ -1559,13 +1675,15 @@ export class NotificationReliabilityService {
       readBack.order?.whatsappStatus ||
       (whatsappResults.some((w) => w.status === "Failed")
         ? "Failed"
+        : whatsappResults.some((w) => w.status === "Simulated")
+        ? "Simulated"
         : whatsappResults.some((w) => w.status === "Accepted" || w.status === "Delivered" || w.status === "Read")
         ? "Accepted"
         : "Pending");
 
     return {
       success: Boolean(
-        (!input.emailRequest || emailResult?.status === "Sent" || emailResult?.skipped) &&
+        (!input.emailRequest || emailResult?.status === "Sent" || emailResult?.status === "Simulated" || emailResult?.skipped) &&
           (whatsappResults.length === 0 ||
             whatsappResults.every(
               (w) =>
@@ -1573,6 +1691,7 @@ export class NotificationReliabilityService {
                 w.status === "Sent" ||
                 w.status === "Delivered" ||
                 w.status === "Read" ||
+                w.status === "Simulated" ||
                 w.skipped
             ))
       ),
@@ -1612,6 +1731,7 @@ export class NotificationReliabilityService {
       const existingJob = await tx.getJob(params.jobId);
 
       const isSent = params.status === "Sent";
+      const isSimulated = params.status === "Simulated";
       const isUncertain = params.status === "Uncertain" || Boolean(params.uncertain);
 
       // Update durable job record
@@ -1628,13 +1748,13 @@ export class NotificationReliabilityService {
         leaseExpiresAt: null,
         providerMessageId: params.messageId || existingJob?.providerMessageId || null,
         threadId: params.threadId || existingJob?.threadId || null,
-        lastErrorCode: isSent ? null : params.errorCode || null,
-        lastErrorMessage: isSent ? null : params.errorMessage || null,
-        retryable: isSent ? false : Boolean(params.retryable),
-        uncertain: isSent ? false : isUncertain,
+        lastErrorCode: isSent || isSimulated ? null : params.errorCode || null,
+        lastErrorMessage: isSent || isSimulated ? null : params.errorMessage || null,
+        retryable: isSent || isSimulated ? false : Boolean(params.retryable),
+        uncertain: isSent || isSimulated ? false : isUncertain,
         updatedAt: nowIso,
         sentAt: isSent ? existingJob?.sentAt || nowIso : existingJob?.sentAt || null,
-        failedAt: !isSent && !isUncertain ? nowIso : existingJob?.failedAt || null,
+        failedAt: !isSent && !isSimulated && !isUncertain ? nowIso : existingJob?.failedAt || null,
         ...(params.emailPayload ? { emailPayload: params.emailPayload } : {}),
       });
 
@@ -1646,16 +1766,24 @@ export class NotificationReliabilityService {
         poNumber: params.poNumber,
         jobId: params.jobId,
         channel: "email",
-        eventType: isSent ? "EMAIL_SENT" : isUncertain ? "EMAIL_UNCERTAIN" : "EMAIL_FAILED",
+        eventType: isSimulated
+          ? "EMAIL_SIMULATED"
+          : isSent
+          ? "EMAIL_SENT"
+          : isUncertain
+          ? "EMAIL_UNCERTAIN"
+          : "EMAIL_FAILED",
         status: params.status,
         attemptNumber: params.attemptNumber || existingJob?.attemptCount || 1,
         recipient: params.recipient,
         recipientName: params.recipientName,
         providerMessageId: params.messageId || null,
-        errorCode: isSent ? null : params.errorCode || null,
-        errorMessage: isSent ? null : params.errorMessage || null,
-        retryable: isSent ? false : Boolean(params.retryable),
-        details: isSent
+        errorCode: isSent || isSimulated ? null : params.errorCode || null,
+        errorMessage: isSent || isSimulated ? null : params.errorMessage || null,
+        retryable: isSent || isSimulated ? false : Boolean(params.retryable),
+        details: isSimulated
+          ? `[DRY-RUN / SIMULATED — NOT SENT] Simulated PO email dispatch for ${params.recipient}. No external Gmail or SMTP request was sent.`
+          : isSent
           ? `Gmail accepted PO email for ${params.recipient} (${params.method || "gmail_api"}). Message ID: ${params.messageId || "accepted"}.`
           : `PO email dispatch ${isUncertain ? "outcome uncertain" : "failed"} for ${params.recipient}: ${params.errorMessage || "Unknown error"}`,
         actorUid: params.actor?.uid || null,
@@ -1667,7 +1795,17 @@ export class NotificationReliabilityService {
 
       // Atomically update placed_orders WITHOUT touching officialPlacedAt / placedAt / createdAt
       if (existingOrder) {
-        if (isSent) {
+        if (isSimulated) {
+          tx.setPlacedOrderMerge(params.orderId, {
+            purchaseOrderSent: false,
+            poEmailStatus: "Simulated",
+            poEmailDryRun: true,
+            poEmailError: null,
+            lastEmailDispatchedAt: nowIso,
+            emailDispatchMethod: "preview_dry_run",
+            smtpMessageId: params.messageId || null,
+          });
+        } else if (isSent) {
           tx.setPlacedOrderMerge(params.orderId, {
             purchaseOrderSent: true,
             // Set purchaseOrderSentAt ONLY once if absent; never mutate immutable placement fields
@@ -1724,6 +1862,7 @@ export class NotificationReliabilityService {
       const existingOrder = await tx.getPlacedOrder(params.orderId);
       const existingJob = await tx.getJob(params.jobId);
 
+      const isSimulated = params.status === "Simulated";
       const isAccepted = params.status === "Accepted" || params.status === "Sent" || params.status === "Delivered" || params.status === "Read";
       const isUncertain = params.status === "Uncertain" || Boolean(params.uncertain);
 
@@ -1748,13 +1887,13 @@ export class NotificationReliabilityService {
         leaseOwner: null,
         leaseExpiresAt: null,
         providerMessageId: params.messageId || existingJob?.providerMessageId || null,
-        lastErrorCode: isAccepted ? null : params.errorCode || null,
-        lastErrorMessage: isAccepted ? null : params.errorMessage || null,
-        retryable: isAccepted ? false : Boolean(params.retryable),
-        uncertain: isAccepted ? false : isUncertain,
+        lastErrorCode: isAccepted || isSimulated ? null : params.errorCode || null,
+        lastErrorMessage: isAccepted || isSimulated ? null : params.errorMessage || null,
+        retryable: isAccepted || isSimulated ? false : Boolean(params.retryable),
+        uncertain: isAccepted || isSimulated ? false : isUncertain,
         updatedAt: nowIso,
         acceptedAt: isAccepted ? existingJob?.acceptedAt || nowIso : existingJob?.acceptedAt || null,
-        failedAt: !isAccepted && !isUncertain ? nowIso : existingJob?.failedAt || null,
+        failedAt: !isAccepted && !isSimulated && !isUncertain ? nowIso : existingJob?.failedAt || null,
         ...(params.whatsappPayload ? { whatsappPayload: params.whatsappPayload } : {}),
       });
 
@@ -1767,7 +1906,9 @@ export class NotificationReliabilityService {
         subOrderId: params.subOrderId || null,
         supplierSubOrderNo: params.supplierSubOrderNo || null,
         channel: "whatsapp",
-        eventType: isAccepted
+        eventType: isSimulated
+          ? "WHATSAPP_SIMULATED"
+          : isAccepted
           ? "WHATSAPP_ACCEPTED"
           : isUncertain
           ? "WHATSAPP_UNCERTAIN"
@@ -1777,10 +1918,12 @@ export class NotificationReliabilityService {
         recipient: formatMaskedPhone(params.recipient),
         recipientName: params.recipientName,
         providerMessageId: params.messageId || null,
-        errorCode: isAccepted ? null : params.errorCode || null,
-        errorMessage: isAccepted ? null : params.errorMessage || null,
-        retryable: isAccepted ? false : Boolean(params.retryable),
-        details: isAccepted
+        errorCode: isAccepted || isSimulated ? null : params.errorCode || null,
+        errorMessage: isAccepted || isSimulated ? null : params.errorMessage || null,
+        retryable: isAccepted || isSimulated ? false : Boolean(params.retryable),
+        details: isSimulated
+          ? `[DRY-RUN / SIMULATED — NOT SENT] Simulated Meta WhatsApp dispatch for ${params.recipientName} (${formatMaskedPhone(params.recipient)}). No real WhatsApp message was sent.`
+          : isAccepted
           ? `Meta Cloud API accepted WhatsApp notification for ${params.recipientName} (${formatMaskedPhone(params.recipient)}). Message ID: ${params.messageId || "accepted"}.`
           : `WhatsApp notification ${isUncertain ? "outcome uncertain" : "failed"} for ${params.recipientName}: ${params.errorMessage || "Unknown error"}`,
         actorUid: params.actor?.uid || null,
@@ -1791,6 +1934,15 @@ export class NotificationReliabilityService {
       });
 
       if (existingOrder) {
+        if (isSimulated) {
+          tx.setPlacedOrderMerge(params.orderId, {
+            whatsappSent: false,
+            whatsappStatus: "Simulated",
+            whatsappDryRun: true,
+            whatsappError: null,
+          });
+          return;
+        }
         const currentOriginal = Array.isArray(existingOrder.originalOrders)
           ? existingOrder.originalOrders
           : [];

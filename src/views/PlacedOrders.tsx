@@ -992,8 +992,19 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
 
       const emailOutcome = durableRes.emailResult;
       const isEmailSent = Boolean(emailOutcome && emailOutcome.status === 'Sent');
+      const isEmailSimulated = Boolean(emailOutcome && emailOutcome.status === 'Simulated');
 
-      if (isEmailSent) {
+      if (isEmailSimulated) {
+        const emailDryRunFields = {
+          purchaseOrderSent: false,
+          poEmailStatus: 'Simulated' as const,
+          poEmailDryRun: true,
+          poEmailError: null,
+          lastEmailDispatchedAt: new Date().toISOString(),
+          smtpMessageId: emailOutcome?.messageId || null,
+        };
+        setCurrentPlacedOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...emailDryRunFields } : o));
+      } else if (isEmailSent) {
         const nowIso = new Date().toISOString();
         const emailSuccessFields = {
           purchaseOrderSent: true,
@@ -1138,9 +1149,12 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           };
         }
 
-        const isAccepted = match.status === 'Accepted' || match.status === 'Sent' || match.status === 'Delivered' || match.status === 'Read';
+        const isSimulated = match.status === 'Simulated';
+        const isAccepted = !isSimulated && (match.status === 'Accepted' || match.status === 'Sent' || match.status === 'Delivered' || match.status === 'Read');
         const mappedStatus =
-          match.status === 'Delivered' || match.status === 'Read'
+          isSimulated
+            ? ('Simulated' as const)
+            : match.status === 'Delivered' || match.status === 'Read'
             ? ('Delivered' as const)
             : isAccepted
             ? ('Accepted' as const)
@@ -1156,7 +1170,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           phone: match.recipient || sub.phone || '',
           whatsappSent: isAccepted,
           whatsappStatus: mappedStatus,
-          whatsappError: isAccepted ? undefined : (match.error || 'WhatsApp notification failed'),
+          whatsappError: (isAccepted || isSimulated) ? undefined : (match.error || 'WhatsApp notification failed'),
           whatsappMessageId: match.messageId || sub.whatsappMessageId,
           whatsappSentAt: isAccepted ? (sub.whatsappSentAt || new Date().toISOString()) : sub.whatsappSentAt,
         };
@@ -1175,12 +1189,14 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           currentDoc
         );
 
+        const isWaDryRun = durableRes.whatsappResults.length > 0 && durableRes.whatsappResults.every((w) => w.status === 'Simulated');
         const waNotificationFields = {
           originalOrders: mergedSubOrders,
-          whatsappSent: overallWaStatus === 'Delivered' || overallWaStatus === 'Accepted',
-          whatsappStatus: overallWaStatus,
-          whatsappError: overallWaError,
-          whatsappSentAt: (overallWaStatus === 'Delivered' || overallWaStatus === 'Accepted')
+          whatsappSent: isWaDryRun ? false : (overallWaStatus === 'Delivered' || overallWaStatus === 'Accepted'),
+          whatsappStatus: isWaDryRun ? ('Simulated' as const) : overallWaStatus,
+          whatsappDryRun: isWaDryRun,
+          whatsappError: isWaDryRun ? null : overallWaError,
+          whatsappSentAt: (!isWaDryRun && (overallWaStatus === 'Delivered' || overallWaStatus === 'Accepted'))
             ? (currentDoc?.whatsappSentAt || order.whatsappSentAt || new Date().toISOString())
             : (currentDoc?.whatsappSentAt || order.whatsappSentAt || null)
         };
@@ -3973,8 +3989,11 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                     {(() => {
                       const trk = trackingRecordMap[order.id];
 
-                      // 1. Supplier PO Email: Sent / Failed / Pending
-                      const emailStatus: 'Sent' | 'Failed' | 'Pending' = (() => {
+                      // 1. Supplier PO Email: Sent / Simulated / Failed / Pending
+                      const emailStatus: 'Sent' | 'Simulated' | 'Failed' | 'Pending' = (() => {
+                        if (order.poEmailStatus === 'Simulated' || order.poEmailDryRun) {
+                          return 'Simulated';
+                        }
                         if (order.purchaseOrderSent || order.poEmailStatus === 'Sent' || trk?.status === 'Sent' || trk?.gmailMessageId) {
                           return 'Sent';
                         }
@@ -3985,9 +4004,12 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                       })();
                       const emailError = order.poEmailError || trk?.error || '';
 
-                      // 2. Customer WhatsApp: Accepted / Delivered / Failed / Pending
-                      // NOTE: We do NOT claim delivery solely because Meta accepted a message.
-                      const waStatus: 'Accepted' | 'Delivered' | 'Failed' | 'Pending' = (() => {
+                      // 2. Customer WhatsApp: Accepted / Delivered / Simulated / Failed / Pending
+                      // NOTE: We do NOT claim delivery solely because Meta accepted a message, nor treat Simulated dry-runs as sent.
+                      const waStatus: 'Accepted' | 'Delivered' | 'Simulated' | 'Failed' | 'Pending' = (() => {
+                        if (order.whatsappStatus === 'Simulated' || order.whatsappDryRun) {
+                          return 'Simulated';
+                        }
                         if (order.whatsappStatus === 'Delivered' || trk?.whatsappStatus === 'Delivered') {
                           return 'Delivered';
                         }
@@ -4038,11 +4060,13 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                                 "inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border shadow-2xs",
                                 emailStatus === 'Sent'
                                   ? "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30"
+                                  : emailStatus === 'Simulated'
+                                  ? "bg-violet-500/10 text-violet-700 dark:text-violet-300 border-violet-500/30"
                                   : emailStatus === 'Failed'
                                   ? "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30"
                                   : "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30"
                               )}
-                              title={emailError ? `Supplier PO Email: ${emailStatus} - ${emailError}` : `Supplier PO Email: ${emailStatus}`}
+                              title={emailStatus === 'Simulated' ? 'Preview Dry-Run: Supplier PO Email simulated (not actually sent)' : emailError ? `Supplier PO Email: ${emailStatus} - ${emailError}` : `Supplier PO Email: ${emailStatus}`}
                               >
                                 <Mail className="w-3 h-3" />
                                 <span>PO Email: {emailStatus}</span>
@@ -4057,11 +4081,13 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                                   ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
                                   : waStatus === 'Accepted'
                                   ? "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30"
+                                  : waStatus === 'Simulated'
+                                  ? "bg-violet-500/10 text-violet-700 dark:text-violet-300 border-violet-500/30"
                                   : waStatus === 'Failed'
                                   ? "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30"
                                   : "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30"
                               )}
-                              title={waError ? `Customer WhatsApp: ${waStatus} - ${waError}` : `Customer WhatsApp: ${waStatus}`}
+                              title={waStatus === 'Simulated' ? 'Preview Dry-Run: Customer WhatsApp simulated (not actually sent)' : waError ? `Customer WhatsApp: ${waStatus} - ${waError}` : `Customer WhatsApp: ${waStatus}`}
                               >
                                 <MessageSquare className="w-3 h-3" />
                                 <span>Customer WhatsApp: {waStatus}</span>

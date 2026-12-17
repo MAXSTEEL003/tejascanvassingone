@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64.js";
+import { isNotificationDryRunMode } from "../src/utils/previewIsolation.js";
 
 // Load local environment files if present (inner project .env only; never parent ../.env)
 const currentDir = typeof __dirname !== "undefined" ? __dirname : process.cwd();
@@ -539,6 +540,11 @@ export async function sendEmailViaGmailApi(options: {
   threadId: string;
   sender: string;
 }> {
+  if (isNotificationDryRunMode(process.env)) {
+    throw new Error(
+      "[Dry-Run Guard] Live Gmail API transmission is strictly disabled in Preview / dry-run mode."
+    );
+  }
   let accessToken = options.accessToken || await getVerifiedAccessToken();
   const creds = getStoredOAuthCredentials();
   const effectiveSender = options.from || creds.authorizedEmail || process.env.GMAIL_SENDER_EMAIL || process.env.GMAIL_USER_EMAIL || process.env.GMAIL_SENDER || GMAIL_SENDER;

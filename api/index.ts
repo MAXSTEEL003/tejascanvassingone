@@ -61,6 +61,12 @@ import {
 } from "./placedOrderCorrectionHandler.js";
 import { handleBuyerMyOrdersRequest } from "../src/server/buyerMyOrdersHandler.js";
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64.js";
+import { getBackendPreviewIsolationStatus } from "./firebaseAppletConfig.js";
+import {
+  isNotificationDryRunMode,
+  isPreviewEnvironment,
+  validatePreviewRecipient,
+} from "../src/utils/previewIsolation.js";
 import {
   DurableStorageUnavailableError,
   NotificationReliabilityService,
@@ -977,11 +983,13 @@ export function verifyMetaSignature(
   if (!appSecret) {
     const mustFailClosed =
       process.env.VERCEL_ENV === "production" ||
+      process.env.VERCEL_ENV === "preview" ||
+      isPreviewEnvironment(process.env) ||
       process.env.REQUIRE_META_WEBHOOK_SIGNATURE === "true" ||
       (process.env.NODE_ENV === "production" && process.env.ALLOW_UNSIGNED_META_WEBHOOK !== "true");
 
     if (mustFailClosed) {
-      console.error("[WhatsApp Webhook] Rejecting webhook: META_APP_SECRET is required in production.");
+      console.error("[WhatsApp Webhook] Rejecting webhook: META_APP_SECRET is required in Production and Preview.");
       return {
         valid: false,
         error: "Webhook signature verification misconfigured: META_APP_SECRET is missing.",
@@ -1301,10 +1309,10 @@ const app = express();
 // Normalize req.url when rewritten by Vercel serverless proxy (/api/(.*) -> /api?_path=/api/$1)
 app.use((req, _res, next) => {
   let customPath = (
-    req.headers["x-requested-path"] || 
-    req.headers["x-original-url"] || 
-    req.headers["x-forwarded-uri"] || 
-    req.headers["x-invoke-path"] || 
+    req.headers["x-requested-path"] ||
+    req.headers["x-original-url"] ||
+    req.headers["x-forwarded-uri"] ||
+    req.headers["x-invoke-path"] ||
     (req.query?._path ? String(req.query._path) : undefined)
   ) as string | undefined;
 
@@ -1312,7 +1320,7 @@ app.use((req, _res, next) => {
     try {
       const parsedUrl = new URL(req.url, "http://localhost");
       customPath = parsedUrl.searchParams.get("_path") || undefined;
-    } catch {}
+    } catch { }
   }
 
   if (customPath && typeof customPath === "string" && customPath.startsWith("/")) {
@@ -1358,9 +1366,17 @@ app.use(["/api/webhooks/whatsapp", "/webhooks/whatsapp"], whatsappWebhookRouter)
 // Health check endpoints for container and Cloud Run readiness/liveness probes
 app.all(["/api/health", "/health", "/healthz", "/_ah/health", "/readyz", "/livez"], (req, res) => {
   const storageHealth = verifyDurableStorageStatus();
+  const previewStatus = getBackendPreviewIsolationStatus();
   res.status(200).json({
     status: "ok",
     timestamp: new Date().toISOString(),
+    previewIsolation: {
+      isPreview: previewStatus.isPreview,
+      configValid: previewStatus.valid,
+      dryRunEnforced: isNotificationDryRunMode(),
+      projectId: previewStatus.projectId,
+      error: previewStatus.error,
+    },
     durableNotificationStorage: {
       configured: storageHealth.configured,
       adapterKind: storageHealth.adapterKind,
@@ -1512,7 +1528,7 @@ interface DispatchLogItem {
   subject?: string;
   message?: string;
   timestamp: string;
-  status: "sent" | "delivered" | "read" | "failed" | "delivered_real" | "delivered_simulated" | "accepted";
+  status: "sent" | "delivered" | "read" | "failed" | "delivered_real" | "delivered_simulated" | "accepted" | "simulated";
   details: string;
   directLink?: string;
   metaMessageId?: string;
@@ -1654,6 +1670,38 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
       });
     }
 
+    const previewEmailGuard = validatePreviewRecipient("email", recipientEmail);
+    if (!previewEmailGuard.allowed) {
+      return res.status(400).json({
+        success: false,
+        status: "failed",
+        code: previewEmailGuard.code,
+        error: previewEmailGuard.reason,
+      });
+    }
+
+    // Server-enforced Preview dry-run guard (never writes "Sending" or calls Gmail/SMTP)
+    if (isNotificationDryRunMode()) {
+      const simId = `sim_email_preview_${Date.now()}`;
+      recordDispatch({
+        type: "po_email",
+        target: recipientEmail,
+        recipientName: supplier,
+        subject: subject || `Tejas Canvassing PO ${poRef}`,
+        status: "simulated",
+        details: `[DRY-RUN / SIMULATED — NOT SENT] Simulated PO email for ${orderId}.`,
+      });
+      return res.status(200).json({
+        success: true,
+        status: "Simulated",
+        simulated: true,
+        dryRun: true,
+        isLiveSent: false,
+        messageId: simId,
+        message: `[DRY-RUN / SIMULATED — NOT SENT] Simulated PO email dispatch for ${recipientEmail}. No real Gmail or SMTP message was sent.`,
+      });
+    }
+
     // 1C. CRYPTOGRAPHIC ACKNOWLEDGEMENT TOKEN & URL (Section 8)
     const host = req.get("host") || "app.tejasc.in";
     const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" || host.includes("tejasc.in") ? "https" : "http";
@@ -1763,21 +1811,21 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
         const cleanPort = parseInt(process.env.SMTP_PORT || "465", 10);
         const transporter = cleanHost.includes("gmail")
           ? nodemailer.createTransport({
-              service: "gmail",
-              auth: { user: smtpUser, pass: smtpPass },
-              connectionTimeout: 6000,
-              greetingTimeout: 6000,
-              socketTimeout: 8000,
-            })
+            service: "gmail",
+            auth: { user: smtpUser, pass: smtpPass },
+            connectionTimeout: 6000,
+            greetingTimeout: 6000,
+            socketTimeout: 8000,
+          })
           : nodemailer.createTransport({
-              host: cleanHost,
-              port: cleanPort,
-              secure: cleanPort === 465,
-              auth: { user: smtpUser, pass: smtpPass },
-              connectionTimeout: 6000,
-              greetingTimeout: 6000,
-              socketTimeout: 8000,
-            });
+            host: cleanHost,
+            port: cleanPort,
+            secure: cleanPort === 465,
+            auth: { user: smtpUser, pass: smtpPass },
+            connectionTimeout: 6000,
+            greetingTimeout: 6000,
+            socketTimeout: 8000,
+          });
 
         const attachments: any[] = [];
         if (finalHtml.includes('cid:company-logo') || finalHtml.includes('cid:logo')) {
@@ -2006,8 +2054,8 @@ app.get(["/api/po-tracking", "/po-tracking"], async (req, res) => {
           job.status === "Sent"
             ? "Sent"
             : job.status === "Failed" || job.status === "Uncertain"
-            ? "Bounced/Failed"
-            : job.status;
+              ? "Bounced/Failed"
+              : job.status;
         existing.sentAt = job.sentAt || existing.sentAt;
         existing.gmailMessageId = job.providerMessageId || existing.gmailMessageId;
         existing.threadId = job.threadId || existing.threadId;
@@ -2116,8 +2164,8 @@ app.get(["/api/po-tracking/:orderId", "/po-tracking/:orderId"], async (req, res)
             emailJob.status === "Sent"
               ? "Sent"
               : emailJob.status === "Failed" || emailJob.status === "Uncertain"
-              ? "Bounced/Failed"
-              : emailJob.status,
+                ? "Bounced/Failed"
+                : emailJob.status,
           queuedAt: emailJob.createdAt,
           sentAt: emailJob.sentAt || undefined,
           gmailMessageId: emailJob.providerMessageId || undefined,
@@ -2135,7 +2183,7 @@ app.get(["/api/po-tracking/:orderId", "/po-tracking/:orderId"], async (req, res)
           lastUpdated: emailJob.updatedAt,
         };
       }
-    } catch {}
+    } catch { }
   }
   if (!record) {
     return res.status(404).json({ success: false, error: `Tracking record for order ${orderId} not found.` });
@@ -2208,6 +2256,28 @@ app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], asy
       return res.status(400).json({ success: false, error: "Official PO HTML content is required to dispatch." });
     }
 
+    const previewRetryEmailGuard = validatePreviewRecipient("email", record.recipientEmail);
+    if (!previewRetryEmailGuard.allowed) {
+      return res.status(400).json({
+        success: false,
+        code: previewRetryEmailGuard.code,
+        error: previewRetryEmailGuard.reason,
+      });
+    }
+
+    if (isNotificationDryRunMode()) {
+      const simId = `sim_email_retry_preview_${Date.now()}`;
+      return res.json({
+        success: true,
+        status: "Simulated",
+        simulated: true,
+        dryRun: true,
+        isLiveSent: false,
+        messageId: simId,
+        message: `[DRY-RUN / SIMULATED — NOT SENT] Simulated retry for ${record.recipientEmail}. No real Gmail or SMTP message was sent.`,
+      });
+    }
+
     if (hasOAuthConfig) {
       const sendResult = await sendEmailViaGmailApi({
         to: record.recipientEmail,
@@ -2235,21 +2305,21 @@ app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], asy
       const cleanPort = parseInt(process.env.SMTP_PORT || "465", 10);
       const transporter = cleanHost.includes("gmail")
         ? nodemailer.createTransport({
-            service: "gmail",
-            auth: { user: smtpUser, pass: smtpPass },
-            connectionTimeout: 6000,
-            greetingTimeout: 6000,
-            socketTimeout: 8000,
-          })
+          service: "gmail",
+          auth: { user: smtpUser, pass: smtpPass },
+          connectionTimeout: 6000,
+          greetingTimeout: 6000,
+          socketTimeout: 8000,
+        })
         : nodemailer.createTransport({
-            host: cleanHost,
-            port: cleanPort,
-            secure: cleanPort === 465,
-            auth: { user: smtpUser, pass: smtpPass },
-            connectionTimeout: 6000,
-            greetingTimeout: 6000,
-            socketTimeout: 8000,
-          });
+          host: cleanHost,
+          port: cleanPort,
+          secure: cleanPort === 465,
+          auth: { user: smtpUser, pass: smtpPass },
+          connectionTimeout: 6000,
+          greetingTimeout: 6000,
+          socketTimeout: 8000,
+        });
 
       const retryAttachments: any[] = [];
       if (htmlContent.includes('cid:company-logo') || htmlContent.includes('cid:logo')) {
@@ -2583,8 +2653,11 @@ app.post(["/api/dispatch-quote", "/dispatch-quote"], async (req, res) => {
       </html>
     `;
 
-    let sendResult = null;
-    if (isGmailOAuthConfigured()) {
+    const dryRun = isNotificationDryRunMode();
+    let sendResult: { id: string | null } | null = null;
+    if (dryRun) {
+      console.log("[Quote Dispatcher][Dry-Run] Preview dry-run active — quote email to nani@tejasc.in NOT dispatched.");
+    } else if (isGmailOAuthConfigured()) {
       sendResult = await sendEmailViaGmailApi({
         to: "nani@tejasc.in",
         cc: requesterEmail && requesterEmail.includes("@") ? requesterEmail : undefined,
@@ -2599,17 +2672,24 @@ app.post(["/api/dispatch-quote", "/dispatch-quote"], async (req, res) => {
 
     recordDispatch({
       type: "quote_email",
-      target: "nani@tejasc.in",
+      target: dryRun ? "preview-dry-run@example.com" : "nani@tejasc.in",
       recipientName: requesterName,
       subject,
       message: textContent,
-      status: "sent",
-      details: sendResult ? `Sent via Gmail API (ID: ${sendResult.id})` : "Logged locally (Gmail OAuth pending)",
+      status: dryRun ? "simulated" : "sent",
+      details: dryRun
+        ? "[DRY-RUN / SIMULATED — NOT SENT] Quote inquiry logged in Preview dry-run mode."
+        : sendResult
+          ? `Sent via Gmail API (ID: ${sendResult.id})`
+          : "Logged locally (Gmail OAuth pending)",
     });
 
     return res.status(200).json({
       success: true,
-      message: "Quote request details successfully sent to email (nani@tejasc.in).",
+      ...(dryRun ? { simulated: true, dryRun: true } : {}),
+      message: dryRun
+        ? "[DRY-RUN / SIMULATED — NOT SENT] Quote inquiry recorded in Preview dry-run mode."
+        : "Quote request details successfully sent to email (nani@tejasc.in).",
       messageId: sendResult?.id || null,
     });
   } catch (err: any) {
@@ -2808,6 +2888,43 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
     });
   }
   const { e164, digits } = phoneFormatted;
+  const previewPhoneGuard = validatePreviewRecipient("whatsapp", digits);
+  if (!previewPhoneGuard.allowed) {
+    return res.status(400).json({
+      success: false,
+      gateway: "meta_whatsapp",
+      status: "Failed",
+      errorCode: previewPhoneGuard.code || "PREVIEW_REAL_RECIPIENT_BLOCKED",
+      error: previewPhoneGuard.reason,
+    });
+  }
+
+  if (isNotificationDryRunMode()) {
+    const simId = `sim_wa_preview_${Date.now()}`;
+    const logged = recordDispatch({
+      type: "whatsapp",
+      target: e164,
+      recipientName: buyerName || "Buyer",
+      message: String(message || `Simulated Template: ${activeTemplate}`),
+      status: "simulated",
+      deliveryStatus: "simulated",
+      metaMessageId: simId,
+      details: `[DRY-RUN / SIMULATED — NOT SENT] Simulated WhatsApp dispatch in Preview dry-run mode (Message ID: ${simId}). No real Meta message sent.`,
+    });
+    return res.status(200).json({
+      success: true,
+      gateway: "meta_whatsapp",
+      status: "Simulated",
+      simulated: true,
+      dryRun: true,
+      isLiveSent: false,
+      messageId: simId,
+      formattedPhone: e164,
+      message: "[DRY-RUN / SIMULATED — NOT SENT] Preview dry-run mode prevented live WhatsApp transmission.",
+      log: logged,
+    });
+  }
+
   const waDirectUrl = `https://api.whatsapp.com/send?phone=${digits}&text=${encodeURIComponent(message || "")}`;
 
   // 1. Check for Meta WhatsApp Cloud API Credentials on server
@@ -2927,7 +3044,7 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
               details: `Notification accepted by Meta Graph API for ${digits} (Message ID: ${messageId}). Awaiting webhook delivery receipt.`,
               source: "backend",
             });
-          } catch {}
+          } catch { }
         }
 
         // Return HTTP 200 with clear Accepted status (not claiming delivered yet)
@@ -3340,6 +3457,28 @@ async function executeServerPoEmailSend(
     };
   }
 
+  const previewEmailCheck = validatePreviewRecipient("email", recipientEmail);
+  if (!previewEmailCheck.allowed) {
+    return {
+      success: false,
+      status: "Failed",
+      errorCode: previewEmailCheck.code || "PREVIEW_REAL_RECIPIENT_BLOCKED",
+      errorMessage: previewEmailCheck.reason || "Real recipient email blocked in Preview.",
+      retryable: false,
+      uncertain: false,
+    };
+  }
+
+  if (isNotificationDryRunMode()) {
+    return {
+      success: true,
+      simulated: true,
+      status: "Simulated",
+      messageId: `sim_email_preview_${Date.now()}`,
+      method: "preview_dry_run",
+    };
+  }
+
   const adminEmails = [
     ...(payload.cc ? String(payload.cc).split(",").map((s) => s.trim()) : []),
     process.env.GMAIL_SENDER_EMAIL || process.env.GMAIL_USER_EMAIL || "nani@tejasc.in",
@@ -3424,21 +3563,21 @@ async function executeServerPoEmailSend(
       const cleanPort = parseInt(process.env.SMTP_PORT || "465", 10);
       const transporter = cleanHost.includes("gmail")
         ? nodemailer.createTransport({
-            service: "gmail",
-            auth: { user: smtpUser, pass: smtpPass },
-            connectionTimeout: 6000,
-            greetingTimeout: 6000,
-            socketTimeout: 8000,
-          })
+          service: "gmail",
+          auth: { user: smtpUser, pass: smtpPass },
+          connectionTimeout: 6000,
+          greetingTimeout: 6000,
+          socketTimeout: 8000,
+        })
         : nodemailer.createTransport({
-            host: cleanHost,
-            port: cleanPort,
-            secure: cleanPort === 465,
-            auth: { user: smtpUser, pass: smtpPass },
-            connectionTimeout: 6000,
-            greetingTimeout: 6000,
-            socketTimeout: 8000,
-          });
+          host: cleanHost,
+          port: cleanPort,
+          secure: cleanPort === 465,
+          auth: { user: smtpUser, pass: smtpPass },
+          connectionTimeout: 6000,
+          greetingTimeout: 6000,
+          socketTimeout: 8000,
+        });
 
       const attachments: any[] = [];
       if (finalHtml.includes("cid:company-logo") || finalHtml.includes("cid:logo")) {
@@ -3501,6 +3640,28 @@ async function executeServerWhatsAppSend(
     };
   }
 
+  const previewPhoneCheck = validatePreviewRecipient("whatsapp", phoneCheck.digits);
+  if (!previewPhoneCheck.allowed) {
+    return {
+      success: false,
+      status: "Failed",
+      errorCode: previewPhoneCheck.code || "PREVIEW_REAL_RECIPIENT_BLOCKED",
+      errorMessage: previewPhoneCheck.reason || "Real customer phone number blocked in Preview.",
+      retryable: false,
+      uncertain: false,
+    };
+  }
+
+  if (isNotificationDryRunMode()) {
+    return {
+      success: true,
+      simulated: true,
+      status: "Simulated",
+      messageId: `sim_wamid_preview_${Date.now()}`,
+      formattedPhone: phoneCheck.e164,
+    };
+  }
+
   const metaCreds = getMetaWhatsAppCredentials();
   const activePhoneId = metaCreds.phoneId || process.env.META_WHATSAPP_PHONE_NUMBER_ID || "";
   const activeToken = metaCreds.token || process.env.META_WHATSAPP_TOKEN || "";
@@ -3508,7 +3669,7 @@ async function executeServerWhatsAppSend(
     payload.templateName ||
     metaCreds.templateName ||
     (process.env.META_WHATSAPP_TEMPLATE_NAME &&
-    process.env.META_WHATSAPP_TEMPLATE_NAME !== "order_placed_notification"
+      process.env.META_WHATSAPP_TEMPLATE_NAME !== "order_placed_notification"
       ? process.env.META_WHATSAPP_TEMPLATE_NAME
       : "") ||
     "order_notify";

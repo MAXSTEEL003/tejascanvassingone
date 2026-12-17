@@ -12,6 +12,7 @@ import { doc, deleteDoc, collection, getDocs, getDocsFromServer, onSnapshot } fr
 import SearchableSelect from '../components/SearchableSelect';
 import { generateSupplierPOEmailHtml, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
 import { dispatchOrderPlacedWhatsApp, sanitizeBrandName } from '../lib/whatsapp';
+import { isPreviewEnvironment } from '../utils/previewIsolation';
 import { triggerDurableOrderNotifications } from '../services/durableNotificationClient';
 import {
   invalidateOperationalOrdersCache,
@@ -2403,7 +2404,7 @@ export default function OrdersDashboard() {
       };
     });
 
-    if (adminTargetPhone && enrichedSelected.length > 0) {
+    if (!isPreviewEnvironment() && adminTargetPhone && enrichedSelected.length > 0) {
       const lead = enrichedSelected[0];
       const leadBrand = sanitizeBrandName(lead.product || lead.brand);
       const leadQty = parseFloat(String(lead.qty || ''));
@@ -2431,8 +2432,14 @@ export default function OrdersDashboard() {
       authToken: validAuthToken || undefined,
     }).then(async (durableRes) => {
       const emailOutcome = durableRes.emailResult;
-      const finalEmailStatus: 'Sent' | 'Failed' | 'Pending' =
-        emailOutcome?.status === 'Sent' ? 'Sent' : (emailOutcome ? 'Failed' : 'Pending');
+      const finalEmailStatus: 'Sent' | 'Simulated' | 'Failed' | 'Pending' =
+        emailOutcome?.status === 'Simulated'
+          ? 'Simulated'
+          : emailOutcome?.status === 'Sent'
+          ? 'Sent'
+          : emailOutcome
+          ? 'Failed'
+          : 'Pending';
       const finalEmailError =
         finalEmailStatus === 'Failed'
           ? (emailOutcome?.error || durableRes.error || 'Email dispatch failed.')
@@ -2454,6 +2461,15 @@ export default function OrdersDashboard() {
             whatsappStatus: 'Failed',
             whatsappSent: false,
             whatsappError: fallbackErr,
+          };
+        }
+        if (waMatch.status === 'Simulated') {
+          return {
+            ...sub,
+            whatsappStatus: 'Simulated',
+            whatsappSent: false,
+            whatsappMessageId: waMatch.messageId || undefined,
+            whatsappError: undefined,
           };
         }
         const ok = waMatch.status === 'Accepted' || waMatch.status === 'Sent' || waMatch.status === 'Delivered' || waMatch.status === 'Read';
@@ -2492,21 +2508,31 @@ export default function OrdersDashboard() {
           currentDoc
         );
 
+        const isWaDryRun = durableRes.whatsappResults.length > 0 && durableRes.whatsappResults.every((w) => w.status === 'Simulated');
         const emailGuard = applyEmailFailureGuard(currentDoc, finalEmailError || 'Email dispatch failed');
-        const poSent = finalEmailStatus === 'Sent' ? true : (emailGuard.shouldAbort ? true : false);
-        const poStatus = finalEmailStatus === 'Sent' ? 'Sent' : (emailGuard.shouldAbort ? 'Sent' : 'Failed');
-        const poErr = finalEmailStatus === 'Sent' ? null : (emailGuard.shouldAbort ? null : (finalEmailError || null));
+        const poSent = finalEmailStatus === 'Sent' ? true : (finalEmailStatus === 'Simulated' ? false : (emailGuard.shouldAbort ? true : false));
+        const poStatus =
+          finalEmailStatus === 'Simulated'
+            ? 'Simulated'
+            : finalEmailStatus === 'Sent'
+            ? 'Sent'
+            : emailGuard.shouldAbort
+            ? 'Sent'
+            : 'Failed';
+        const poErr = finalEmailStatus === 'Sent' || finalEmailStatus === 'Simulated' ? null : (emailGuard.shouldAbort ? null : (finalEmailError || null));
 
         notificationUpdate = {
           purchaseOrderSent: poSent,
           purchaseOrderSentAt: poSent ? (currentDoc?.purchaseOrderSentAt || new Date().toISOString()) : undefined,
           poEmailStatus: poStatus,
+          poEmailDryRun: finalEmailStatus === 'Simulated',
           poEmailError: poErr,
           smtpMessageId: emailMessageId || currentDoc?.smtpMessageId,
-          whatsappSent: overallWaStatus === 'Accepted' || overallWaStatus === 'Delivered',
+          whatsappSent: isWaDryRun ? false : (overallWaStatus === 'Accepted' || overallWaStatus === 'Delivered'),
           whatsappSentAt: (overallWaStatus === 'Accepted' || overallWaStatus === 'Delivered') ? (currentDoc?.whatsappSentAt || new Date().toISOString()) : undefined,
-          whatsappStatus: overallWaStatus,
-          whatsappError: overallWaError,
+          whatsappStatus: isWaDryRun ? 'Simulated' : overallWaStatus,
+          whatsappDryRun: isWaDryRun,
+          whatsappError: isWaDryRun ? null : overallWaError,
           originalOrders: mergedSubOrders
         };
 

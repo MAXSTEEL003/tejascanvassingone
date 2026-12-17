@@ -178,6 +178,17 @@ function getNotificationEventMeta(log: DurableNotificationLogItem): {
       channelLabel,
     };
   }
+  if (ev === 'EMAIL_SIMULATED' || ev === 'WHATSAPP_SIMULATED' || status === 'simulated') {
+    return {
+      title:
+        log.channel === 'email'
+          ? 'PO Email Simulated (Dry-Run)'
+          : 'WhatsApp Simulated (Dry-Run)',
+      badgeClass:
+        'bg-violet-500/15 text-violet-800 dark:text-violet-300 border-violet-500/30',
+      channelLabel,
+    };
+  }
   if (ev === 'EMAIL_SENT' || status === 'sent') {
     return {
       title: 'PO Email Accepted by Gmail',

@@ -2,9 +2,27 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 import {defineConfig} from 'vite';
+import {isPreviewEnvironment, resolvePreviewFirebaseConfigFromEnv} from './src/utils/previewIsolation';
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  define: {
+    'import.meta.env.VERCEL_ENV': JSON.stringify(process.env.VERCEL_ENV || ''),
+    'import.meta.env.FORCE_PREVIEW_ISOLATION': JSON.stringify(process.env.FORCE_PREVIEW_ISOLATION || ''),
+  },
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      name: 'preview-isolation-build-guard',
+      configResolved() {
+        if (isPreviewEnvironment(process.env)) {
+          // Fails the Vercel Preview build immediately if staging Firebase env vars are missing
+          // or point to Production ("tejascanavssingstore").
+          resolvePreviewFirebaseConfigFromEnv(process.env);
+        }
+      },
+    },
+  ],
   resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

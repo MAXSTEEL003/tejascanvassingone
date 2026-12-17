@@ -1,30 +1,29 @@
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import {
+  PRODUCTION_FIREBASE_API_KEY,
+  PRODUCTION_FIREBASE_AUTH_DOMAIN,
+  PRODUCTION_FIREBASE_PROJECT_ID,
+  isPreviewEnvironment,
+  resolvePreviewFirebaseConfigFromEnv,
+  validateStagingFirebaseConfigForPreview,
+  type FirebaseClientOrServerConfig,
+} from "../src/utils/previewIsolation.js";
 
-export interface FirebaseAppletConfig {
-  projectId: string;
-  appId: string;
-  apiKey: string;
-  authDomain: string;
-  firestoreDatabaseId?: string;
-  storageBucket?: string;
-  messagingSenderId?: string;
-  measurementId?: string;
-  [key: string]: any;
-}
+export type FirebaseAppletConfig = FirebaseClientOrServerConfig;
 
-export const EXPECTED_FIREBASE_PROJECT_ID = "tejascanavssingstore";
+export const EXPECTED_FIREBASE_PROJECT_ID = PRODUCTION_FIREBASE_PROJECT_ID;
 
 /**
  * Verified non-sensitive public client web configuration for tejascanavssingstore.
  * Client configuration contains standard web application credentials, never service account private keys.
  */
 export const DEFAULT_CONFIG: Readonly<FirebaseAppletConfig> = Object.freeze({
-  projectId: "tejascanavssingstore",
+  projectId: PRODUCTION_FIREBASE_PROJECT_ID,
   appId: "1:1063501578322:web:03bec37f537e6303ad9f8b",
-  apiKey: "AIzaSyCrSNFnMxwSFIMQamZaNmwy1yWVqBU42l4",
-  authDomain: "tejascanavssingstore.firebaseapp.com",
+  apiKey: PRODUCTION_FIREBASE_API_KEY,
+  authDomain: PRODUCTION_FIREBASE_AUTH_DOMAIN,
   firestoreDatabaseId: "(default)",
   storageBucket: "tejascanavssingstore.firebasestorage.app",
   messagingSenderId: "1063501578322",
@@ -61,7 +60,19 @@ export function validateFirebaseConfig(
   return config;
 }
 
-function loadFirebaseConfig(): FirebaseAppletConfig {
+export function resolveBackendFirebaseConfig(
+  env: Record<string, any> = process.env
+): FirebaseAppletConfig {
+  if (isPreviewEnvironment(env)) {
+    // Preview strictly refuses firebase-applet-config.json and DEFAULT_CONFIG ("tejascanavssingstore").
+    return resolvePreviewFirebaseConfigFromEnv(env);
+  }
+  return validateStagingOrProdConfigFromDisk(env);
+}
+
+let previewInitError: string | null = null;
+
+function validateStagingOrProdConfigFromDisk(_env?: Record<string, any>): FirebaseAppletConfig {
   let loadedConfig: FirebaseAppletConfig | null = null;
   let configSource = "DEFAULT_CONFIG";
 
@@ -105,6 +116,64 @@ function loadFirebaseConfig(): FirebaseAppletConfig {
   }
 
   return loadedConfig;
+}
+
+function loadFirebaseConfig(): FirebaseAppletConfig {
+  if (isPreviewEnvironment(process.env)) {
+    try {
+      previewInitError = null;
+      const cfg = resolvePreviewFirebaseConfigFromEnv(process.env);
+      return validateStagingFirebaseConfigForPreview(cfg, "Vercel Preview backend");
+    } catch (err: any) {
+      previewInitError = err?.message || "[Preview Isolation Error] Preview staging Firebase configuration is missing or invalid.";
+      console.error(previewInitError);
+      // Fail-closed sentinel: NEVER returns tejascanavssingstore in Preview!
+      return {
+        projectId: "",
+        appId: "",
+        apiKey: "",
+        authDomain: "",
+        firestoreDatabaseId: "(default)",
+      };
+    }
+  }
+
+  return validateStagingOrProdConfigFromDisk(process.env);
+}
+
+export function getBackendPreviewIsolationStatus(
+  env: Record<string, any> = process.env
+): {
+  isPreview: boolean;
+  valid: boolean;
+  projectId: string;
+  error: string | null;
+} {
+  const isPreview = isPreviewEnvironment(env);
+  if (!isPreview) {
+    return {
+      isPreview: false,
+      valid: true,
+      projectId: firebaseConfig.projectId || EXPECTED_FIREBASE_PROJECT_ID,
+      error: null,
+    };
+  }
+  try {
+    const resolved = resolvePreviewFirebaseConfigFromEnv(env);
+    return {
+      isPreview: true,
+      valid: true,
+      projectId: resolved.projectId,
+      error: null,
+    };
+  } catch (err: any) {
+    return {
+      isPreview: true,
+      valid: false,
+      projectId: "",
+      error: err?.message || previewInitError || "Preview staging Firebase config invalid.",
+    };
+  }
 }
 
 export const firebaseConfig: FirebaseAppletConfig = loadFirebaseConfig();
