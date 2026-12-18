@@ -4,7 +4,8 @@ import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR, getRegisteredSuppliers, getPrimaryRegisteredSupplier, sanitizeSupplierName, removeDeletedPlacedOrderId } from '../lib/utils';
 import { useNavigate } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
-import { getCollectionDocs, seedCollectionCache, setCollectionDoc, deleteCollectionDoc, createLedgerEntriesForOrder, db, runPlacedOrderTransaction } from '../lib/firebase';
+import { auth, getCollectionDocs, seedCollectionCache, setCollectionDoc, deleteCollectionDoc, createLedgerEntriesForOrder, db, runPlacedOrderTransaction, waitForAuthenticatedFirebaseUser, classifyFirestoreError } from '../lib/firebase';
+import { onAuthStateChanged } from 'firebase/auth';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard } from '../utils/orderNotificationMerge';
 import { ensureOrderHasPermanentSubOrderIds } from '../utils/poLedgerLinkage';
 import { doc, deleteDoc, collection, onSnapshot, query, where } from 'firebase/firestore';
@@ -21,7 +22,7 @@ import {
   getValidDeduplicatedPlacedOrders,
   reconcilePlacedOrdersWithCloud
 } from '../utils/orderOperations';
-import { getAuthToken, getAuthUser, getValidAuthToken } from '../lib/auth';
+import { getAuthToken, getAuthUser, getValidAuthToken, performSecureLogout } from '../lib/auth';
 import merchantsDirectory from '../data/merchants_directory.json';
 import {
   formatLegacyDashDateIST,
@@ -668,6 +669,7 @@ export default function OrdersDashboard() {
   });
   const [availableSuppliers, setAvailableSuppliers] = useState<{ id: string; name: string }[]>(DEFAULT_SUPPLIERS);
   const [availableBuyers, setAvailableBuyers] = useState<{ id: string; name: string }[]>(DEFAULT_BUYERS);
+  const [realtimeSyncNotice, setRealtimeSyncNotice] = useState<{ kind: 'auth' | 'blocked'; message: string } | null>(null);
 
   // Load registered stakeholders (Suppliers and Buyers) using SWR cache instead of forceFresh
   useEffect(() => {
@@ -728,7 +730,10 @@ export default function OrdersDashboard() {
         }
         if (buyMap.size > 0) setAvailableBuyers(Array.from(buyMap.values()));
 
-        // 2. Fetch cloud stakeholders via SWR cache (never forceFresh=true on Dashboard mount)
+        // 2. Fetch cloud stakeholders via SWR cache ONLY after Firebase Auth session is verified
+        const fbAuth = await waitForAuthenticatedFirebaseUser();
+        if (!active || !fbAuth.authenticated) return;
+
         const cloudDocs = await getCollectionDocs('stakeholders', forceRefresh).catch(() => []);
         if (!active || !cloudDocs || cloudDocs.length === 0) return;
 
@@ -1153,172 +1158,223 @@ export default function OrdersDashboard() {
       purgePlacedOrdersFromLocal(allPlacedIds);
     };
 
-    try {
-      // 1. Single authoritative real-time listener for placed_orders (no duplicate getDocsFromServer download).
-      // Server snapshots also seed the shared in-memory collectionCache so navigating to PlacedOrders/Ledger is 0ms.
-      const placedMountStart = perfStart();
-      perfRecordFirestoreOp({ collection: 'placed_orders', op: 'onSnapshot', outcome: 'listener', docCount: 0, durationMs: 0, forceFresh: false });
-      unsubPlaced = onSnapshot(collection(db, 'placed_orders'), (placedSnap) => {
-        if (!isMounted) return;
-        const fromCache = Boolean(placedSnap.metadata?.fromCache);
-        if (fromCache && hasServerSnapshot) return;
-        if (!fromCache) {
-          hasServerSnapshot = true;
-          perfMark('dashboard:data_ready');
-        }
+    const detachListeners = () => {
+      if (unsubProc) {
+        unsubProc();
+        unsubProc = null;
+      }
+      if (unsubPlaced) {
+        unsubPlaced();
+        unsubPlaced = null;
+      }
+      if (unsubLedgers) {
+        unsubLedgers();
+        unsubLedgers = null;
+      }
+    };
 
-        const cloudPlaced: any[] = [];
-        placedSnap.forEach(d => cloudPlaced.push({ id: d.id, ...d.data() }));
-        if (!fromCache) {
-          seedCollectionCache('placed_orders', cloudPlaced);
-        }
-        perfRecordFirestoreOp({
-          collection: 'placed_orders',
-          op: 'onSnapshotUpdate',
-          outcome: fromCache ? 'hit_local' : 'listener',
-          docCount: cloudPlaced.length,
-          durationMs: perfEnd('dashboard:placed_snapshot', placedMountStart, { docCount: cloudPlaced.length }),
-          forceFresh: false,
+    const handleSnapshotError = (label: string, err: any) => {
+      const classified = classifyFirestoreError(err);
+      if (classified.kind === 'permission_denied') {
+        setRealtimeSyncNotice({
+          kind: 'auth',
+          message: `Firebase authorization required for ${label}. Sign in again with an authorized Google Admin or Backend Custom Token session.`,
         });
-        applyPlacedSnapshot(cloudPlaced, !fromCache);
-      }, (err) => {
-        console.warn('Placed orders snapshot notice in OrdersDashboard:', err?.message || err);
-      });
+      } else if (classified.kind === 'blocked_or_unavailable') {
+        setRealtimeSyncNotice({
+          kind: 'blocked',
+          message: classified.message,
+        });
+      }
+      console.warn(`${label} snapshot notice in OrdersDashboard:`, err?.message || err);
+    };
 
-      // 1B. Single authoritative real-time listener for Ledgers (Primary Ordered QTL source, seeds shared cache)
-      let hasLedgerServerSnapshot = false;
-      const applyLedgersSnapshot = (cloudLedgers: any[], persistLocal: boolean) => {
-        if (!isMounted) return;
-        cloudLedgersRef.current = cloudLedgers;
-        let localLedgers: any[] = [];
-        try {
-          const rawL = localStorage.getItem('ledgers');
-          localLedgers = rawL ? JSON.parse(rawL) : [];
-          if (!Array.isArray(localLedgers)) localLedgers = [];
-        } catch { }
-        const cloudIds = new Set(
-          cloudLedgers.map((l: any) => String(l?.id || '').replace(/^#/, '').toLowerCase()).filter(Boolean)
-        );
-        const unsynced = localLedgers.filter((l: any) => {
-          const k = String(l?.id || '').replace(/^#/, '').toLowerCase();
-          return l && (!k || !cloudIds.has(k)) && (l._unsynced === true || l.pendingSync === true);
-        });
-        const merged = cloudLedgers.length > 0 ? [...cloudLedgers, ...unsynced] : localLedgers;
-        setLedgersList(merged);
-        if (persistLocal && cloudLedgers.length > 0) {
+    const attachListeners = () => {
+      if (!isMounted || unsubPlaced || unsubLedgers || unsubProc) return;
+      try {
+        // 1. Single authoritative real-time listener for placed_orders (no duplicate getDocsFromServer download).
+        // Server snapshots also seed the shared in-memory collectionCache so navigating to PlacedOrders/Ledger is 0ms.
+        const placedMountStart = perfStart();
+        perfRecordFirestoreOp({ collection: 'placed_orders', op: 'onSnapshot', outcome: 'listener', docCount: 0, durationMs: 0, forceFresh: false });
+        unsubPlaced = onSnapshot(collection(db, 'placed_orders'), (placedSnap) => {
+          if (!isMounted) return;
+          setRealtimeSyncNotice((prev) => (prev?.kind === 'auth' ? null : prev));
+          const fromCache = Boolean(placedSnap.metadata?.fromCache);
+          if (fromCache && hasServerSnapshot) return;
+          if (!fromCache) {
+            hasServerSnapshot = true;
+            perfMark('dashboard:data_ready');
+          }
+
+          const cloudPlaced: any[] = [];
+          placedSnap.forEach(d => cloudPlaced.push({ id: d.id, ...d.data() }));
+          if (!fromCache) {
+            seedCollectionCache('placed_orders', cloudPlaced);
+          }
+          perfRecordFirestoreOp({
+            collection: 'placed_orders',
+            op: 'onSnapshotUpdate',
+            outcome: fromCache ? 'hit_local' : 'listener',
+            docCount: cloudPlaced.length,
+            durationMs: perfEnd('dashboard:placed_snapshot', placedMountStart, { docCount: cloudPlaced.length }),
+            forceFresh: false,
+          });
+          applyPlacedSnapshot(cloudPlaced, !fromCache);
+        }, (err) => handleSnapshotError('placed_orders', err));
+
+        // 1B. Single authoritative real-time listener for Ledgers (Primary Ordered QTL source, seeds shared cache)
+        let hasLedgerServerSnapshot = false;
+        const applyLedgersSnapshot = (cloudLedgers: any[], persistLocal: boolean) => {
+          if (!isMounted) return;
+          cloudLedgersRef.current = cloudLedgers;
+          let localLedgers: any[] = [];
           try {
-            localStorage.setItem('ledgers', JSON.stringify(merged));
+            const rawL = localStorage.getItem('ledgers');
+            localLedgers = rawL ? JSON.parse(rawL) : [];
+            if (!Array.isArray(localLedgers)) localLedgers = [];
           } catch { }
-        }
-      };
-
-      const ledgersMountStart = perfStart();
-      perfRecordFirestoreOp({ collection: 'ledgers', op: 'onSnapshot', outcome: 'listener', docCount: 0, durationMs: 0, forceFresh: false });
-      unsubLedgers = onSnapshot(collection(db, 'ledgers'), (snap) => {
-        if (!isMounted) return;
-        const fromCache = Boolean(snap.metadata?.fromCache);
-        if (fromCache && hasLedgerServerSnapshot) return;
-        if (!fromCache) hasLedgerServerSnapshot = true;
-        const rows: any[] = [];
-        snap.forEach(d => rows.push({ id: d.id, ...d.data() }));
-        if (!fromCache) {
-          seedCollectionCache('ledgers', rows);
-        }
-        perfRecordFirestoreOp({
-          collection: 'ledgers',
-          op: 'onSnapshotUpdate',
-          outcome: fromCache ? 'hit_local' : 'listener',
-          docCount: rows.length,
-          durationMs: perfEnd('dashboard:ledgers_snapshot', ledgersMountStart, { docCount: rows.length }),
-          forceFresh: false,
-        });
-        applyLedgersSnapshot(rows, !fromCache);
-      }, (err) => {
-        console.warn('Ledgers snapshot notice in OrdersDashboard:', err?.message || err);
-      });
-
-      // 2. Server-side filtered listener for active procurement_requests ONLY
-      // (avoids downloading historical Completed/Rejected/Archived documents on every login)
-      const activeProcurementQuery = query(
-        collection(db, 'procurement_requests'),
-        where('status', 'in', ['Pending', 'Pending Approval', 'Approved', 'Accepted', 'Awaiting Grouping'])
-      );
-      unsubProc = onSnapshot(activeProcurementQuery, (snapshot) => {
-        if (!isMounted) return;
-        const deletedSet = getDeletedProcurementIds();
-        const cloudOrdersMap = new Map<string, any>();
-
-        snapshot.forEach((doc) => {
-          const data = doc.data();
-          if (
-            data &&
-            data.status !== 'Rejected' &&
-            data.status !== 'Completed' &&
-            data.status !== 'Archived' &&
-            (!data.isArchived || data.status === 'Approved' || data.status === 'Accepted' || data.status === 'Awaiting Grouping') &&
-            !String(doc.id).startsWith('#ORD-99') &&
-            !String(doc.id).startsWith('TC-0000')
-          ) {
-            const rawObj = normalizeOrder({ id: doc.id, ...data });
-            const normKey = String(rawObj.id || doc.id).trim().toLowerCase().replace(/^#/, '');
-            const isUnplacedPending = data.status === 'Pending Approval' || data.status === 'Awaiting Grouping';
-            if (!deletedSet.has(normKey) && (!latestPlacedIds.has(normKey) || isUnplacedPending) && !cloudOrdersMap.has(normKey)) {
-              cloudOrdersMap.set(normKey, rawObj);
-            }
+          const cloudIds = new Set(
+            cloudLedgers.map((l: any) => String(l?.id || '').replace(/^#/, '').toLowerCase()).filter(Boolean)
+          );
+          const unsynced = localLedgers.filter((l: any) => {
+            const k = String(l?.id || '').replace(/^#/, '').toLowerCase();
+            return l && (!k || !cloudIds.has(k)) && (l._unsynced === true || l.pendingSync === true);
+          });
+          const merged = cloudLedgers.length > 0 ? [...cloudLedgers, ...unsynced] : localLedgers;
+          setLedgersList(merged);
+          if (persistLocal && cloudLedgers.length > 0) {
+            try {
+              localStorage.setItem('ledgers', JSON.stringify(merged));
+            } catch { }
           }
-        });
+        };
 
-        // Read local storage orders as well to merge
-        let localSaved: any[] = [];
-        try {
-          localSaved = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
-        } catch { }
-
-        if (localSaved.length > 0) {
-          localStorage.removeItem('cleared_procurement_requests');
-        }
-
-        // Merge cloud and local
-        const mergedMap = new Map<string, any>();
-        // Add cloud orders
-        cloudOrdersMap.forEach((ord, key) => mergedMap.set(key, ord));
-
-        // Add local orders ONLY if they are not placed and not deleted and were created locally as draft
-        localSaved.forEach((raw: any) => {
-          if (!raw || !raw.id) return;
-          const normKey = String(raw.id).trim().toLowerCase().replace(/^#/, '');
-          if (deletedSet.has(normKey) || latestPlacedIds.has(normKey)) return;
-          if (
-            raw.status === 'Rejected' ||
-            raw.status === 'Completed' ||
-            raw.status === 'Archived' ||
-            (raw.isArchived && raw.status !== 'Approved' && raw.status !== 'Accepted' && raw.status !== 'Awaiting Grouping')
-          ) return;
-          if (String(raw.id).startsWith('#ORD-99') || String(raw.id).startsWith('TC-0000')) return;
-
-          // Only keep local orders if they are unsynced offline drafts or pending orders, do not resurrect orders deleted/placed from other devices
-          if (!mergedMap.has(normKey)) {
-            if (raw.isManual || raw.orderType === 'manual' || raw._isLocalDraft || raw.status === 'Pending Approval') {
-              mergedMap.set(normKey, normalizeOrder(raw));
-            }
+        const ledgersMountStart = perfStart();
+        perfRecordFirestoreOp({ collection: 'ledgers', op: 'onSnapshot', outcome: 'listener', docCount: 0, durationMs: 0, forceFresh: false });
+        unsubLedgers = onSnapshot(collection(db, 'ledgers'), (snap) => {
+          if (!isMounted) return;
+          const fromCache = Boolean(snap.metadata?.fromCache);
+          if (fromCache && hasLedgerServerSnapshot) return;
+          if (!fromCache) hasLedgerServerSnapshot = true;
+          const rows: any[] = [];
+          snap.forEach(d => rows.push({ id: d.id, ...d.data() }));
+          if (!fromCache) {
+            seedCollectionCache('ledgers', rows);
           }
-        });
+          perfRecordFirestoreOp({
+            collection: 'ledgers',
+            op: 'onSnapshotUpdate',
+            outcome: fromCache ? 'hit_local' : 'listener',
+            docCount: rows.length,
+            durationMs: perfEnd('dashboard:ledgers_snapshot', ledgersMountStart, { docCount: rows.length }),
+            forceFresh: false,
+          });
+          applyLedgersSnapshot(rows, !fromCache);
+        }, (err) => handleSnapshotError('ledgers', err));
 
-        const mergedList = Array.from(mergedMap.values());
-        setCurrentOrders(mergedList);
-        localStorage.setItem('procurement_requests', JSON.stringify(mergedList));
-      }, (err) => {
-        console.warn('Procurement requests snapshot notice in OrdersDashboard:', err?.message || err);
+        // 2. Server-side filtered listener for active procurement_requests ONLY
+        // (avoids downloading historical Completed/Rejected/Archived documents on every login)
+        const activeProcurementQuery = query(
+          collection(db, 'procurement_requests'),
+          where('status', 'in', ['Pending', 'Pending Approval', 'Approved', 'Accepted', 'Awaiting Grouping'])
+        );
+        unsubProc = onSnapshot(activeProcurementQuery, (snapshot) => {
+          if (!isMounted) return;
+          const deletedSet = getDeletedProcurementIds();
+          const cloudOrdersMap = new Map<string, any>();
+
+          snapshot.forEach((doc) => {
+            const data = doc.data();
+            if (
+              data &&
+              data.status !== 'Rejected' &&
+              data.status !== 'Completed' &&
+              data.status !== 'Archived' &&
+              (!data.isArchived || data.status === 'Approved' || data.status === 'Accepted' || data.status === 'Awaiting Grouping') &&
+              !String(doc.id).startsWith('#ORD-99') &&
+              !String(doc.id).startsWith('TC-0000')
+            ) {
+              const rawObj = normalizeOrder({ id: doc.id, ...data });
+              const normKey = String(rawObj.id || doc.id).trim().toLowerCase().replace(/^#/, '');
+              const isUnplacedPending = data.status === 'Pending Approval' || data.status === 'Awaiting Grouping';
+              if (!deletedSet.has(normKey) && (!latestPlacedIds.has(normKey) || isUnplacedPending) && !cloudOrdersMap.has(normKey)) {
+                cloudOrdersMap.set(normKey, rawObj);
+              }
+            }
+          });
+
+          // Read local storage orders as well to merge
+          let localSaved: any[] = [];
+          try {
+            localSaved = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
+          } catch { }
+
+          if (localSaved.length > 0) {
+            localStorage.removeItem('cleared_procurement_requests');
+          }
+
+          // Merge cloud and local
+          const mergedMap = new Map<string, any>();
+          // Add cloud orders
+          cloudOrdersMap.forEach((ord, key) => mergedMap.set(key, ord));
+
+          // Add local orders ONLY if they are not placed and not deleted and were created locally as draft
+          localSaved.forEach((raw: any) => {
+            if (!raw || !raw.id) return;
+            const normKey = String(raw.id).trim().toLowerCase().replace(/^#/, '');
+            if (deletedSet.has(normKey) || latestPlacedIds.has(normKey)) return;
+            if (
+              raw.status === 'Rejected' ||
+              raw.status === 'Completed' ||
+              raw.status === 'Archived' ||
+              (raw.isArchived && raw.status !== 'Approved' && raw.status !== 'Accepted' && raw.status !== 'Awaiting Grouping')
+            ) return;
+            if (String(raw.id).startsWith('#ORD-99') || String(raw.id).startsWith('TC-0000')) return;
+
+            // Only keep local orders if they are unsynced offline drafts or pending orders, do not resurrect orders deleted/placed from other devices
+            if (!mergedMap.has(normKey)) {
+              if (raw.isManual || raw.orderType === 'manual' || raw._isLocalDraft || raw.status === 'Pending Approval') {
+                mergedMap.set(normKey, normalizeOrder(raw));
+              }
+            }
+          });
+
+          const mergedList = Array.from(mergedMap.values());
+          setCurrentOrders(mergedList);
+          localStorage.setItem('procurement_requests', JSON.stringify(mergedList));
+        }, (err) => handleSnapshotError('procurement_requests', err));
+      } catch (err) {
+        console.warn('Real-time subscription setup notice:', err);
+      }
+    };
+
+    let unsubAuthState: (() => void) | null = null;
+    (async () => {
+      const fbAuth = await waitForAuthenticatedFirebaseUser();
+      if (!isMounted) return;
+      if (fbAuth.authenticated) {
+        attachListeners();
+      } else if (fbAuth.expiredOrMissingFirebaseAuth) {
+        setRealtimeSyncNotice({
+          kind: 'auth',
+          message: 'Firebase session is missing or expired. Please sign in again to load live Firestore orders & ledgers.',
+        });
+      }
+      unsubAuthState = onAuthStateChanged(auth, (fbUser) => {
+        if (!isMounted) return;
+        if (fbUser) {
+          setRealtimeSyncNotice((prev) => (prev?.kind === 'auth' ? null : prev));
+          attachListeners();
+        } else {
+          detachListeners();
+        }
       });
-    } catch (err) {
-      console.warn('Real-time subscription setup notice:', err);
-    }
+    })();
 
     return () => {
       isMounted = false;
-      if (unsubProc) unsubProc();
-      if (unsubPlaced) unsubPlaced();
-      if (unsubLedgers) unsubLedgers();
+      if (unsubAuthState) unsubAuthState();
+      detachListeners();
     };
   }, []);
 
@@ -2674,6 +2730,34 @@ export default function OrdersDashboard() {
           </div>
         </div>
       </div>
+
+      {realtimeSyncNotice && (
+        <div
+          className={cn(
+            "p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3",
+            realtimeSyncNotice.kind === 'auth'
+              ? "bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-300"
+              : "bg-sky-500/10 border-sky-500/30 text-sky-800 dark:text-sky-300"
+          )}
+        >
+          <div className="flex items-center gap-2.5 text-xs font-semibold">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{realtimeSyncNotice.message}</span>
+          </div>
+          {realtimeSyncNotice.kind === 'auth' && (
+            <button
+              type="button"
+              onClick={async () => {
+                await performSecureLogout();
+                navigate('/admintejas1679', { replace: true });
+              }}
+              className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold uppercase tracking-wider cursor-pointer"
+            >
+              Sign In Again
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Hero Stats */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 items-start">

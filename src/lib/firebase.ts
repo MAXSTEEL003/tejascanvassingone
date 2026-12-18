@@ -1,11 +1,12 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import { getAuth, connectAuthEmulator } from 'firebase/auth';
 import { getAnalytics, isSupported, Analytics } from 'firebase/analytics';
 import { 
   getFirestore, 
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
+  connectFirestoreEmulator,
   collection,
   getDocs,
   query,
@@ -83,8 +84,61 @@ export const db = firestoreInstance;
 
 export const auth = getAuth(app);
 
+// Connect local Firebase Auth & Firestore Emulators ONLY when explicitly configured in non-production environments
+let isViteProd = false;
+let viteAuthEmulatorHost = '';
+let viteFirestoreEmulatorHost = '';
+try {
+  // Keep literal import.meta.env.* member expressions so Vite statically replaces them in browser builds
+  // @ts-ignore
+  isViteProd = Boolean(import.meta.env.PROD);
+  // @ts-ignore
+  viteAuthEmulatorHost = String(import.meta.env.VITE_FIREBASE_AUTH_EMULATOR_HOST || '').trim();
+  // @ts-ignore
+  viteFirestoreEmulatorHost = String(import.meta.env.VITE_FIRESTORE_EMULATOR_HOST || '').trim();
+} catch {}
+
+const configuredAuthEmulatorHost = String(
+  (!isViteProd && viteAuthEmulatorHost) ||
+  (typeof process !== 'undefined' && process.env?.NODE_ENV !== 'production' && process.env?.VERCEL !== '1'
+    ? (process.env?.VITE_FIREBASE_AUTH_EMULATOR_HOST || process.env?.FIREBASE_AUTH_EMULATOR_HOST || '')
+    : '')
+).trim();
+if (configuredAuthEmulatorHost && !globalScope.__tejas_auth_emulator_connected__) {
+  try {
+    const authUrl = configuredAuthEmulatorHost.startsWith('http')
+      ? configuredAuthEmulatorHost
+      : `http://${configuredAuthEmulatorHost}`;
+    connectAuthEmulator(auth, authUrl, { disableWarnings: true });
+    globalScope.__tejas_auth_emulator_connected__ = true;
+  } catch (e: any) {
+    console.warn('Auth emulator connection notice:', e?.message || e);
+  }
+}
+
+const configuredFirestoreEmulatorHost = String(
+  (!isViteProd && viteFirestoreEmulatorHost) ||
+  (typeof process !== 'undefined' && process.env?.NODE_ENV !== 'production' && process.env?.VERCEL !== '1'
+    ? (process.env?.VITE_FIRESTORE_EMULATOR_HOST || process.env?.FIRESTORE_EMULATOR_HOST || '')
+    : '')
+).trim();
+if (configuredFirestoreEmulatorHost && !globalScope.__tejas_firestore_emulator_connected__) {
+  try {
+    const stripped = configuredFirestoreEmulatorHost.replace(/^https?:\/\//i, '');
+    const lastColon = stripped.lastIndexOf(':');
+    const host = lastColon > 0 ? stripped.slice(0, lastColon) : stripped;
+    const port = lastColon > 0 ? Number(stripped.slice(lastColon + 1)) : 8080;
+    if (host && Number.isFinite(port) && port > 0) {
+      connectFirestoreEmulator(db, host, port);
+      globalScope.__tejas_firestore_emulator_connected__ = true;
+    }
+  } catch (e: any) {
+    console.warn('Firestore emulator connection notice:', e?.message || e);
+  }
+}
+
 export let analytics: Analytics | null = null;
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && !configuredFirestoreEmulatorHost) {
   isSupported().then((supported) => {
     if (supported) {
       analytics = getAnalytics(app);
@@ -92,14 +146,17 @@ if (typeof window !== 'undefined') {
   }).catch(() => {});
 }
 
-// Background connection test (deferred to idle time so it doesn't block initial page load)
+// Background connection test (only runs when signed in as Admin so unauthenticated loads never trigger permission errors)
 async function testConnection() {
   if (typeof window !== 'undefined' && !navigator.onLine) {
     console.warn("Firebase connection status: Browser is currently offline. Will retry once connection is restored.");
     return;
   }
   try {
-    // Non-blocking connectivity probe
+    const fbAuth = await waitForAuthenticatedFirebaseUser(1500);
+    if (!fbAuth.authenticated || fbAuth.role !== 'admin') {
+      return;
+    }
     await getDoc(doc(db, 'test', 'connection'));
     console.log("Firebase connection established successfully.");
   } catch (error: any) {
@@ -107,7 +164,7 @@ async function testConnection() {
     const errCode = error?.code || '';
     if (errMsg.includes('the client is offline') || errCode === 'unavailable' || errMsg.includes('unavailable')) {
       console.warn("Firebase connection: Client is operating in offline/fallback mode until connection is restored.");
-    } else {
+    } else if (errCode !== 'permission-denied') {
       console.log("Firebase connection check completed:", errMsg);
     }
   }
@@ -239,7 +296,10 @@ export async function getSingleDoc(collectionName: string, docId: string): Promi
   }
 
   try {
-    await waitForFirebaseAuthIfSessionPresent();
+    const fbAuth = await waitForAuthenticatedFirebaseUser();
+    if (!PUBLIC_READ_COLLECTIONS.has(collectionName) && !fbAuth.authenticated) {
+      return null;
+    }
     const rawId = String(docId).trim().replace(/^#/, '');
     const docRef = doc(db, collectionName, rawId);
     let snap = await getDoc(docRef);
@@ -502,22 +562,85 @@ function getLocalBackup(collectionName: string): any[] | null {
   return null;
 }
 
-let authStateSettledOnce = false;
+export const PUBLIC_READ_COLLECTIONS = new Set([
+  'product_inventory',
+  'store_config',
+  'broadcast_notifications',
+]);
 
-// Ensure Firebase Auth IndexedDB persistence has initialized before Firestore calls when a signed-in role exists
-async function waitForFirebaseAuthIfSessionPresent(): Promise<void> {
+let missingFirebaseSessionNotifiedForRole: string | null = null;
+
+export interface FirebaseAuthReadinessResult {
+  authenticated: boolean;
+  uid: string | null;
+  role: ReturnType<typeof getCurrentCallerRole>;
+  expiredOrMissingFirebaseAuth: boolean;
+}
+
+export function resetFirebaseSessionNoticeState(): void {
+  missingFirebaseSessionNotifiedForRole = null;
+}
+
+/**
+ * Awaits Firebase Auth persistence hydration and returns whether an authenticated
+ * Firebase user is currently available before protected Firestore reads/listeners start.
+ */
+export async function waitForAuthenticatedFirebaseUser(maxWaitMs = 2500): Promise<FirebaseAuthReadinessResult> {
   try {
-    if (typeof window === 'undefined') return;
-    const callerRole = getCurrentCallerRole();
-    if (!callerRole || auth.currentUser || authStateSettledOnce) return;
-    if (typeof auth.authStateReady === 'function') {
+    if (!auth.currentUser && typeof auth.authStateReady === 'function') {
       await Promise.race([
         auth.authStateReady(),
-        new Promise((resolve) => setTimeout(resolve, 1200))
+        new Promise((resolve) => setTimeout(resolve, maxWaitMs)),
       ]).catch(() => {});
-      authStateSettledOnce = true;
     }
   } catch {}
+
+  const role = getCurrentCallerRole();
+  const uid = auth.currentUser?.uid || null;
+  const authenticated = Boolean(uid);
+  const expiredOrMissingFirebaseAuth = Boolean(!authenticated && role);
+
+  if (expiredOrMissingFirebaseAuth && typeof window !== 'undefined' && missingFirebaseSessionNotifiedForRole !== role) {
+    missingFirebaseSessionNotifiedForRole = role || 'unknown';
+    window.dispatchEvent(new CustomEvent('firebase-session-missing', { detail: { role } }));
+  } else if (authenticated) {
+    missingFirebaseSessionNotifiedForRole = null;
+  }
+
+  return {
+    authenticated,
+    uid,
+    role,
+    expiredOrMissingFirebaseAuth,
+  };
+}
+
+export function classifyFirestoreError(err: any): {
+  kind: 'permission_denied' | 'blocked_or_unavailable' | 'offline' | 'other';
+  message: string;
+} {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || err || '');
+  const lower = msg.toLowerCase();
+
+  if (code === 'permission-denied' || lower.includes('missing or insufficient permissions')) {
+    return { kind: 'permission_denied', message: msg };
+  }
+  if (lower.includes('err_blocked_by_client') || lower.includes('failed to fetch')) {
+    return {
+      kind: 'blocked_or_unavailable',
+      message: 'Firestore real-time channel was blocked by browser privacy shields/extensions (ERR_BLOCKED_BY_CLIENT). Disable Shields/ad-blocker for firestore.googleapis.com if live sync is impacted.',
+    };
+  }
+  if (code === 'unavailable' || lower.includes('client is offline') || lower.includes('transport errored')) {
+    return { kind: 'offline', message: msg };
+  }
+  return { kind: 'other', message: msg };
+}
+
+// Legacy alias kept for internal callers
+async function waitForFirebaseAuthIfSessionPresent(): Promise<void> {
+  await waitForAuthenticatedFirebaseUser(1500);
 }
 
 // Fetch collection docs scoped by caller ownership for Buyers/Merchants so Firestore Rules never reject unscoped scans
@@ -580,7 +703,18 @@ async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[
   const startedAt = perfStart();
   const queryPromise = (async () => {
     try {
-      await waitForFirebaseAuthIfSessionPresent();
+      const fbAuth = await waitForAuthenticatedFirebaseUser();
+      if (!PUBLIC_READ_COLLECTIONS.has(collectionName) && !fbAuth.authenticated) {
+        perfRecordFirestoreOp({
+          collection: collectionName,
+          op: 'getCollectionDocs',
+          outcome: 'skipped',
+          docCount: 0,
+          durationMs: perfEnd(`firestore:${collectionName}`, startedAt, { reason: 'unauthenticated' }),
+          forceFresh: false,
+        });
+        return [];
+      }
       const rawDocs = await getScopedCollectionSnapshots(collectionName);
       const itemsMap = new Map<string, any>();
 
@@ -844,7 +978,10 @@ export async function setCollectionDoc(collectionName: string, docId: string, da
   }
 
   try {
-    await waitForFirebaseAuthIfSessionPresent();
+    const fbAuth = await waitForAuthenticatedFirebaseUser();
+    if (!PUBLIC_READ_COLLECTIONS.has(collectionName) && !fbAuth.authenticated) {
+      return null;
+    }
     const rawId = String(docId).trim().replace(/^#/, '');
     const cleanData = JSON.parse(JSON.stringify(data));
     if (cleanData && typeof cleanData === 'object' && cleanData.id) {

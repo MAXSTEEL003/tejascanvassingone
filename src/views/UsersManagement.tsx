@@ -32,7 +32,8 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import React, { useState, useEffect, useMemo } from 'react';
 import { cn, formatINR } from '../lib/utils';
-import { getCollectionDocs, syncCollection, auth, setCollectionDoc, deleteCollectionDoc, db } from '../lib/firebase';
+import { getCollectionDocs, syncCollection, auth, setCollectionDoc, deleteCollectionDoc, db, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
+import { onAuthStateChanged } from 'firebase/auth';
 import { collection, onSnapshot } from 'firebase/firestore';
 import { manageEmployeeServer } from '../lib/auth';
 import ExcelMerchantImportModal from '../components/ExcelMerchantImportModal';
@@ -709,17 +710,40 @@ export default function UsersManagement() {
       }
     } catch (e) {}
 
-    syncRegisteredCloudStakeholders();
-    loadPipelineInfo();
-
+    let active = true;
     let unsubStakeholders: (() => void) | null = null;
-    try {
-      unsubStakeholders = onSnapshot(collection(db, 'stakeholders'), () => {
+    let unsubAuthState: (() => void) | null = null;
+
+    const attachStakeholdersListener = () => {
+      if (!active || unsubStakeholders || !auth.currentUser) return;
+      try {
+        unsubStakeholders = onSnapshot(collection(db, 'stakeholders'), () => {
+          syncRegisteredCloudStakeholders();
+        }, (err) => console.warn('Real-time stakeholders listener notice:', err?.message || err));
+      } catch (e) {
+        console.warn("Failed to attach stakeholders snapshot in UsersManagement:", e);
+      }
+    };
+
+    (async () => {
+      const fbAuth = await waitForAuthenticatedFirebaseUser();
+      if (!active) return;
+      if (fbAuth.authenticated) {
         syncRegisteredCloudStakeholders();
-      }, (err) => console.warn('Real-time stakeholders listener notice:', err?.message || err));
-    } catch (e) {
-      console.warn("Failed to attach stakeholders snapshot in UsersManagement:", e);
-    }
+        attachStakeholdersListener();
+      }
+      unsubAuthState = onAuthStateChanged(auth, (fbUser) => {
+        if (!active) return;
+        if (fbUser) {
+          syncRegisteredCloudStakeholders();
+          attachStakeholdersListener();
+        } else if (unsubStakeholders) {
+          unsubStakeholders();
+          unsubStakeholders = null;
+        }
+      });
+    })();
+    loadPipelineInfo();
 
     const handleExternalUpdate = () => {
       try {
@@ -741,6 +765,8 @@ export default function UsersManagement() {
     });
 
     return () => {
+      active = false;
+      if (unsubAuthState) unsubAuthState();
       if (unsubStakeholders) unsubStakeholders();
       window.removeEventListener('stakeholders-updated', handleExternalUpdate);
     };

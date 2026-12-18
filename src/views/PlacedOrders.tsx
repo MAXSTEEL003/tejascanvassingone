@@ -48,7 +48,8 @@ import {
   History
 } from 'lucide-react';
 import { cn, formatINR, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds, addDeletedPlacedOrderIds, removeDeletedPlacedOrderId, addDeletedProcurementIds, resolveBuyerProfile as resolveActiveBuyerProfile } from '../lib/utils';
-import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, markLedgerEntriesAsArrived, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, removeArrivalEntryForSubOrder, db, runPlacedOrderTransaction, seedCollectionCache } from '../lib/firebase';
+import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, markLedgerEntriesAsArrived, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, removeArrivalEntryForSubOrder, db, runPlacedOrderTransaction, seedCollectionCache, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
+import { onAuthStateChanged } from 'firebase/auth';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard, applyWhatsAppFailureGuard } from '../utils/orderNotificationMerge';
 import {
   applySubOrderArrivalUpdate,
@@ -2274,55 +2275,87 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
       }, 250);
     };
 
-    try {
-      const uid = auth.currentUser?.uid;
-      // Buyers never listen directly on placed_orders (multi-buyer docs blocked by Firestore rules);
-      // their procurement_requests updates re-trigger loadOrders() -> /api/buyer/my-orders.
-      const placedTarget = isMerchant
-        ? null
-        : collection(db, 'placed_orders');
-      const procTarget = isMerchant
-        ? (uid ? query(collection(db, 'procurement_requests'), where('buyerId', '==', uid)) : null)
-        : collection(db, 'procurement_requests');
-
-      if (placedTarget) {
-        unsubPlaced = onSnapshot(placedTarget, (snap) => {
-          if (!isMounted) return;
-          if (!snap.metadata?.fromCache) {
-            const docs = snap.docs.map((d) => ({ id: d.id.replace(/^#/, ''), ...d.data() }));
-            seedCollectionCache('placed_orders', docs);
-          }
-          if (initialPlaced) {
-            initialPlaced = false;
-            if (snap.metadata?.fromCache) return;
-          }
-          scheduleReload();
-        }, (err) => console.warn('Placed orders snapshot notice:', err?.message || err));
+    const detachListeners = () => {
+      if (unsubPlaced) {
+        unsubPlaced();
+        unsubPlaced = null;
       }
-
-      if (procTarget) {
-        unsubProc = onSnapshot(procTarget, (snap) => {
-          if (!isMounted) return;
-          if (!isMerchant && !snap.metadata?.fromCache) {
-            const docs = snap.docs.map((d) => ({ id: d.id.replace(/^#/, ''), ...d.data() }));
-            seedCollectionCache('procurement_requests', docs);
-          }
-          if (initialProc) {
-            initialProc = false;
-            return;
-          }
-          scheduleReload();
-        }, (err) => console.warn('Procurement requests snapshot notice in PlacedOrders:', err?.message || err));
+      if (unsubProc) {
+        unsubProc();
+        unsubProc = null;
       }
-    } catch (e) {
-      console.warn('Real-time listener setup notice in PlacedOrders:', e);
-    }
+    };
+
+    const attachListeners = () => {
+      if (!isMounted || unsubPlaced || unsubProc) return;
+      try {
+        const uid = auth.currentUser?.uid;
+        if (!uid) return;
+        // Buyers never listen directly on placed_orders (multi-buyer docs blocked by Firestore rules);
+        // their procurement_requests updates re-trigger loadOrders() -> /api/buyer/my-orders.
+        const placedTarget = isMerchant
+          ? null
+          : collection(db, 'placed_orders');
+        const procTarget = isMerchant
+          ? query(collection(db, 'procurement_requests'), where('buyerId', '==', uid))
+          : collection(db, 'procurement_requests');
+
+        if (placedTarget) {
+          unsubPlaced = onSnapshot(placedTarget, (snap) => {
+            if (!isMounted) return;
+            if (!snap.metadata?.fromCache) {
+              const docs = snap.docs.map((d) => ({ id: d.id.replace(/^#/, ''), ...d.data() }));
+              seedCollectionCache('placed_orders', docs);
+            }
+            if (initialPlaced) {
+              initialPlaced = false;
+              if (snap.metadata?.fromCache) return;
+            }
+            scheduleReload();
+          }, (err) => console.warn('Placed orders snapshot notice:', err?.message || err));
+        }
+
+        if (procTarget) {
+          unsubProc = onSnapshot(procTarget, (snap) => {
+            if (!isMounted) return;
+            if (!isMerchant && !snap.metadata?.fromCache) {
+              const docs = snap.docs.map((d) => ({ id: d.id.replace(/^#/, ''), ...d.data() }));
+              seedCollectionCache('procurement_requests', docs);
+            }
+            if (initialProc) {
+              initialProc = false;
+              return;
+            }
+            scheduleReload();
+          }, (err) => console.warn('Procurement requests snapshot notice in PlacedOrders:', err?.message || err));
+        }
+      } catch (e) {
+        console.warn('Real-time listener setup notice in PlacedOrders:', e);
+      }
+    };
+
+    let unsubAuthState: (() => void) | null = null;
+    (async () => {
+      const fbAuth = await waitForAuthenticatedFirebaseUser();
+      if (!isMounted) return;
+      if (fbAuth.authenticated) {
+        attachListeners();
+      }
+      unsubAuthState = onAuthStateChanged(auth, (fbUser) => {
+        if (!isMounted) return;
+        if (fbUser) {
+          attachListeners();
+        } else {
+          detachListeners();
+        }
+      });
+    })();
 
     return () => {
       isMounted = false;
+      if (unsubAuthState) unsubAuthState();
       if (debounceTimer) clearTimeout(debounceTimer);
-      if (unsubPlaced) unsubPlaced();
-      if (unsubProc) unsubProc();
+      detachListeners();
     };
   }, [isMerchant]);
 

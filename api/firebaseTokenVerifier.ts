@@ -239,6 +239,29 @@ export function getFirebaseAdminApp(): App | null {
     }
   }
 
+  // 4. Local Firebase Auth / Firestore Emulator mode (strictly opt-in via FIREBASE_AUTH_EMULATOR_HOST in non-Vercel local dev/test)
+  const isLocalAuthEmulator = Boolean(
+    process.env.FIREBASE_AUTH_EMULATOR_HOST &&
+    !isPreview &&
+    process.env.VERCEL !== "1" &&
+    process.env.VERCEL_ENV !== "production" &&
+    process.env.NODE_ENV !== "production"
+  );
+  if (isLocalAuthEmulator) {
+    try {
+      const emulatorProjectId =
+        String(process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || "").trim() ||
+        projectId ||
+        "demo-tejas-localhost";
+      isFirebaseAdminInitAttempted = true;
+      lastFirebaseAdminInitError = null;
+      return initializeApp({ projectId: emulatorProjectId });
+    } catch (e: any) {
+      lastFirebaseAdminInitError = e?.message || "Error initializing Firebase Admin in emulator mode";
+      console.warn("[Firebase Admin Init] Emulator init error:", e?.message);
+    }
+  }
+
   isFirebaseAdminInitAttempted = true;
   if (!lastFirebaseAdminInitError) {
     lastFirebaseAdminInitError = "Firebase Admin service account credentials are not configured.";

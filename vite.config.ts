@@ -8,6 +8,12 @@ export default defineConfig({
   define: {
     'import.meta.env.VERCEL_ENV': JSON.stringify(process.env.VERCEL_ENV || ''),
     'import.meta.env.FORCE_PREVIEW_ISOLATION': JSON.stringify(process.env.FORCE_PREVIEW_ISOLATION || ''),
+    ...(process.env.NODE_ENV !== 'production' && process.env.VERCEL !== '1' && process.env.VITE_FIREBASE_AUTH_EMULATOR_HOST
+      ? { 'import.meta.env.VITE_FIREBASE_AUTH_EMULATOR_HOST': JSON.stringify(process.env.VITE_FIREBASE_AUTH_EMULATOR_HOST) }
+      : {}),
+    ...(process.env.NODE_ENV !== 'production' && process.env.VERCEL !== '1' && process.env.VITE_FIRESTORE_EMULATOR_HOST
+      ? { 'import.meta.env.VITE_FIRESTORE_EMULATOR_HOST': JSON.stringify(process.env.VITE_FIRESTORE_EMULATOR_HOST) }
+      : {}),
   },
   plugins: [
     react(),

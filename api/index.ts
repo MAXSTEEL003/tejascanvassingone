@@ -344,12 +344,17 @@ authRouter.post("/login", async (req, res) => {
           username: cleanUser || "tejasadinarayan",
         });
 
+        const firebaseAuthMessage =
+          fbCustom.error === "firebase_admin_not_configured"
+            ? "Backend Firebase Admin SDK (FIREBASE_SERVICE_ACCOUNT_KEY) is not configured on this server, so Firebase Auth custom tokens cannot be minted for username/password login. On localhost, use 'Sign in with Google' (authorized Admin email) or configure Firebase Admin / Auth Emulator."
+            : fbCustom.error;
+
         return res.json({
           success: true,
           token,
           firebaseCustomToken: fbCustom.token || undefined,
           firebaseAuthAvailable: Boolean(fbCustom.token),
-          ...(fbCustom.error ? { firebaseAuthError: fbCustom.error } : {}),
+          ...(fbCustom.error ? { firebaseAuthError: fbCustom.error, firebaseAuthMessage } : {}),
           user: {
             sub: "admin-tejas-01",
             role: "admin",
@@ -424,12 +429,17 @@ authRouter.post("/login", async (req, res) => {
           });
         }
 
+        const firebaseAuthMessage =
+          fbCustom.error === "firebase_admin_not_configured"
+            ? "Backend Firebase Admin SDK (FIREBASE_SERVICE_ACCOUNT_KEY) is not configured on this server, so Firebase Auth custom tokens cannot be minted for staff login. Configure Firebase Admin credentials or Firebase Auth Emulator."
+            : fbCustom.error;
+
         return res.json({
           success: true,
           token,
           firebaseCustomToken: fbCustom.token || undefined,
           firebaseAuthAvailable: Boolean(fbCustom.token),
-          ...(fbCustom.error ? { firebaseAuthError: fbCustom.error } : {}),
+          ...(fbCustom.error ? { firebaseAuthError: fbCustom.error, firebaseAuthMessage } : {}),
           user: {
             sub: empUid,
             role: "employee",

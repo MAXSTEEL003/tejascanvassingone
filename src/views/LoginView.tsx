@@ -268,15 +268,23 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       }
 
       // Authenticate securely with Express backend first for Admin-assigned Buyer accounts
-      let serverAuth = await loginWithServer(resolvedEmail, cleanPass, 'merchant');
+      let serverAuth = await loginWithServer(resolvedEmail, cleanPass, 'merchant', undefined, { deferSessionCommit: true });
       let fbSession: { success: boolean; uid?: string; idToken?: string; code?: string; error?: string };
 
       if (serverAuth.success) {
+        if (!serverAuth.firebaseCustomToken) {
+          clearAuthSession();
+          setErrorMsg(
+            serverAuth.firebaseAuthMessage ||
+              'Server verified buyer credentials, but Firebase Admin SDK custom tokens are not configured on this backend.'
+          );
+          setLoading(false);
+          return;
+        }
         fbSession = await establishFirebaseSession({
           customToken: serverAuth.firebaseCustomToken,
-          email: resolvedEmail,
-          password: cleanPass,
           allowCreateAccount: false,
+          requireCustomToken: true,
         });
       } else if (serverAuth.code === 'INVALID_CREDENTIALS') {
         // Fallback ONLY for buyers whose password resides in Firebase Auth (Sign-Up users);
@@ -292,7 +300,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           setLoading(false);
           return;
         }
-        serverAuth = await loginWithServer(resolvedEmail, cleanPass, 'merchant', fbSession.idToken);
+        serverAuth = await loginWithServer(resolvedEmail, cleanPass, 'merchant', fbSession.idToken, { deferSessionCommit: true });
         if (!serverAuth.success) {
           clearAuthSession();
           setErrorMsg(serverAuth.error || 'Unable to verify merchant session. Access Denied.');
@@ -300,6 +308,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           return;
         }
       } else {
+        clearAuthSession();
         setErrorMsg(serverAuth.error || 'Invalid credentials.');
         setLoading(false);
         return;
@@ -310,6 +319,10 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
         setErrorMsg(fbSession.error || 'Unable to verify Firebase account credentials. Access Denied.');
         setLoading(false);
         return;
+      }
+
+      if (serverAuth.token && serverAuth.user) {
+        setAuthSession(serverAuth.token, serverAuth.user);
       }
 
       localStorage.setItem('userId', fbSession.uid);
@@ -715,15 +728,23 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
     }
 
     try {
-      const result = await loginWithServer(inputUser, inputPass, roleToSign);
+      // Defer persisting app session until BOTH backend verification AND Firebase Auth session succeed
+      const result = await loginWithServer(inputUser, inputPass, roleToSign, undefined, { deferSessionCommit: true });
 
-      if (result.success && result.user) {
-        const firebaseEmail = result.user.email || `${inputUser.toLowerCase()}@tejasc.in`;
+      if (result.success && result.user && result.token) {
+        if (!result.firebaseCustomToken) {
+          clearAuthSession();
+          setLoading(false);
+          setErrorMsg(
+            result.firebaseAuthMessage ||
+              'Server verified your username/password, but Firebase Admin SDK credentials are not configured on this backend, so Firestore cannot authenticate this session. On localhost, use "Sign in with Google" or configure FIREBASE_SERVICE_ACCOUNT_KEY / Firebase Auth Emulator.'
+          );
+          return;
+        }
+
         const fbSession = await establishFirebaseSession({
           customToken: result.firebaseCustomToken,
-          email: firebaseEmail,
-          password: inputPass,
-          allowCreateAccount: true,
+          requireCustomToken: true,
         });
         if (!fbSession.success || !fbSession.uid) {
           clearAuthSession();
@@ -735,6 +756,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           return;
         }
 
+        setAuthSession(result.token, result.user);
         localStorage.setItem('tejas_intro_viewed', 'true');
 
         if (roleToSign === 'admin') {
