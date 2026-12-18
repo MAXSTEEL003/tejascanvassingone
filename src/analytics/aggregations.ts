@@ -12,6 +12,7 @@ import type {
   VarietyMetric,
 } from './types';
 import { computeWeightedRate, resolveDatePresetBounds } from './normalizers';
+import { formatDateKeyIST } from '../utils/orderChronology';
 
 export function createDefaultFilterState(): AnalyticsFilterState {
   return {
@@ -106,7 +107,7 @@ function buildMonthlyPerformance(
   arrivals: NormalizedArrivalRecord[],
   referenceNow: Date
 ): MonthlyTradePoint[] {
-  const currentMonthKey = `${referenceNow.getFullYear()}-${String(referenceNow.getMonth() + 1).padStart(2, '0')}`;
+  const currentMonthKey = formatDateKeyIST(referenceNow).slice(0, 7);
   const map = new Map<
     string,
     {

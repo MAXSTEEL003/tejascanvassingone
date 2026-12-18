@@ -2634,16 +2634,25 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
       if (dispatchRes.success && (dispatchRes.isLiveSent || dispatchRes.status === 'Sent')) {
         setPoLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] Dispatch Success: PO email transmitted (${dispatchRes.method || 'SMTP'}) - ID: ${dispatchRes.messageId || 'OK'}`]);
 
+        const nowIso = new Date().toISOString();
         const emailNotificationFields = {
           purchaseOrderSent: true,
-          purchaseOrderSentAt: new Date().toISOString(),
+          purchaseOrderSentAt: poOrder.purchaseOrderSentAt || nowIso,
+          lastEmailDispatchedAt: nowIso,
           poEmailStatus: 'Sent' as const,
           poEmailError: null,
           companyEmail: poSender || 'nani@tejasc.in',
           sellerEmail: poRecipient
         };
 
-        await setCollectionDoc('placed_orders', poOrder.id, emailNotificationFields);
+        await runPlacedOrderTransaction(poOrder.id, (currentDoc) => ({
+          updateFields: {
+            ...emailNotificationFields,
+            purchaseOrderSentAt: currentDoc?.purchaseOrderSentAt || emailNotificationFields.purchaseOrderSentAt,
+          }
+        })).catch(async () => {
+          await setCollectionDoc('placed_orders', poOrder.id, emailNotificationFields);
+        });
         setCurrentPlacedOrders(prev => prev.map(o => o.id === poOrder.id ? { ...o, ...emailNotificationFields } : o));
         
         const saved = JSON.parse(localStorage.getItem('placed_orders') || '[]');

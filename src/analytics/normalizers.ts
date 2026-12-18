@@ -1,4 +1,5 @@
 import { normalizeDate } from '../utils/dateUtils';
+import { dateKeyToUtcMidnightMs, formatDateKeyIST } from '../utils/orderChronology';
 import type { DatePreset } from './types';
 
 const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
@@ -91,7 +92,9 @@ export function resolveDatePresetBounds(
   customEnd: string,
   referenceNow: Date = new Date()
 ): { startMs: number | null; endMs: number | null; label: string } {
-  const todayUtc = Date.UTC(referenceNow.getFullYear(), referenceNow.getMonth(), referenceNow.getDate());
+  const todayKeyIST = formatDateKeyIST(referenceNow);
+  const [ty, tm] = todayKeyIST.split('-').map(Number);
+  const todayUtc = dateKeyToUtcMidnightMs(todayKeyIST) || Date.UTC(referenceNow.getFullYear(), referenceNow.getMonth(), referenceNow.getDate());
   const dayMs = 86400000;
 
   switch (preset) {
@@ -120,22 +123,22 @@ export function resolveDatePresetBounds(
         label: 'Last 30 Days',
       };
     case 'thisMonth': {
-      const start = Date.UTC(referenceNow.getFullYear(), referenceNow.getMonth(), 1);
+      const start = Date.UTC(ty, tm - 1, 1);
       return {
         startMs: start,
         endMs: todayUtc + dayMs - 1,
-        label: `${MONTH_SHORT[referenceNow.getMonth()]} ${referenceNow.getFullYear()} (MTD)`,
+        label: `${MONTH_SHORT[tm - 1]} ${ty} (MTD)`,
       };
     }
     case 'lastMonth': {
-      const prevYear = referenceNow.getMonth() === 0 ? referenceNow.getFullYear() - 1 : referenceNow.getFullYear();
-      const prevMonth = referenceNow.getMonth() === 0 ? 11 : referenceNow.getMonth() - 1;
-      const start = Date.UTC(prevYear, prevMonth, 1);
-      const end = Date.UTC(referenceNow.getFullYear(), referenceNow.getMonth(), 1) - 1;
+      const prevYear = tm === 1 ? ty - 1 : ty;
+      const prevMonthIdx = tm === 1 ? 11 : tm - 2;
+      const start = Date.UTC(prevYear, prevMonthIdx, 1);
+      const end = Date.UTC(ty, tm - 1, 1) - 1;
       return {
         startMs: start,
         endMs: end,
-        label: `${MONTH_SHORT[prevMonth]} ${prevYear}`,
+        label: `${MONTH_SHORT[prevMonthIdx]} ${prevYear}`,
       };
     }
     case 'custom': {

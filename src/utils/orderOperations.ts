@@ -9,6 +9,11 @@
 import { getCollectionDocs, deleteCollectionDoc, setCollectionDoc, runPlacedOrderTransaction } from '../lib/firebase';
 import { applySubOrderArrivalRevert } from './arrivalOrderMerge';
 import { sanitizeSupplierName, getDeletedPlacedOrderIds, getRegisteredSuppliers, getDeletedArrivalIds } from '../lib/utils';
+import {
+  dateKeyToUtcMidnightMs,
+  formatDisplayDateIST,
+  resolveOrderOriginalPlacementDay,
+} from './orderChronology';
 
 export interface OperationalPO {
   id: string;                // Unique row key
@@ -144,6 +149,37 @@ export function parseOperationalDate(val: any): {
   }
 
   return fallback;
+}
+
+function resolveOperationalPoDateMeta(ord: any, sub?: any): {
+  timestamp: number;
+  displayLong: string;
+  displayShort: string;
+  groupKey: string;
+} {
+  const dayMeta = resolveOrderOriginalPlacementDay(ord, sub);
+  if (!dayMeta.dayKey || dayMeta.isAmbiguous) {
+    return {
+      timestamp: 0,
+      displayLong: 'Unspecified Date',
+      displayShort: 'Unspecified',
+      groupKey: 'UNSPECIFIED',
+    };
+  }
+  const utcMs = dateKeyToUtcMidnightMs(dayMeta.dayKey);
+  const displayLong = formatDisplayDateIST(dayMeta.dayKey);
+  const mMatch = dayMeta.dayKey.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const monthIdx = mMatch ? Number(mMatch[2]) - 1 : 0;
+  const dayNum = mMatch ? Number(mMatch[3]) : 1;
+  const yearNum = mMatch ? Number(mMatch[1]) : 2026;
+  const displayShort = `${dayNum} ${MONTH_NAMES_SHORT[monthIdx] || ''}`.trim();
+  const groupKey = `${dayNum} ${MONTH_NAMES_LONG[monthIdx] || ''} ${yearNum}`.trim();
+  return {
+    timestamp: dayMeta.timestampMs > 0 ? dayMeta.timestampMs : utcMs,
+    displayLong,
+    displayShort,
+    groupKey,
+  };
 }
 
 function formatDateObj(d: Date) {
@@ -1361,7 +1397,7 @@ export async function fetchOperationalOrders(forceFresh = false): Promise<Operat
           if (normSubPo) processedPoKeys.add(normSubPo);
           if (poNumber) processedPoKeys.add(normalizePo(poNumber));
 
-          const dateMeta = parseOperationalDate(sub.date || ord.date || ord.createdAt);
+          const dateMeta = resolveOperationalPoDateMeta(ord, sub);
           const buyer = String(sub.buyer || sub.partyName || ord.buyer || 'General Merchant').trim();
           
           // Accurately resolve brand without falling back to hardcoded 1121 Sella Rice
@@ -1502,7 +1538,7 @@ export async function fetchOperationalOrders(forceFresh = false): Promise<Operat
         if (ord.id) processedPoKeys.add(normalizePo(ord.id));
         if (ord.purchaseOrderNo) processedPoKeys.add(normalizePo(ord.purchaseOrderNo));
 
-        const dateMeta = parseOperationalDate(ord.date || ord.createdAt);
+        const dateMeta = resolveOperationalPoDateMeta(ord);
         const buyer = String(ord.buyer || ord.partyName || 'General Merchant').trim();
         const supplier = sanitizeSupplierName(ord.supplier || ord.seller, 'DIRECT MILL');
         

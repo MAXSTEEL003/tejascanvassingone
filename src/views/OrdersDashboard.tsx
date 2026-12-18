@@ -21,7 +21,6 @@ import {
   getNextSupplierSubOrderNumber,
   getSupplierCode,
   resolveSubOrderNumber,
-  parseOperationalDate,
   getPlacedOrderVolume,
   getValidDeduplicatedPlacedOrders,
   reconcilePlacedOrdersWithCloud
@@ -29,6 +28,11 @@ import {
 import { getAuthToken, getAuthUser, getValidAuthToken } from '../lib/auth';
 import merchantsDirectory from '../data/merchants_directory.json';
 import { dispatchPurchaseOrderEmail } from '../services/poEmailClient';
+import {
+  formatLegacyDashDateIST,
+  getOrderPlacementSortKey,
+} from '../utils/orderChronology';
+import { computeDashboardOrderMetrics } from '../utils/dashboardOrderMetrics';
 
 
 // Default base suppliers and buyers fallback
@@ -281,8 +285,9 @@ export default function OrdersDashboard() {
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Authoritative cloud placed_orders snapshot ref so localStorage events never overwrite Firestore data
+  // Authoritative cloud placed_orders & ledgers snapshot refs so localStorage events never overwrite Firestore data
   const cloudPlacedRef = React.useRef<any[]>([]);
+  const cloudLedgersRef = React.useRef<any[]>([]);
 
   // Placed orders list for dynamic volume and today's dispatch tracking
   const [placedOrdersList, setPlacedOrdersList] = useState<any[]>(() => {
@@ -290,6 +295,17 @@ export default function OrdersDashboard() {
       const raw = localStorage.getItem('placed_orders');
       const parsed = raw ? JSON.parse(raw) : [];
       return getValidDeduplicatedPlacedOrders(parsed);
+    } catch {
+      return [];
+    }
+  });
+
+  // Authoritative Ledger list (primary source of Ordered QTL across Dashboard metrics)
+  const [ledgersList, setLedgersList] = useState<any[]>(() => {
+    try {
+      const raw = localStorage.getItem('ledgers');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
     }
@@ -318,8 +334,20 @@ export default function OrdersDashboard() {
   const [archivedFeedback, setArchivedFeedback] = useState<string | null>(null);
   const [selectedArchivedOrder, setSelectedArchivedOrder] = useState<any | null>(null);
 
-  // Auto-sync placed_orders updates across local tabs/windows without overwriting authoritative cloud state
+  // Auto-sync placed_orders & ledgers updates across local tabs/windows without overwriting authoritative cloud state
   useEffect(() => {
+    const mergeLedgersLocal = (cloud: any[], local: any[]) => {
+      if (cloud.length > 0) {
+        const cloudIds = new Set(cloud.map((l: any) => String(l?.id || '').replace(/^#/, '').toLowerCase()).filter(Boolean));
+        const unsynced = local.filter((l: any) => {
+          const k = String(l?.id || '').replace(/^#/, '').toLowerCase();
+          return l && (!k || !cloudIds.has(k)) && (l._unsynced === true || l.pendingSync === true);
+        });
+        return [...cloud, ...unsynced];
+      }
+      return local;
+    };
+
     const handleStorageChange = () => {
       try {
         const raw = localStorage.getItem('placed_orders');
@@ -328,12 +356,21 @@ export default function OrdersDashboard() {
           setPlacedOrdersList(reconcilePlacedOrdersWithCloud(cloudPlacedRef.current, localParsed));
         }
       } catch { }
+      try {
+        const rawLedgers = localStorage.getItem('ledgers');
+        const localLedgers = rawLedgers ? JSON.parse(rawLedgers) : [];
+        if (Array.isArray(localLedgers)) {
+          setLedgersList(mergeLedgersLocal(cloudLedgersRef.current, localLedgers));
+        }
+      } catch { }
     };
     window.addEventListener('storage', handleStorageChange);
     window.addEventListener('placed-orders-updated', handleStorageChange);
+    window.addEventListener('ledgers-updated', handleStorageChange);
     return () => {
       window.removeEventListener('storage', handleStorageChange);
       window.removeEventListener('placed-orders-updated', handleStorageChange);
+      window.removeEventListener('ledgers-updated', handleStorageChange);
     };
   }, []);
 
@@ -1004,374 +1041,28 @@ export default function OrdersDashboard() {
       .map(normalizeOrder);
   });
 
-  // Helper to determine if a date/timestamp belongs to today
-  const isDateToday = (d?: string | null): boolean => {
-    if (!d) return false;
-    const str = String(d).trim();
-    if (!str) return false;
-    if (str.toLowerCase() === 'today') return true;
+  // Dynamic Daily Placed Orders Volume Trend & Ordered QTL KPIs
+  // Primary Ordered QTL truth comes from deduplicated Ledger records; dates come strictly from immutable PO placement time (Asia/Kolkata).
+  // Gmail/WhatsApp retries, delivery webhooks, arrival updates, and notification timestamps NEVER affect placement dates or inflate Ordered QTL.
+  const [chartRange, setChartRange] = useState<'7d' | '14d' | '30d'>('7d');
 
-    const today = new Date();
-    const todayY = today.getFullYear();
-    const todayM = today.getMonth();
-    const todayD = today.getDate();
-
-    // 1. ISO format check e.g. "2026-11-06"
-    const isoPrefix = `${todayY}-${String(todayM + 1).padStart(2, '0')}-${String(todayD).padStart(2, '0')}`;
-    if (str.startsWith(isoPrefix)) return true;
-
-    // 2. Day-Month-Year check e.g. "6-Nov-2026", "06-Nov-2026"
-    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const monthName = months[todayM];
-    const reDay = new RegExp(`(^|\\D)0?${todayD}-${monthName}-${todayY}(\\D|$)`, 'i');
-    if (reDay.test(str)) return true;
-
-    // 3. Slash check e.g. "06/11/2026" or "2026/11/06"
-    const dSlash = `${String(todayD).padStart(2, '0')}/${String(todayM + 1).padStart(2, '0')}/${todayY}`;
-    if (str.includes(dSlash)) return true;
-
-    // 4. Standard Date parsing fallback
-    const parsed = new Date(str);
-    if (!isNaN(parsed.getTime())) {
-      return parsed.getFullYear() === todayY && parsed.getMonth() === todayM && parsed.getDate() === todayD;
-    }
-    return false;
-  };
-
-  // 1. Total Approved Orders QTLS Till Date (strictly matches total volume & count of placed orders)
-  const { totalApprovedQtls, totalApprovedCount } = useMemo(() => {
-    const validPlaced = getValidDeduplicatedPlacedOrders(placedOrdersList);
-    let qtls = 0;
-    validPlaced.forEach((p: any) => {
-      qtls += getPlacedOrderVolume(p);
-    });
-    return { totalApprovedQtls: qtls, totalApprovedCount: validPlaced.length };
-  }, [placedOrdersList]);
-
-  // 2. Today's Approved and Placed Orders & QTLS Calculations
   const {
+    totalApprovedQtls,
+    totalApprovedCount,
     todayApprovedOrders,
     todayPlacedOrders,
     todayApprovedQtls,
     todayPlacedQtls,
-    todayApprovedAndPlacedQtls
-  } = useMemo(() => {
-    const validPlaced = getValidDeduplicatedPlacedOrders(placedOrdersList);
-    const placedTodayList: any[] = [];
-    let placedQtls = 0;
-    const placedSubIds = new Set<string>();
-
-    validPlaced.forEach((p: any) => {
-      if (!p) return;
-      const isTodayPlaced = isDateToday(p.date) || isDateToday(p.placedAt) || isDateToday(p.purchaseOrderSentAt);
-      if (isTodayPlaced) {
-        placedTodayList.push(p);
-        placedQtls += getPlacedOrderVolume(p);
-        if (Array.isArray(p.originalOrders) && p.originalOrders.length > 0) {
-          p.originalOrders.forEach((sub: any, sIdx: number) => {
-            const sId = String(sub.id || `sub-${p.id}-${sIdx}`).trim().toLowerCase().replace(/^#/, '');
-            placedSubIds.add(sId);
-          });
-        } else {
-          const pId = String(p.id || '').trim().toLowerCase().replace(/^#/, '');
-          placedSubIds.add(pId);
-        }
-      }
-    });
-
-    const approvedTodayList: any[] = [];
-    let approvedQtls = 0;
-
-    (currentOrders || []).forEach((o: any) => {
-      if (!o) return;
-      const status = String(o.status || '').trim().toLowerCase();
-      const isApproved = status === 'approved' || status === 'accepted' || status === 'awaiting grouping';
-      const isTodayAppr = isDateToday(o.approvedAt) || isDateToday(o.date) || isDateToday(o.createdAt);
-      if (isApproved && isTodayAppr) {
-        const oId = String(o.id || '').trim().toLowerCase().replace(/^#/, '');
-        if (!placedSubIds.has(oId)) {
-          approvedTodayList.push(o);
-          approvedQtls += Number(o.qty || o.quantity || o.totalQty || 0);
-        }
-      }
-    });
-
-    return {
-      todayApprovedOrders: approvedTodayList,
-      todayPlacedOrders: placedTodayList,
-      todayApprovedQtls: approvedQtls,
-      todayPlacedQtls: placedQtls,
-      todayApprovedAndPlacedQtls: approvedQtls + placedQtls
-    };
-  }, [placedOrdersList, currentOrders]);
-
-  // Everyday Placed Orders History (Daily Ledger) grouped by date
-  const dailyPlacedHistory = useMemo(() => {
-    const validPlaced = getValidDeduplicatedPlacedOrders(placedOrdersList);
-    const groupsMap = new Map<string, {
-      dateKey: string;
-      timestamp: number;
-      displayDate: string;
-      isToday: boolean;
-      totalQtls: number;
-      totalAmount: number;
-      ordersCount: number;
-      posCount: number;
-      individualOrders: Array<{
-        id: string;
-        subOrderNo?: string;
-        poId: string;
-        buyer: string;
-        buyerInitials?: string;
-        phone?: string;
-        product: string;
-        qty: number;
-        rate: number;
-        totalAmount: number;
-        supplier: string;
-        loadingDays: number;
-        unloadingPoint: string;
-        remarks: string;
-        date: any;
-        status: string;
-      }>;
-    }>();
-
-    const todayObj = new Date();
-    todayObj.setHours(0, 0, 0, 0);
-    const todayKey = `${todayObj.getFullYear()}-${String(todayObj.getMonth() + 1).padStart(2, '0')}-${String(todayObj.getDate()).padStart(2, '0')}`;
-    const monthNamesShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const todayFormatted = `${todayObj.getDate()} ${monthNamesShort[todayObj.getMonth()]} ${todayObj.getFullYear()}`;
-
-    // Always ensure today's bucket exists at top
-    groupsMap.set(todayKey, {
-      dateKey: todayKey,
-      timestamp: todayObj.getTime(),
-      displayDate: `Today (${todayFormatted})`,
-      isToday: true,
-      totalQtls: 0,
-      totalAmount: 0,
-      ordersCount: 0,
-      posCount: 0,
-      individualOrders: []
-    });
-
-    validPlaced.forEach((p: any) => {
-      if (!p) return;
-      const rawDate = p.date || p.placedAt || p.purchaseOrderSentAt || p.createdAt;
-      let orderDate: Date | null = null;
-
-      if (typeof rawDate === 'string' && rawDate.trim().toLowerCase() === 'today') {
-        orderDate = new Date(todayObj);
-      } else if (rawDate) {
-        const parsed = parseOperationalDate(rawDate);
-        if (parsed && parsed.timestamp) {
-          orderDate = new Date(parsed.timestamp);
-        } else {
-          const direct = new Date(rawDate);
-          if (!isNaN(direct.getTime())) orderDate = direct;
-        }
-      }
-
-      if (!orderDate || isNaN(orderDate.getTime())) {
-        orderDate = new Date(todayObj);
-      }
-
-      orderDate.setHours(0, 0, 0, 0);
-      const y = orderDate.getFullYear();
-      const m = String(orderDate.getMonth() + 1).padStart(2, '0');
-      const d = String(orderDate.getDate()).padStart(2, '0');
-      const dKey = `${y}-${m}-${d}`;
-      const isToday = dKey === todayKey;
-      const dFormatted = `${orderDate.getDate()} ${monthNamesShort[orderDate.getMonth()]} ${orderDate.getFullYear()}`;
-      const dispDate = isToday ? `Today (${dFormatted})` : dFormatted;
-
-      if (!groupsMap.has(dKey)) {
-        groupsMap.set(dKey, {
-          dateKey: dKey,
-          timestamp: orderDate.getTime(),
-          displayDate: dispDate,
-          isToday,
-          totalQtls: 0,
-          totalAmount: 0,
-          ordersCount: 0,
-          posCount: 0,
-          individualOrders: []
-        });
-      }
-
-      const group = groupsMap.get(dKey)!;
-      group.posCount += 1;
-
-      if (Array.isArray(p.originalOrders) && p.originalOrders.length > 0) {
-        p.originalOrders.forEach((sub: any, sIdx: number) => {
-          const sQty = parseFloat(sub?.qty || sub?.quantity || sub?.totalQty || "0") || 0;
-          const sRate = parseFloat(sub?.rate || p?.rate || "0") || 0;
-          const buyerName = sub?.buyer || p?.buyer || "Authorized Merchant";
-          const productName = sub?.product || sub?.brand || p?.product || p?.brand || "Rice";
-          const sId = sub?.id || sub?.orderNo || sub?.subOrderNo || `${p.id}-${sIdx + 1}`;
-          const subOrderNo = sub?.orderNo || sub?.subOrderNo || (p.supplierSubOrderNo ? `${p.supplierSubOrderNo}-${sIdx + 1}` : undefined);
-          const loadingDays = sub?.loadingDays !== undefined ? sub.loadingDays : (p.loadingDays !== undefined ? p.loadingDays : 0);
-          const unloadingPoint = sub?.unloadingPoint || p?.unloadingPoint || 'shop';
-          const remarks = sub?.remarks || p?.remarks || '';
-          const phone = sub?.phone || p?.phone || '';
-          const initials = sub?.initials || buyerName.slice(0, 2).toUpperCase();
-
-          group.totalQtls += sQty;
-          group.totalAmount += (sQty * sRate);
-          group.ordersCount += 1;
-          group.individualOrders.push({
-            id: String(sId),
-            subOrderNo,
-            poId: String(p.id),
-            buyer: buyerName,
-            buyerInitials: initials,
-            phone,
-            product: productName,
-            qty: sQty,
-            rate: sRate,
-            totalAmount: sQty * sRate,
-            supplier: p.supplier || 'Direct Mill',
-            loadingDays,
-            unloadingPoint,
-            remarks,
-            date: orderDate,
-            status: p.status || 'Placed'
-          });
-        });
-      } else {
-        const pQty = getPlacedOrderVolume(p);
-        const pRate = parseFloat(p.rate || "0") || 0;
-        const buyerName = p.buyer || "Authorized Merchant";
-        const productName = p.product || p.brand || p.items?.replace(/\(\d+.*$/, '').trim() || "Rice";
-        const initials = p.initials || buyerName.slice(0, 2).toUpperCase();
-
-        group.totalQtls += pQty;
-        group.totalAmount += (pQty * pRate);
-        group.ordersCount += 1;
-        group.individualOrders.push({
-          id: String(p.id),
-          subOrderNo: p.supplierSubOrderNo,
-          poId: String(p.id),
-          buyer: buyerName,
-          buyerInitials: initials,
-          phone: p.phone || '',
-          product: productName,
-          qty: pQty,
-          rate: pRate,
-          totalAmount: pQty * pRate,
-          supplier: p.supplier || 'Direct Mill',
-          loadingDays: p.loadingDays !== undefined ? p.loadingDays : 0,
-          unloadingPoint: p.unloadingPoint || 'shop',
-          remarks: p.remarks || '',
-          date: orderDate,
-          status: p.status || 'Placed'
-        });
-      }
-    });
-
-    return Array.from(groupsMap.values()).sort((a, b) => b.timestamp - a.timestamp);
-  }, [placedOrdersList]);
-
-  // 3. Dynamic Daily Placed Orders Volume Trend (Quantity placed per day)
-  const [chartRange, setChartRange] = useState<'7d' | '14d' | '30d'>('7d');
-
-  const { chartData, chartTotalQty, chartAvgDailyQty } = useMemo(() => {
-    const validPlaced = getValidDeduplicatedPlacedOrders(placedOrdersList);
-    const numDays = chartRange === '30d' ? 30 : chartRange === '14d' ? 14 : 7;
-
-    // Generate buckets for the last N days ending today
-    const dayBuckets: {
-      year: number;
-      month: number;
-      day: number;
-      name: string;
-      fullDate: string;
-      value: number; // Quantity in QTL
-      ordersCount: number;
-    }[] = [];
-
-    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    for (let i = numDays - 1; i >= 0; i--) {
-      const d = new Date(today);
-      d.setDate(d.getDate() - i);
-      const y = d.getFullYear();
-      const m = d.getMonth();
-      const dt = d.getDate();
-      const dayName = dayNames[d.getDay()];
-      const monthName = monthNames[m];
-
-      const displayName = numDays <= 7 ? dayName : `${dt} ${monthName}`;
-      const fullDate = `${dt} ${monthName} ${y}`;
-
-      dayBuckets.push({
-        year: y,
-        month: m,
-        day: dt,
-        name: displayName,
-        fullDate,
-        value: 0,
-        ordersCount: 0
-      });
-    }
-
-    // Map each valid placed order into the appropriate day bucket
-    validPlaced.forEach((ord: any) => {
-      if (!ord) return;
-      const vol = getPlacedOrderVolume(ord);
-      if (vol <= 0) return;
-
-      const rawDate = ord.date || ord.placedAt || ord.purchaseOrderSentAt || ord.createdAt;
-      let orderDate: Date | null = null;
-
-      if (typeof rawDate === 'string' && rawDate.trim().toLowerCase() === 'today') {
-        orderDate = new Date(today);
-      } else if (rawDate) {
-        const parsed = parseOperationalDate(rawDate);
-        if (parsed && parsed.timestamp) {
-          orderDate = new Date(parsed.timestamp);
-        } else {
-          const direct = new Date(rawDate);
-          if (!isNaN(direct.getTime())) orderDate = direct;
-        }
-      }
-
-      if (!orderDate || isNaN(orderDate.getTime())) {
-        orderDate = new Date(today);
-      }
-
-      const ordY = orderDate.getFullYear();
-      const ordM = orderDate.getMonth();
-      const ordD = orderDate.getDate();
-
-      const bucket = dayBuckets.find(b => b.year === ordY && b.month === ordM && b.day === ordD);
-      if (bucket) {
-        bucket.value += vol;
-        bucket.ordersCount += 1;
-      }
-    });
-
-    const formattedData = dayBuckets.map(b => ({
-      name: b.name,
-      fullDate: b.fullDate,
-      value: Math.round(b.value * 100) / 100,
-      ordersCount: b.ordersCount
-    }));
-
-    const totalQty = formattedData.reduce((sum, d) => sum + d.value, 0);
-    const avgDailyQty = numDays > 0 ? totalQty / numDays : 0;
-
-    return {
-      chartData: formattedData,
-      chartTotalQty: totalQty,
-      chartAvgDailyQty: avgDailyQty
-    };
-  }, [placedOrdersList, chartRange]);
+    todayPlacedValue,
+    todayApprovedAndPlacedQtls,
+    dailyPlacedHistory,
+    chartData,
+    chartTotalQty,
+    chartAvgDailyQty
+  } = useMemo(
+    () => computeDashboardOrderMetrics(placedOrdersList, currentOrders, { ledgersList, chartRange }),
+    [placedOrdersList, currentOrders, ledgersList, chartRange]
+  );
 
   // Dynamic statistics calculations
   const approvalPendingCount = currentOrders.filter((o: any) => isPendingApproval(o.status)).length;
@@ -1432,6 +1123,7 @@ export default function OrdersDashboard() {
     let isMounted = true;
     let unsubProc: (() => void) | null = null;
     let unsubPlaced: (() => void) | null = null;
+    let unsubLedgers: (() => void) | null = null;
 
     let latestPlacedIds = new Set<string>();
 
@@ -1523,6 +1215,55 @@ export default function OrdersDashboard() {
         })
         .catch(() => { });
 
+      // 1B. Real-time listener & authoritative server fetch for Ledgers (Primary Ordered QTL source)
+      let hasLedgerServerSnapshot = false;
+      const applyLedgersSnapshot = (cloudLedgers: any[], persistLocal: boolean) => {
+        if (!isMounted) return;
+        cloudLedgersRef.current = cloudLedgers;
+        let localLedgers: any[] = [];
+        try {
+          const rawL = localStorage.getItem('ledgers');
+          localLedgers = rawL ? JSON.parse(rawL) : [];
+          if (!Array.isArray(localLedgers)) localLedgers = [];
+        } catch { }
+        const cloudIds = new Set(
+          cloudLedgers.map((l: any) => String(l?.id || '').replace(/^#/, '').toLowerCase()).filter(Boolean)
+        );
+        const unsynced = localLedgers.filter((l: any) => {
+          const k = String(l?.id || '').replace(/^#/, '').toLowerCase();
+          return l && (!k || !cloudIds.has(k)) && (l._unsynced === true || l.pendingSync === true);
+        });
+        const merged = cloudLedgers.length > 0 ? [...cloudLedgers, ...unsynced] : localLedgers;
+        setLedgersList(merged);
+        if (persistLocal && cloudLedgers.length > 0) {
+          try {
+            localStorage.setItem('ledgers', JSON.stringify(merged));
+          } catch { }
+        }
+      };
+
+      unsubLedgers = onSnapshot(collection(db, 'ledgers'), (snap) => {
+        if (!isMounted) return;
+        const fromCache = Boolean(snap.metadata?.fromCache);
+        if (fromCache && hasLedgerServerSnapshot) return;
+        if (!fromCache) hasLedgerServerSnapshot = true;
+        const rows: any[] = [];
+        snap.forEach(d => rows.push({ id: d.id, ...d.data() }));
+        applyLedgersSnapshot(rows, !fromCache);
+      }, (err) => {
+        console.warn('Ledgers snapshot notice in OrdersDashboard:', err?.message || err);
+      });
+
+      getDocsFromServer(collection(db, 'ledgers'))
+        .then((serverSnap) => {
+          if (!isMounted) return;
+          hasLedgerServerSnapshot = true;
+          const serverLedgers: any[] = [];
+          serverSnap.forEach(d => serverLedgers.push({ id: d.id, ...d.data() }));
+          applyLedgersSnapshot(serverLedgers, true);
+        })
+        .catch(() => { });
+
       // 2. Real-time listener for procurement_requests collection across all devices
       unsubProc = onSnapshot(collection(db, 'procurement_requests'), (snapshot) => {
         if (!isMounted) return;
@@ -1599,6 +1340,7 @@ export default function OrdersDashboard() {
       isMounted = false;
       if (unsubProc) unsubProc();
       if (unsubPlaced) unsubPlaced();
+      if (unsubLedgers) unsubLedgers();
     };
   }, []);
 
@@ -1684,13 +1426,7 @@ export default function OrdersDashboard() {
   }, [selectedOrders, currentOrders]);
 
   const parseCustomDate = (obj: any): number => {
-    if (!obj) return 0;
-    const dateStr = obj.purchaseOrderSentAt || obj.createdAt || obj.date;
-    if (!dateStr) return 0;
-    if (typeof dateStr === 'number') return dateStr;
-    const parsed = Date.parse(dateStr);
-    if (!isNaN(parsed)) return parsed;
-    return 0;
+    return getOrderPlacementSortKey(obj);
   };
 
   const filteredOrders = useMemo(() => {
@@ -1937,7 +1673,7 @@ export default function OrdersDashboard() {
                   status: 'Completed',
                   supplier: sanitizeSupplierName(sub.supplier || p.supplier, availableSuppliers[0]?.name || 'DIRECT MILL'),
                   buyer: sub.buyer || p.buyer || availableBuyers[0]?.name || 'General Merchant',
-                  date: sub.date || p.date || p.purchaseOrderSentAt || '10-Jun-2026',
+                  date: sub.date || p.officialPlacedAt || p.placedAt || p.date || p.createdAt || '',
                   isArchived: true
                 }));
               }
@@ -1954,7 +1690,7 @@ export default function OrdersDashboard() {
               rate: p.rate || p.pricePerUnit || 0,
               status: 'Completed',
               supplier: sanitizeSupplierName(p.supplier, availableSuppliers[0]?.name || 'DIRECT MILL'),
-              date: p.date || p.purchaseOrderSentAt || '10-Jun-2026',
+              date: p.officialPlacedAt || p.placedAt || p.date || p.createdAt || '',
               isArchived: true
             }));
           }
@@ -2220,17 +1956,7 @@ export default function OrdersDashboard() {
       officialPlacedAt,
       createdAt: officialPlacedAt,
       placedAt: officialPlacedAt,
-      date: (() => {
-        const d = new Date();
-        const day = d.getDate();
-        const monthNames = [
-          'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-          'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
-        ];
-        const m = monthNames[d.getMonth()];
-        const yyyy = d.getFullYear();
-        return `${day}-${m}-${yyyy}`;
-      })(),
+      date: formatLegacyDashDateIST(new Date(officialPlacedAt)),
       items: `${(Number(totalSelectedQty) || 0).toFixed(2)} QTLS`,
       total: `₹ ${formatINR(totalSelectedAmt)}`,
       status: 'Awaiting Settlement',
@@ -3017,7 +2743,7 @@ export default function OrdersDashboard() {
                   {/* Today's Date next to Today's Placed Orders Total QTLS */}
                   <div className="flex items-baseline justify-between gap-2 pt-1">
                     <span className="text-xs font-bold text-slate-600 dark:text-secondary font-mono">
-                      {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })}:
+                      {new Date().toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short' })}:
                     </span>
                     <h3 className="text-2xl font-black font-mono tracking-tight text-emerald-600 dark:text-emerald-400">
                       {todayPlacedQtls.toFixed(2)} <span className="text-xs font-normal text-slate-500 dark:text-secondary">QTLS</span>
@@ -3025,7 +2751,7 @@ export default function OrdersDashboard() {
                   </div>
 
                   <p className="text-[11px] font-medium text-slate-500 dark:text-secondary/50 pt-0.5">
-                    {todayPlacedOrders.length} placed order{todayPlacedOrders.length !== 1 ? 's' : ''} today
+                    {todayPlacedOrders.length} placed order{todayPlacedOrders.length !== 1 ? 's' : ''} today · ₹ {formatINR(todayPlacedValue)}
                   </p>
                 </div>
 
@@ -3168,7 +2894,7 @@ export default function OrdersDashboard() {
                   <Calendar className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
                   <div>
                     <span className="text-[10px] font-black uppercase tracking-widest text-emerald-700 dark:text-emerald-400 block">
-                      Today's Date: {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}
+                      Today's Date: {new Date().toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' })}
                     </span>
                     <h4 className="text-base sm:text-lg font-black font-mono text-slate-900 dark:text-on-surface">
                       Today's Placed Orders: <span className="text-emerald-600 dark:text-emerald-400">{todayPlacedQtls.toFixed(2)} QTLS</span>
@@ -3177,7 +2903,7 @@ export default function OrdersDashboard() {
                 </div>
                 <div className="text-right">
                   <span className="text-xs font-bold text-slate-600 dark:text-secondary font-mono">
-                    {todayPlacedOrders.length} Purchase Order(s) dispatched today
+                    {todayPlacedOrders.length} Purchase Order(s) placed today · ₹ {formatINR(todayPlacedValue)}
                   </span>
                 </div>
               </div>
@@ -3250,7 +2976,7 @@ export default function OrdersDashboard() {
                   <Calendar className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
                   <div>
                     <span className="text-[10px] font-black uppercase tracking-widest text-emerald-700 dark:text-emerald-400 block">
-                      Today's Date: {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}
+                      Today's Date: {new Date().toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' })}
                     </span>
                     <h4 className="text-base sm:text-lg font-black font-mono text-slate-900 dark:text-on-surface">
                       Today's Placed Orders: <span className="text-emerald-600 dark:text-emerald-400">{todayPlacedQtls.toFixed(2)} QTLS</span>
@@ -3259,7 +2985,7 @@ export default function OrdersDashboard() {
                 </div>
                 <div className="text-right">
                   <span className="text-xs font-bold text-slate-600 dark:text-secondary font-mono">
-                    {todayPlacedOrders.length} Purchase Order(s) dispatched today
+                    {todayPlacedOrders.length} Purchase Order(s) placed today · ₹ {formatINR(todayPlacedValue)}
                   </span>
                 </div>
               </div>
@@ -5232,7 +4958,7 @@ export default function OrdersDashboard() {
                       Everyday Placed Orders History (Daily Ledger)
                     </h3>
                     <p className="text-[11px] text-secondary font-bold font-mono">
-                      {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })} • Chronological Daily Dispatch & Placed Indents
+                      {new Date().toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' })} • Chronological Daily Dispatch & Placed Indents
                     </p>
                   </div>
                 </div>
