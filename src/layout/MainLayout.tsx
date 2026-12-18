@@ -1,21 +1,20 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, lazy, Suspense } from 'react';
 import { Outlet, useLocation, useNavigate, Navigate } from 'react-router-dom';
-import { signOut } from 'firebase/auth';
 import Sidebar from './Sidebar';
 import Navbar from './Navbar';
-import { CartProvider, useCart } from '../context/CartContext';
+import { useCart } from '../context/CartContext';
 import { motion, AnimatePresence } from 'motion/react';
-import CommandPalette from '../components/CommandPalette';
-import GlobalCartDrawer from '../components/GlobalCartDrawer';
-import { auth, setCollectionDoc, getCollectionDocs, getSingleDoc } from '../lib/firebase';
 import { getVerifiedUserRole, performSecureLogout } from '../lib/auth';
 import { cn } from '../lib/utils';
 import { Store, Package, LogOut, Percent, User, Building, Phone, X, Check, Sun, Moon, Search, Plus, Trash2, Warehouse, MapPin, ShoppingBasket, ShoppingBag, Building2, ShieldCheck, Edit3, Lock, Unlock, Settings, CheckCircle2, Copy, Calendar, Clock, Download, ClipboardList, Truck, Menu, Bell, LayoutGrid, Home, Calculator, TrendingUp } from 'lucide-react';
 import { getDeliveryLocations, saveDeliveryLocations, addDeliveryLocation, removeDeliveryLocation, DeliveryLocation, getSelectedDeliveryLocationId, setSelectedDeliveryLocationId } from '../utils/deliveryLocations';
-import PwaInstallModal from '../components/PwaInstallModal';
-import MerchantNotificationsModal from '../components/MerchantNotificationsModal';
+import { perfMark } from '../utils/perfMonitor';
 import { getBroadcastNotifications, getReadNotificationIds } from '../utils/storeNotifications';
 import PageFallback from '../components/PageFallback';
+
+const CommandPalette = lazy(() => import('../components/CommandPalette'));
+const PwaInstallModal = lazy(() => import('../components/PwaInstallModal'));
+const MerchantNotificationsModal = lazy(() => import('../components/MerchantNotificationsModal'));
 
 function MerchantHeader({ onSearchClick }: { onSearchClick?: () => void }) {
   const navigate = useNavigate();
@@ -397,12 +396,16 @@ function MerchantHeader({ onSearchClick }: { onSearchClick?: () => void }) {
         </div>
       </header>
 
-      {/* Merchant Notifications Modal */}
-      <MerchantNotificationsModal
-        isOpen={isNotifModalOpen}
-        onClose={() => setIsNotifModalOpen(false)}
-        onUnreadCountChange={setUnreadNotifCount}
-      />
+      {/* Merchant Notifications Modal (lazy-loaded on open) */}
+      {isNotifModalOpen && (
+        <Suspense fallback={null}>
+          <MerchantNotificationsModal
+            isOpen={isNotifModalOpen}
+            onClose={() => setIsNotifModalOpen(false)}
+            onUnreadCountChange={setUnreadNotifCount}
+          />
+        </Suspense>
+      )}
 
     </>
   );
@@ -907,20 +910,41 @@ function MainLayoutContent({ onSearchClick }: { onSearchClick: () => void }) {
 }
 
 export default function MainLayout() {
+  useEffect(() => {
+    perfMark('shell:mounted');
+  }, []);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isPwaModalOpen, setIsPwaModalOpen] = useState(false);
 
   useEffect(() => {
     const handleOpenPwa = () => setIsPwaModalOpen(true);
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'k' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        setIsCommandPaletteOpen((prev) => !prev);
+      }
+    };
     window.addEventListener('open-pwa-install-modal', handleOpenPwa);
-    return () => window.removeEventListener('open-pwa-install-modal', handleOpenPwa);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('open-pwa-install-modal', handleOpenPwa);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
   }, []);
 
   return (
     <>
       <MainLayoutContent onSearchClick={() => setIsCommandPaletteOpen(true)} />
-      <CommandPalette isOpen={isCommandPaletteOpen} setIsOpen={setIsCommandPaletteOpen} />
-      <PwaInstallModal isOpen={isPwaModalOpen} onClose={() => setIsPwaModalOpen(false)} />
+      {isCommandPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette isOpen={isCommandPaletteOpen} setIsOpen={setIsCommandPaletteOpen} />
+        </Suspense>
+      )}
+      {isPwaModalOpen && (
+        <Suspense fallback={null}>
+          <PwaInstallModal isOpen={isPwaModalOpen} onClose={() => setIsPwaModalOpen(false)} />
+        </Suspense>
+      )}
     </>
   );
 }

@@ -1,4 +1,5 @@
 // Client-side authentication service interfacing with secure server authentication
+import { perfStart, perfEnd } from '../utils/perfMonitor';
 
 export interface AuthenticatedUser {
   sub?: string;
@@ -357,10 +358,35 @@ export function setAuthSession(token: string, user: AuthenticatedUser): void {
     // Also set display variables for UI headers while role verification is strictly checked against token
     localStorage.setItem('userRole', user.role);
     localStorage.setItem('userName', user.name);
+    if (user.sub) {
+      localStorage.setItem('userId', user.sub);
+    }
     const resolvedEmail = (user.role === 'admin' || user.username === 'tejasadinarayan')
       ? (user.email && !user.email.includes('riceaggregator.com') ? user.email : 'nani@tejasc.in')
       : (user.email?.replace(/@riceaggregator\.com$/i, '@tejasc.in') || user.email);
     localStorage.setItem('userEmail', resolvedEmail);
+    try {
+      const ownerKey = `${user.role}:${user.sub || user.username || resolvedEmail}`.toLowerCase();
+      const prevOwner = (localStorage.getItem('tejas_cache_owner_v1') || '').trim().toLowerCase();
+      if (prevOwner && prevOwner !== ownerKey) {
+        const keysToPurge: string[] = [
+          'placed_orders',
+          'ledgers',
+          'arrival_entry_data_v4',
+          'arrival_entry_sheets_v4',
+          'procurement_requests',
+          'stakeholders_v2',
+          'cached_operational_orders',
+          'product_inventory',
+        ];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith('firestore_cache_')) keysToPurge.push(k);
+        }
+        keysToPurge.forEach((k) => localStorage.removeItem(k));
+      }
+      localStorage.setItem('tejas_cache_owner_v1', ownerKey);
+    } catch {}
     window.dispatchEvent(new Event('role-changed'));
   } catch (e) {
     console.warn('Error setting auth session:', e);
@@ -386,10 +412,11 @@ export function clearAuthSession(): void {
 
 // Perform complete secure logout resetting all role-specific state and caches
 export async function performSecureLogout(): Promise<void> {
-  // 1. Firebase Auth Sign-Out
+  // 1. Firebase Auth Sign-Out & Clear In-Memory Firestore Caches
   try {
-    const { auth } = await import('./firebase');
+    const { auth, clearUserScopedDataCaches } = await import('./firebase');
     const { signOut } = await import('firebase/auth');
+    clearUserScopedDataCaches();
     await signOut(auth).catch(() => {});
   } catch {}
 
@@ -424,13 +451,27 @@ export async function performSecureLogout(): Promise<void> {
       'tejas_ticker_messages',
       'tejas_rate_list_graphic',
       'tejas_hero_product_id',
-      'tejas_employee_credentials_v1'
+      'tejas_employee_credentials_v1',
+      'cached_operational_orders',
+      'patti_book_registry_v1',
+      'tejas_cache_owner_v1',
+      'product_inventory'
     ];
     adminStaffKeys.forEach(k => {
       try {
         localStorage.removeItem(k);
       } catch {}
     });
+    try {
+      const dynamicCacheKeys: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('firestore_cache_') || k.startsWith('tejas_orders_cache_'))) {
+          dynamicCacheKeys.push(k);
+        }
+      }
+      dynamicCacheKeys.forEach((k) => localStorage.removeItem(k));
+    } catch {}
 
     // 4. Clear Merchant Cached Shopping & Profile Data
     const merchantKeys = [
@@ -636,6 +677,7 @@ export async function loginWithServer(
   };
 
   try {
+    const loginStartedAt = perfStart();
     const res = await fetch('/api/auth/login', {
       method: 'POST',
       headers: {
@@ -663,6 +705,7 @@ export async function loginWithServer(
     }
 
     if (res.ok && data && data.success && data.token) {
+      perfEnd('api:auth_login', loginStartedAt, { roleHint: roleHint || 'unknown' });
       setAuthSession(data.token, data.user);
       return {
         success: true,
@@ -907,8 +950,15 @@ export async function establishFirebaseSession(options: {
 
     if (options.customToken) {
       try {
+        const customStartedAt = perfStart();
         const cred = await signInWithCustomToken(auth, options.customToken);
-        const idToken = await cred.user.getIdToken(true);
+        // signInWithCustomToken already exchanges the custom token for a fresh ID token with claims;
+        // avoid an unnecessary duplicate getIdToken(true) roundtrip during login.
+        let idToken = await cred.user.getIdToken(false).catch(() => '');
+        if (!idToken) {
+          idToken = await cred.user.getIdToken(true);
+        }
+        perfEnd('login:firebase_custom_token', customStartedAt);
         return { success: true, uid: cred.user.uid, idToken };
       } catch (customErr: any) {
         console.warn('[Firebase Auth] Custom token sign-in failed:', customErr?.code || customErr?.message);

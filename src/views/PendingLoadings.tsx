@@ -106,11 +106,11 @@ export default function PendingLoadings() {
   const [existingArrivalRows, setExistingArrivalRows] = useState<any[]>([]);
   const [isLoadingExisting, setIsLoadingExisting] = useState<boolean>(false);
 
-  // Load orders from canonical operational order service
-  const loadOrdersData = async (forceFresh: boolean | any = true) => {
-    setIsLoading(true);
+  // Load orders via SWR cache first (reuses Dashboard's warm cache), passing forceFresh=true on explicit refresh
+  const loadOrdersData = async (forceFresh: boolean | any = false) => {
+    setIsLoading((prev) => (orders.length === 0 ? true : prev));
     try {
-      const fresh = typeof forceFresh === 'boolean' ? forceFresh : true;
+      const fresh = typeof forceFresh === 'boolean' ? forceFresh : false;
       const allOrders = await fetchOperationalOrders(fresh);
       // Keep only POs where arrival has NOT been recorded, partial arrival, or pending load exists
       const pendingOnly = allOrders.filter(po => (po.poQtl > po.arrivalQtl) || po.status === 'Pending Loading' || po.status === 'Partial Arrival' || po.arrivalQtl === 0);
@@ -123,7 +123,7 @@ export default function PendingLoadings() {
   };
 
   useEffect(() => {
-    loadOrdersData();
+    loadOrdersData(false);
   }, []);
 
   // Reactively reload when orders are placed or deleted from Placed Orders
@@ -263,6 +263,36 @@ export default function PendingLoadings() {
 
     return Object.values(groups).sort((a, b) => b.timestamp - a.timestamp);
   }, [filteredOrders]);
+
+  const [visibleRowLimit, setVisibleRowLimit] = useState(80);
+  useEffect(() => {
+    setVisibleRowLimit(80);
+  }, [searchQuery, selectedBuyer, selectedSupplier, selectedBrand, dateRange, customDate]);
+
+  const displayedGroupedOrders = useMemo(() => {
+    const out: Array<{
+      dateKey: string;
+      timestamp: number;
+      items: OperationalPO[];
+      totalCount: number;
+      groupPendingQtl: number;
+    }> = [];
+    let remaining = visibleRowLimit;
+    for (const group of groupedOrders) {
+      if (remaining <= 0) break;
+      const groupPendingQtl = group.items.reduce((s, it) => s + Math.max(0, it.poQtl - it.arrivalQtl), 0);
+      const sliceItems = group.items.length <= remaining ? group.items : group.items.slice(0, remaining);
+      remaining -= sliceItems.length;
+      out.push({
+        dateKey: group.dateKey,
+        timestamp: group.timestamp,
+        items: sliceItems,
+        totalCount: group.items.length,
+        groupPendingQtl,
+      });
+    }
+    return out;
+  }, [groupedOrders, visibleRowLimit]);
 
   // Operational Metrics
   const metrics = useMemo(() => {
@@ -1144,8 +1174,8 @@ export default function PendingLoadings() {
           </div>
         ) : (
           <div className="space-y-6">
-            {groupedOrders.map(group => {
-              const groupPendingQtl = group.items.reduce((s, it) => s + Math.max(0, it.poQtl - it.arrivalQtl), 0);
+            {displayedGroupedOrders.map(group => {
+              const { groupPendingQtl, totalCount } = group;
 
               return (
                 <div key={group.dateKey} className="space-y-2">
@@ -1157,7 +1187,7 @@ export default function PendingLoadings() {
                         {group.dateKey}
                       </h2>
                       <span className="text-xs text-slate-500 font-medium">
-                        ({group.items.length} {group.items.length === 1 ? 'Pending PO' : 'Pending POs'})
+                        ({totalCount} {totalCount === 1 ? 'Pending PO' : 'Pending POs'})
                       </span>
                     </div>
 
@@ -1568,6 +1598,29 @@ export default function PendingLoadings() {
                 </div>
               );
             })}
+            {filteredOrders.length > visibleRowLimit && (
+              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 p-4 rounded-2xl bg-white dark:bg-[#121214] border border-slate-200/80 dark:border-white/10 shadow-2xs">
+                <span className="text-xs font-semibold text-slate-500">
+                  Showing {Math.min(visibleRowLimit, filteredOrders.length)} of {filteredOrders.length} pending orders
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleRowLimit((c) => c + 100)}
+                    className="px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-all cursor-pointer"
+                  >
+                    Load +100 More
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVisibleRowLimit(filteredOrders.length)}
+                    className="px-4 py-1.5 rounded-xl bg-slate-100 dark:bg-neutral-800 border border-slate-200 dark:border-neutral-700 text-xs font-bold text-slate-800 dark:text-slate-200 hover:bg-slate-200 transition-all cursor-pointer"
+                  >
+                    Show All ({filteredOrders.length})
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

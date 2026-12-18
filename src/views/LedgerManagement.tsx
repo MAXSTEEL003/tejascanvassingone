@@ -33,6 +33,8 @@ import {
   purgeRecordsBeforeNov3
 } from '../utils/orderOperations';
 import PrintEntriesPdfModal, { getOperationalEntryDateKey } from '../components/PrintEntriesPdfModal';
+import { formatDateKeyIST, shiftDateKeyDays } from '../utils/orderChronology';
+import { perfMark, perfStart, perfEnd } from '../utils/perfMonitor';
 
 export default function LedgerManagement() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -84,13 +86,18 @@ export default function LedgerManagement() {
     }
   }, [searchParams]);
 
-  // Load orders on mount
-  const loadOrdersData = async (forceFresh: boolean | any = true) => {
-    setIsLoading(true);
+  // Load orders on mount via SWR cache first (reusing Dashboard's live collectionCache when present);
+  // forceFresh=true runs on explicit user refresh or order/ledger mutation events.
+  const loadOrdersData = async (forceFresh: boolean | any = false) => {
+    const startedAt = perfStart();
+    perfMark('ledger:load_start');
+    setIsLoading((prev) => (orders.length === 0 ? true : prev));
     try {
-      const fresh = typeof forceFresh === 'boolean' ? forceFresh : true;
+      const fresh = typeof forceFresh === 'boolean' ? forceFresh : false;
       const data = await fetchOperationalOrders(fresh);
       setOrders(data);
+      perfMark('ledger:data_ready');
+      perfEnd('ledger:load', startedAt, { rows: data.length });
     } catch (e) {
       console.error('Failed to load operational ledger orders:', e);
     } finally {
@@ -99,7 +106,8 @@ export default function LedgerManagement() {
   };
 
   useEffect(() => {
-    loadOrdersData(true);
+    perfMark('ledger:mounted');
+    loadOrdersData(false);
   }, []);
 
   // Reactively reload when orders are placed or deleted from Placed Orders
@@ -141,11 +149,10 @@ export default function LedgerManagement() {
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [orders]);
 
-  // Date boundary helpers for Date Filter
+  // Date boundary helpers in Asia/Kolkata for consistent Today / Yesterday filters
+  const todayKey = formatDateKeyIST(new Date());
+  const yesterdayKey = shiftDateKeyDays(todayKey, -1);
   const now = new Date();
-  const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  const yesterdayDate = new Date(now.getTime() - 86400000);
-  const yesterdayKey = `${yesterdayDate.getFullYear()}-${String(yesterdayDate.getMonth() + 1).padStart(2, '0')}-${String(yesterdayDate.getDate()).padStart(2, '0')}`;
   const weekStart = now.getTime() - 7 * 86400000;
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
 
@@ -287,6 +294,40 @@ export default function LedgerManagement() {
     // Sort groups chronologically (newest date first)
     return Object.values(groups).sort((a, b) => b.timestamp - a.timestamp);
   }, [filteredOrders]);
+
+  // Incremental table row windowing so initial render stays fast on large datasets while subtotals remain full-dataset
+  const [visibleRowLimit, setVisibleRowLimit] = useState(80);
+  useEffect(() => {
+    setVisibleRowLimit(80);
+  }, [searchQuery, selectedBuyer, selectedSupplier, selectedBrand, statusFilter, dateRange, customDate, customDateEnd]);
+
+  const displayedGroupedOrders = React.useMemo(() => {
+    const out: Array<{
+      dateKey: string;
+      timestamp: number;
+      items: OperationalPO[];
+      totalCount: number;
+      groupPoTotal: number;
+      groupArrTotal: number;
+    }> = [];
+    let remaining = visibleRowLimit;
+    for (const group of groupedOrders) {
+      if (remaining <= 0) break;
+      const groupPoTotal = group.items.reduce((s, it) => s + it.poQtl, 0);
+      const groupArrTotal = group.items.reduce((s, it) => s + it.arrivalQtl, 0);
+      const sliceItems = group.items.length <= remaining ? group.items : group.items.slice(0, remaining);
+      remaining -= sliceItems.length;
+      out.push({
+        dateKey: group.dateKey,
+        timestamp: group.timestamp,
+        items: sliceItems,
+        totalCount: group.items.length,
+        groupPoTotal,
+        groupArrTotal,
+      });
+    }
+    return out;
+  }, [groupedOrders, visibleRowLimit]);
 
   // Operational Summary Metrics (Section 9)
   const summary = React.useMemo(() => {
@@ -838,9 +879,8 @@ export default function LedgerManagement() {
           </div>
         ) : (
           <div className="space-y-6">
-            {groupedOrders.map(group => {
-              const groupPoTotal = group.items.reduce((s, it) => s + it.poQtl, 0);
-              const groupArrTotal = group.items.reduce((s, it) => s + it.arrivalQtl, 0);
+            {displayedGroupedOrders.map(group => {
+              const { groupPoTotal, groupArrTotal, totalCount } = group;
 
               return (
                 <div key={group.dateKey} className="space-y-2">
@@ -852,7 +892,7 @@ export default function LedgerManagement() {
                         {group.dateKey}
                       </h2>
                       <span className="text-xs text-slate-500 font-medium">
-                        ({group.items.length} {group.items.length === 1 ? 'Order' : 'Orders'})
+                        ({totalCount} {totalCount === 1 ? 'Order' : 'Orders'})
                       </span>
                     </div>
 
@@ -1151,6 +1191,29 @@ export default function LedgerManagement() {
                 </div>
               );
             })}
+            {filteredOrders.length > visibleRowLimit && (
+              <div className="flex flex-col sm:flex-row items-center justify-between gap-3 p-4 rounded-2xl bg-white dark:bg-[#121214] border border-slate-200/80 dark:border-white/10 shadow-2xs">
+                <span className="text-xs font-semibold text-slate-500">
+                  Showing {Math.min(visibleRowLimit, filteredOrders.length)} of {filteredOrders.length} ledger rows (KPIs reflect all {filteredOrders.length} rows)
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleRowLimit((c) => c + 100)}
+                    className="px-4 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold transition-all cursor-pointer"
+                  >
+                    Load +100 More
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVisibleRowLimit(filteredOrders.length)}
+                    className="px-4 py-1.5 rounded-xl bg-slate-100 dark:bg-neutral-800 border border-slate-200 dark:border-neutral-700 text-xs font-bold text-slate-800 dark:text-slate-200 hover:bg-slate-200 transition-all cursor-pointer"
+                  >
+                    Show All ({filteredOrders.length})
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

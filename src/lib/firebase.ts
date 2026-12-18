@@ -27,6 +27,7 @@ import { sanitizeSupplierName, getDeletedArrivalIds, removeDeletedArrivalId, rem
 import { getMonthYearFromDate, normalizeDate } from '../utils/dateUtils';
 import { getCurrentMonthYearSheetName } from '../utils/arrivalSheetsManager';
 import { buildAutoLinkedLedgerEntriesForOrder } from '../utils/poLedgerLinkage';
+import { perfStart, perfEnd, perfRecordFirestoreOp } from '../utils/perfMonitor';
 
 // Initialize Firebase App safely (singleton)
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
@@ -278,6 +279,70 @@ const collectionCache = new Map<string, CollectionCacheEntry>();
 const inFlightQueries = new Map<string, Promise<any[]>>();
 const CACHE_TTL_MS = 60000; // 60-second in-memory freshness window
 
+const CACHE_OWNER_STORAGE_KEY = 'tejas_cache_owner_v1';
+const USER_SCOPED_DATA_KEYS = [
+  'placed_orders',
+  'ledgers',
+  'arrival_entry_data_v4',
+  'arrival_entry_sheets_v4',
+  'procurement_requests',
+  'stakeholders_v2',
+  'cached_operational_orders',
+  'product_inventory',
+];
+
+function getActiveCacheOwnerKey(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const role = getCurrentCallerRole() || localStorage.getItem('userRole') || '';
+    const uid = auth.currentUser?.uid || localStorage.getItem('userId') || localStorage.getItem('userEmail') || '';
+    if (!role && !uid) return '';
+    return `${role}:${uid}`.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+export function clearUserScopedDataCaches(): void {
+  invalidateCollectionCache();
+  if (typeof window === 'undefined') return;
+  try {
+    USER_SCOPED_DATA_KEYS.forEach((k) => {
+      try { localStorage.removeItem(k); } catch {}
+    });
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (k.startsWith('firestore_cache_') || k.startsWith('tejas_orders_cache_'))) {
+        toRemove.push(k);
+      }
+    }
+    toRemove.forEach((k) => {
+      try { localStorage.removeItem(k); } catch {}
+    });
+    localStorage.removeItem(CACHE_OWNER_STORAGE_KEY);
+  } catch {}
+}
+
+export function ensureSessionCacheOwner(explicitOwner?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const currentOwner = (explicitOwner || getActiveCacheOwnerKey()).trim().toLowerCase();
+    if (!currentOwner) return;
+    const prevOwner = (localStorage.getItem(CACHE_OWNER_STORAGE_KEY) || '').trim().toLowerCase();
+    if (prevOwner && prevOwner !== currentOwner) {
+      clearUserScopedDataCaches();
+    }
+    localStorage.setItem(CACHE_OWNER_STORAGE_KEY, currentOwner);
+  } catch {}
+}
+
+export function seedCollectionCache(collectionName: string, items: any[]): void {
+  if (!collectionName || !Array.isArray(items)) return;
+  ensureSessionCacheOwner();
+  collectionCache.set(collectionName, { data: items, timestamp: Date.now() });
+}
+
 export function invalidateCollectionCache(collectionName?: string) {
   if (collectionName) {
     collectionCache.delete(collectionName);
@@ -292,6 +357,7 @@ export function invalidateCollectionCache(collectionName?: string) {
 function getLocalBackup(collectionName: string): any[] | null {
   if (typeof window === 'undefined') return null;
   try {
+    ensureSessionCacheOwner();
     // 1. Honor explicit user wipes
     if (collectionName === 'placed_orders') {
       if (localStorage.getItem('cleared_placed_orders') === 'true' || localStorage.getItem('placed_orders_cleared_all') === 'true') {
@@ -436,17 +502,20 @@ function getLocalBackup(collectionName: string): any[] | null {
   return null;
 }
 
+let authStateSettledOnce = false;
+
 // Ensure Firebase Auth IndexedDB persistence has initialized before Firestore calls when a signed-in role exists
 async function waitForFirebaseAuthIfSessionPresent(): Promise<void> {
   try {
     if (typeof window === 'undefined') return;
     const callerRole = getCurrentCallerRole();
-    if (!callerRole || auth.currentUser) return;
+    if (!callerRole || auth.currentUser || authStateSettledOnce) return;
     if (typeof auth.authStateReady === 'function') {
       await Promise.race([
         auth.authStateReady(),
-        new Promise((resolve) => setTimeout(resolve, 1500))
+        new Promise((resolve) => setTimeout(resolve, 1200))
       ]).catch(() => {});
+      authStateSettledOnce = true;
     }
   } catch {}
 }
@@ -497,9 +566,18 @@ async function getScopedCollectionSnapshots(collectionName: string): Promise<any
 async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[]> {
   const inFlight = inFlightQueries.get(collectionName);
   if (inFlight) {
+    perfRecordFirestoreOp({
+      collection: collectionName,
+      op: 'getCollectionDocs',
+      outcome: 'deduped_inflight',
+      docCount: 0,
+      durationMs: 0,
+      forceFresh: false,
+    });
     return inFlight;
   }
 
+  const startedAt = perfStart();
   const queryPromise = (async () => {
     try {
       await waitForFirebaseAuthIfSessionPresent();
@@ -567,13 +645,31 @@ async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[
         }
       }
       collectionCache.set(collectionName, { data: items, timestamp: Date.now() });
+      perfRecordFirestoreOp({
+        collection: collectionName,
+        op: 'getCollectionDocs',
+        outcome: 'network',
+        docCount: items.length,
+        durationMs: perfEnd(`firestore:${collectionName}`, startedAt, { docCount: items.length }),
+        forceFresh: false,
+      });
 
-      // Save to localStorage for instant cold start on next refresh/launch
+      // Save to localStorage for instant cold start on next refresh/launch without duplicating huge canonical collections
       if (typeof window !== 'undefined') {
+        ensureSessionCacheOwner();
         try {
-          localStorage.setItem(`firestore_cache_${collectionName}`, JSON.stringify(items));
-          if (collectionName === 'placed_orders' && items.length > 0) {
-            localStorage.setItem('placed_orders', JSON.stringify(items));
+          if (collectionName === 'placed_orders') {
+            if (items.length > 0) {
+              localStorage.setItem('placed_orders', JSON.stringify(items));
+            }
+          } else if (collectionName === 'ledgers') {
+            localStorage.setItem('ledgers', JSON.stringify(items));
+          } else if (collectionName === 'procurement_requests') {
+            localStorage.setItem('procurement_requests', JSON.stringify(items));
+          } else if (collectionName === 'product_inventory') {
+            localStorage.setItem('product_inventory', JSON.stringify(items));
+          } else {
+            localStorage.setItem(`firestore_cache_${collectionName}`, JSON.stringify(items));
           }
 
           // When stakeholders are fetched from Firestore, seamlessly merge into stakeholders_v2 so all devices stay in sync
@@ -666,6 +762,14 @@ export async function getCollectionDocs(collectionName: string, forceFresh = fal
   if (!forceFresh) {
     const cached = collectionCache.get(collectionName);
     if (cached && (Date.now() - cached.timestamp < CACHE_TTL_MS)) {
+      perfRecordFirestoreOp({
+        collection: collectionName,
+        op: 'getCollectionDocs',
+        outcome: 'hit_memory',
+        docCount: cached.data.length,
+        durationMs: 0,
+        forceFresh: false,
+      });
       return cached.data;
     }
 
@@ -674,6 +778,14 @@ export async function getCollectionDocs(collectionName: string, forceFresh = fal
     if (localData && localData.length > 0) {
       // Seed in-memory cache temporarily
       collectionCache.set(collectionName, { data: localData, timestamp: Date.now() });
+      perfRecordFirestoreOp({
+        collection: collectionName,
+        op: 'getCollectionDocs',
+        outcome: 'hit_local',
+        docCount: localData.length,
+        durationMs: 0,
+        forceFresh: false,
+      });
 
       // Silently revalidate fresh Firestore data in background
       fetchAndSyncFreshCollection(collectionName).catch(err => {
@@ -688,6 +800,15 @@ export async function getCollectionDocs(collectionName: string, forceFresh = fal
     if (inFlight) {
       return inFlight;
     }
+  } else {
+    perfRecordFirestoreOp({
+      collection: collectionName,
+      op: 'getCollectionDocs',
+      outcome: 'skipped',
+      docCount: 0,
+      durationMs: 0,
+      forceFresh: true,
+    });
   }
 
   // If forceFresh or no local data exists, await fresh fetch directly

@@ -96,10 +96,11 @@ function AdminPortalRoute() {
 }
 
 export default function App() {
-  // Auto-migrate legacy placeholder email in localStorage to official nani@tejasc.in
+  // Auto-migrate legacy placeholder email in localStorage once per session to official nani@tejasc.in
   useEffect(() => {
     try {
-      if (typeof window !== 'undefined') {
+      if (typeof window !== 'undefined' && !sessionStorage.getItem('tejas_legacy_email_checked_v1')) {
+        sessionStorage.setItem('tejas_legacy_email_checked_v1', '1');
         const uEmail = localStorage.getItem('userEmail');
         if (uEmail && uEmail.includes('riceaggregator.com')) {
           localStorage.setItem('userEmail', 'nani@tejasc.in');
@@ -142,35 +143,6 @@ export default function App() {
         }
       }
     } catch (e) {}
-  }, []);
-
-  // Sync deleted arrival sheets tombstones from Firestore only for authenticated Admin/Staff sessions
-  useEffect(() => {
-    let active = true;
-    try {
-      const verifiedRole = getVerifiedUserRole();
-      if (typeof window !== 'undefined' && (verifiedRole === 'admin' || verifiedRole === 'employee')) {
-        import('./lib/firebase').then(async ({ auth, db }) => {
-          if (typeof auth.authStateReady === 'function') {
-            await Promise.race([
-              auth.authStateReady(),
-              new Promise((resolve) => setTimeout(resolve, 1500))
-            ]).catch(() => {});
-          }
-          if (!active || !auth.currentUser) return;
-          const { doc, getDoc } = await import('firebase/firestore');
-          const snap = await getDoc(doc(db, 'app_metadata', 'deleted_arrival_sheets'));
-          if (snap && snap.exists()) {
-            const ids = snap.data()?.ids;
-            if (Array.isArray(ids) && ids.length > 0) {
-              const { addDeletedSheetIds } = await import('./lib/utils');
-              addDeletedSheetIds(ids);
-            }
-          }
-        }).catch(() => {});
-      }
-    } catch (e) {}
-    return () => { active = false; };
   }, []);
 
   // Support custom admin subdomain (admin.tejascanvassing.com)

@@ -95,6 +95,7 @@ export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
     };
 
     const fetchBackendUnread = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       try {
         const res = await fetch('/api/integration/miller-updates');
         if (res.ok) {
@@ -111,13 +112,14 @@ export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
     };
 
     updateUnread();
-    fetchBackendUnread();
+    const initialTimer = setTimeout(fetchBackendUnread, 1800);
 
-    const interval = setInterval(fetchBackendUnread, 8000);
+    const interval = setInterval(fetchBackendUnread, 30000);
     window.addEventListener('storage', updateUnread);
     window.addEventListener('miller-updates-changed', updateUnread);
 
     return () => {
+      clearTimeout(initialTimer);
       clearInterval(interval);
       window.removeEventListener('storage', updateUnread);
       window.removeEventListener('miller-updates-changed', updateUnread);

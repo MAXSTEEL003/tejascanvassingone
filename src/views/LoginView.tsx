@@ -42,6 +42,7 @@ import {
   isAuthorizedAdminGoogleAccount,
   setAuthSession,
 } from '../lib/auth';
+import { perfMark } from '../utils/perfMonitor';
 
 declare global {
   interface Window {
@@ -337,9 +338,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
       setSuccessMsg(`Welcome back, ${resolvedName}!`);
       const target = redirectTarget || '/store';
-      setTimeout(() => {
-        navigate(target, { replace: true });
-      }, 500);
+      navigate(target, { replace: true });
     } catch (err: any) {
       setErrorMsg(err.message || 'Unable to sign in. Please check credentials.');
     } finally {
@@ -498,9 +497,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
       setSuccessMsg(`Merchant registration received for ${name}! Account is awaiting verification.`);
       const target = redirectTarget || '/store';
-      setTimeout(() => {
-        navigate(target, { replace: true });
-      }, 500);
+      navigate(target, { replace: true });
     } catch (err: any) {
       setErrorMsg(err.message || 'Registration failed. Please try again.');
     } finally {
@@ -578,10 +575,8 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       const target = (redirectTarget && !redirectTarget.includes('admintejas1679') && redirectTarget.startsWith('/')) 
         ? redirectTarget 
         : '/admin';
-      setTimeout(() => {
-        setLoading(false);
-        navigate(target, { replace: true });
-      }, 400);
+      setLoading(false);
+      navigate(target, { replace: true });
     } catch (err: any) {
       console.error("Admin Google Sign-in error:", err);
       if (err?.code === 'auth/popup-closed-by-user') {
@@ -688,9 +683,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
       setSuccessMsg(`Welcome, ${finalName}`);
       const target = redirectTarget || '/store';
-      setTimeout(() => {
-        navigate(target, { replace: true });
-      }, 500);
+      navigate(target, { replace: true });
     } catch (err: any) {
       clearAuthSession();
       if (err?.code === 'auth/popup-closed-by-user') {
@@ -707,6 +700,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
   // Staff / Admin / Employee Sign-In
   const handleStaffSignIn = async (e: React.FormEvent, roleToSign: 'admin' | 'employee') => {
     e.preventDefault();
+    perfMark('login:submit');
     setLoading(true);
     setErrorMsg(null);
     setSuccessMsg(null);
@@ -755,10 +749,8 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           const target = (redirectTarget && !redirectTarget.includes('admintejas1679') && redirectTarget.startsWith('/')) 
             ? redirectTarget 
             : '/admin';
-          setTimeout(() => {
-            setLoading(false);
-            navigate(target, { replace: true });
-          }, 400);
+          setLoading(false);
+          navigate(target, { replace: true });
         } else {
           localStorage.setItem('userRole', 'employee');
           localStorage.setItem('userName', result.user.name || 'Operations Staff');
@@ -772,10 +764,8 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           const target = (redirectTarget && !redirectTarget.includes('employee1977') && redirectTarget.startsWith('/'))
             ? redirectTarget
             : '/employee/dashboard';
-          setTimeout(() => {
-            setLoading(false);
-            navigate(target, { replace: true });
-          }, 400);
+          setLoading(false);
+          navigate(target, { replace: true });
         }
       } else {
         setLoading(false);
@@ -810,10 +800,8 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       if (result.success && result.user) {
         setSuccessMsg(`Welcome, ${result.user.name || rawInput}! Launching Miller Portal...`);
         const target = redirectTarget && redirectTarget.startsWith('/') ? redirectTarget : '/miller';
-        setTimeout(() => {
-          setLoading(false);
-          navigate(target, { replace: true });
-        }, 400);
+        setLoading(false);
+        navigate(target, { replace: true });
       } else {
         setLoading(false);
         setErrorMsg(result.error || 'Failed to authenticate miller credentials. Please check mill name or code.');

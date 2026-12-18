@@ -1,19 +1,15 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, Suspense } from 'react';
 import { ShoppingCart, TrendingUp, Activity, ChevronRight, MoreVertical, Package, Truck, AlertCircle, Search, Filter, CheckCircle2, ChevronDown, ChevronUp, Plus, PlusCircle, X, Lock, CreditCard, RefreshCw, Trash2, Loader2, Clock, History, Eye, ArrowUpRight, Archive, Copy, MessageSquare, User, Inbox, Check, Edit3, Calendar } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { AreaChart, Area, XAxis, ResponsiveContainer, Tooltip, CartesianGrid } from 'recharts';
 import { cn, formatINR, getRegisteredSuppliers, getPrimaryRegisteredSupplier, sanitizeSupplierName, removeDeletedPlacedOrderId } from '../lib/utils';
 import { useNavigate } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
-import { getCollectionDocs, syncCollection, setCollectionDoc, deleteCollectionDoc, createLedgerEntriesForOrder, db, runPlacedOrderTransaction } from '../lib/firebase';
+import { getCollectionDocs, seedCollectionCache, setCollectionDoc, deleteCollectionDoc, createLedgerEntriesForOrder, db, runPlacedOrderTransaction } from '../lib/firebase';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard } from '../utils/orderNotificationMerge';
 import { ensureOrderHasPermanentSubOrderIds } from '../utils/poLedgerLinkage';
-import { doc, deleteDoc, collection, getDocs, getDocsFromServer, onSnapshot } from 'firebase/firestore';
+import { doc, deleteDoc, collection, onSnapshot, query, where } from 'firebase/firestore';
 import SearchableSelect from '../components/SearchableSelect';
-import { generateSupplierPOEmailHtml, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
-import { dispatchOrderPlacedWhatsApp, sanitizeBrandName } from '../lib/whatsapp';
 import { isPreviewEnvironment } from '../utils/previewIsolation';
-import { triggerDurableOrderNotifications } from '../services/durableNotificationClient';
 import {
   invalidateOperationalOrdersCache,
   generateRandomPoNumber,
@@ -27,12 +23,14 @@ import {
 } from '../utils/orderOperations';
 import { getAuthToken, getAuthUser, getValidAuthToken } from '../lib/auth';
 import merchantsDirectory from '../data/merchants_directory.json';
-import { dispatchPurchaseOrderEmail } from '../services/poEmailClient';
 import {
   formatLegacyDashDateIST,
   getOrderPlacementSortKey,
 } from '../utils/orderChronology';
 import { computeDashboardOrderMetrics } from '../utils/dashboardOrderMetrics';
+import { perfMark, perfStart, perfEnd, perfRecordFirestoreOp } from '../utils/perfMonitor';
+
+const OrdersVolumeChart = React.lazy(() => import('../components/OrdersVolumeChart'));
 
 
 // Default base suppliers and buyers fallback
@@ -246,6 +244,9 @@ export const normalizeOrder = (raw: any): any => {
 
 
 export default function OrdersDashboard() {
+  useEffect(() => {
+    perfMark('dashboard:mounted');
+  }, []);
   const navigate = useNavigate();
   const { setIsOpen } = useCart();
   const [selectedOrders, setSelectedOrders] = useState<string[]>([]);
@@ -385,59 +386,34 @@ export default function OrdersDashboard() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isTodayHistoryModalOpen]);
 
+  // Hydrate bill lookups from cached local arrivals on mount without blocking Dashboard critical path
+  // on a full cloud download of arrival_entries (Arrival Entry / Merchant History loads cloud arrivals on demand).
   useEffect(() => {
-    async function loadArrivalEntries() {
+    const syncLocalArrivals = () => {
       try {
         const localArrivals = JSON.parse(localStorage.getItem('arrival_entry_data_v4') || '[]');
-        const cloudArrivals = await getCollectionDocs('arrival_entries').catch(() => []);
-
-        let finalArr = [...localArrivals];
-        if (cloudArrivals && cloudArrivals.length > 0) {
-          const grid = Array(Math.max(30, cloudArrivals.length, localArrivals.length)).fill(0).map((_, i) => {
-            return localArrivals[i] || {};
-          });
-          cloudArrivals.forEach(row => {
-            const idx = parseInt(row.id?.replace('row-', '') || '');
-            if (!isNaN(idx) && idx >= 0) {
-              const { id, ...cloudRow } = row;
-              const localRow = grid[idx];
-
-              const isCloudReal = !!(cloudRow.partyName || cloudRow.millerName || cloudRow.billNo);
-              const isLocalReal = !!(localRow && (localRow.partyName || localRow.millerName || localRow.billNo));
-
-              let shouldOverwrite = false;
-              if (!isLocalReal && isCloudReal) {
-                shouldOverwrite = true;
-              } else if (isLocalReal && isCloudReal) {
-                const localTime = localRow.lastUpdated ? new Date(localRow.lastUpdated).getTime() : 0;
-                const cloudTime = cloudRow.lastUpdated ? new Date(cloudRow.lastUpdated).getTime() : 0;
-                if (cloudTime > localTime || !localRow.lastUpdated) {
-                  shouldOverwrite = true;
-                }
-              } else if (!isLocalReal && !isCloudReal) {
-                shouldOverwrite = true;
-              }
-
-              if (shouldOverwrite) {
-                grid[idx] = row;
-              }
-            }
-          });
-          finalArr = grid.filter(g => g && Object.keys(g).length > 0);
+        if (Array.isArray(localArrivals) && localArrivals.length > 0) {
+          setArrivalEntries(localArrivals);
         }
-        setArrivalEntries(finalArr);
-      } catch (e) {
-        console.warn("Failed to load arrival entries:", e);
-      }
-    }
-    loadArrivalEntries();
+      } catch {}
+    };
+    window.addEventListener('arrival-entry-updated', syncLocalArrivals);
+    return () => window.removeEventListener('arrival-entry-updated', syncLocalArrivals);
   }, []);
 
+  const arrivalBillByPoMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const row of arrivalEntries) {
+      const poKey = row?.purchaseOrderNo ? String(row.purchaseOrderNo).trim() : '';
+      if (poKey && row?.billNo && !map.has(poKey)) {
+        map.set(poKey, String(row.billNo));
+      }
+    }
+    return map;
+  }, [arrivalEntries]);
+
   const getOrderBillNo = (orderId: string) => {
-    const matchingArrival = arrivalEntries.find(row =>
-      row && row.purchaseOrderNo && String(row.purchaseOrderNo).trim() === String(orderId).trim()
-    );
-    return matchingArrival?.billNo || orderId;
+    return arrivalBillByPoMap.get(String(orderId).trim()) || orderId;
   };
 
   const handleOpenMerchantModal = async (buyerName: string) => {
@@ -693,9 +669,10 @@ export default function OrdersDashboard() {
   const [availableSuppliers, setAvailableSuppliers] = useState<{ id: string; name: string }[]>(DEFAULT_SUPPLIERS);
   const [availableBuyers, setAvailableBuyers] = useState<{ id: string; name: string }[]>(DEFAULT_BUYERS);
 
-  // Load registered stakeholders (Suppliers and Buyers)
+  // Load registered stakeholders (Suppliers and Buyers) using SWR cache instead of forceFresh
   useEffect(() => {
-    async function loadStakeholders() {
+    let active = true;
+    async function loadStakeholders(forceRefresh = false) {
       try {
         const rawDeleted = localStorage.getItem('deleted_stakeholder_ids');
         const deletedIds: string[] = rawDeleted ? JSON.parse(rawDeleted) : [];
@@ -707,12 +684,10 @@ export default function OrdersDashboard() {
 
         const cached = JSON.parse(localStorage.getItem('stakeholders_v2') || 'null');
         const regSuppliers = JSON.parse(localStorage.getItem('registered_suppliers') || '[]');
-        const cloudDocs = await getCollectionDocs('stakeholders', true).catch(() => []);
-
         const supMap = new Map<string, { id: string; name: string }>();
         const buyMap = new Map<string, { id: string; name: string }>();
 
-        // Cached local stakeholders
+        // 1. Hydrate immediately from cached local stakeholders + registered suppliers + directory
         if (cached) {
           (cached.suppliers || []).forEach((s: any) => {
             if (s && s.name && !deletedSet.has(String(s.id || '').toLowerCase())) {
@@ -734,95 +709,70 @@ export default function OrdersDashboard() {
           });
         }
 
-        if (supMap.size > 0) setAvailableSuppliers(Array.from(supMap.values()));
+        if (Array.isArray(merchantsDirectory) && merchantsDirectory.length > 0) {
+          merchantsDirectory.forEach((b: any) => {
+            if (b && b.name && !deletedSet.has(String(b.id || '').toLowerCase())) {
+              const normName = b.name.trim().toUpperCase();
+              if (!buyMap.has(normName)) {
+                buyMap.set(normName, { id: b.id || `BUY-${normName}`, name: b.name.trim() });
+              }
+            }
+          });
+        }
+
+        if (!active) return;
+        const initialSuppliers = Array.from(supMap.values());
+        if (initialSuppliers.length > 0) {
+          setAvailableSuppliers(initialSuppliers);
+          setAssignedBatchSupplier((prev) => prev || initialSuppliers[0].name);
+        }
         if (buyMap.size > 0) setAvailableBuyers(Array.from(buyMap.values()));
 
-        // Cloud Firestore stakeholders
-        if (cloudDocs && cloudDocs.length > 0) {
-          cloudDocs.forEach((d: any) => {
-            if (!d || !d.name || deletedSet.has(String(d.id || '').toLowerCase())) return;
-            const type = d.type || (d.id?.startsWith('SUP') ? 'suppliers' : 'buyers');
-            if (type === 'suppliers') {
-              supMap.set(d.name.trim().toUpperCase(), { id: d.id || `SUP-${Date.now()}`, name: d.name.trim() });
-            } else if (type === 'buyers') {
-              buyMap.set(d.name.trim().toUpperCase(), { id: d.id || `BUY-${Date.now()}`, name: d.name.trim() });
-            }
-          });
-        }
+        // 2. Fetch cloud stakeholders via SWR cache (never forceFresh=true on Dashboard mount)
+        const cloudDocs = await getCollectionDocs('stakeholders', forceRefresh).catch(() => []);
+        if (!active || !cloudDocs || cloudDocs.length === 0) return;
 
-        // Automatically incorporate full 547 APMC merchants directory so all buyers are always available
-        try {
-          if (Array.isArray(merchantsDirectory) && merchantsDirectory.length > 0) {
-            merchantsDirectory.forEach((b: any) => {
-              if (b && b.name && !deletedSet.has(String(b.id || '').toLowerCase())) {
-                const normName = b.name.trim().toUpperCase();
-                if (!buyMap.has(normName)) {
-                  buyMap.set(normName, { id: b.id || `BUY-${Date.now()}`, name: b.name.trim() });
-                }
-              }
-            });
-            const currentStakeholders = JSON.parse(localStorage.getItem('stakeholders_v2') || '{}');
-            if (!currentStakeholders.buyers || currentStakeholders.buyers.length < merchantsDirectory.length) {
-              const nextStakeholders = {
-                ...currentStakeholders,
-                buyers: merchantsDirectory,
-                suppliers: (currentStakeholders.suppliers && currentStakeholders.suppliers.length > 0) ? currentStakeholders.suppliers : Array.from(supMap.values()),
-                employees: currentStakeholders.employees || []
-              };
-              localStorage.setItem('stakeholders_v2', JSON.stringify(nextStakeholders));
-            }
+        cloudDocs.forEach((d: any) => {
+          if (!d || !d.name || deletedSet.has(String(d.id || '').toLowerCase())) return;
+          const type = d.type || (d.id?.startsWith('SUP') ? 'suppliers' : 'buyers');
+          if (type === 'suppliers') {
+            supMap.set(d.name.trim().toUpperCase(), { id: d.id || `SUP-${Date.now()}`, name: d.name.trim() });
+          } else if (type === 'buyers') {
+            buyMap.set(d.name.trim().toUpperCase(), { id: d.id || `BUY-${d.id || d.name}`, name: d.name.trim() });
           }
-        } catch (e) {
-          console.warn("Auto-loading merchants directory in OrdersDashboard:", e);
-        }
-
-        // Only incorporate inventory suppliers if no suppliers registered yet
-        if (supMap.size === 0) {
-          const localInv = JSON.parse(localStorage.getItem('product_inventory') || '[]');
-          localInv.forEach((p: any) => {
-            if (p && p.supplier && p.supplier.trim()) {
-              const norm = p.supplier.trim().toUpperCase();
-              if (!supMap.has(norm)) {
-                supMap.set(norm, { id: `SUP-INV-${Math.random().toString(36).substr(2, 4)}`, name: p.supplier.trim() });
-              }
-            }
-          });
-        }
+        });
 
         const loadedSuppliers = Array.from(supMap.values());
         setAvailableSuppliers(loadedSuppliers);
         setAvailableBuyers(Array.from(buyMap.values()));
         if (loadedSuppliers.length > 0) {
-          setAssignedBatchSupplier(loadedSuppliers[0].name);
+          setAssignedBatchSupplier((prev) => prev || loadedSuppliers[0].name);
         }
       } catch (e) {
         console.warn("Failed to load stakeholders in OrdersDashboard:", e);
       }
     }
-    loadStakeholders();
+    loadStakeholders(false);
 
-    let unsubStakeholders: (() => void) | null = null;
-    try {
-      unsubStakeholders = onSnapshot(collection(db, 'stakeholders'), () => {
-        loadStakeholders();
-      }, (err) => console.warn('Stakeholders snapshot notice in OrdersDashboard:', err?.message || err));
-    } catch (e) { }
-
-    const handleStakeholdersEvent = () => loadStakeholders();
-    window.addEventListener('stakeholders-updated', handleStakeholdersEvent);
-    window.addEventListener('collection-synced', (e: any) => {
+    const handleStakeholdersEvent = () => loadStakeholders(false);
+    const handleCollectionSynced = (e: any) => {
       if (e?.detail?.collectionName === 'stakeholders') {
-        loadStakeholders();
+        loadStakeholders(false);
       }
-    });
+    };
+    window.addEventListener('stakeholders-updated', handleStakeholdersEvent);
+    window.addEventListener('collection-synced', handleCollectionSynced);
 
     return () => {
-      if (unsubStakeholders) unsubStakeholders();
+      active = false;
       window.removeEventListener('stakeholders-updated', handleStakeholdersEvent);
+      window.removeEventListener('collection-synced', handleCollectionSynced);
     };
   }, []);
 
+  // Defer product_inventory cloud fetch until idle or Create Order modal open
   useEffect(() => {
+    let active = true;
     async function loadInventory() {
       try {
         let deletedSet = new Set<string>();
@@ -850,6 +800,7 @@ export default function OrdersDashboard() {
 
         const cloudInv = (await getCollectionDocs('product_inventory').catch(() => []))
           .filter((p: any) => !isDeleted(p));
+        if (!active) return;
         const localInv = JSON.parse(localStorage.getItem('product_inventory') || '[]')
           .filter((p: any) => !isDeleted(p));
 
@@ -871,7 +822,9 @@ export default function OrdersDashboard() {
       }
     }
 
-    loadInventory();
+    const idleTimer = setTimeout(() => {
+      if (active) loadInventory();
+    }, 1200);
 
     const handleInventoryChange = () => {
       loadInventory();
@@ -880,6 +833,8 @@ export default function OrdersDashboard() {
     window.addEventListener('storage', handleInventoryChange);
     window.addEventListener('inventory-updated', handleInventoryChange);
     return () => {
+      active = false;
+      clearTimeout(idleTimer);
       window.removeEventListener('storage', handleInventoryChange);
       window.removeEventListener('inventory-updated', handleInventoryChange);
     };
@@ -1059,18 +1014,27 @@ export default function OrdersDashboard() {
     chartData,
     chartTotalQty,
     chartAvgDailyQty
-  } = useMemo(
-    () => computeDashboardOrderMetrics(placedOrdersList, currentOrders, { ledgersList, chartRange }),
-    [placedOrdersList, currentOrders, ledgersList, chartRange]
-  );
+  } = useMemo(() => {
+    const t0 = perfStart();
+    const res = computeDashboardOrderMetrics(placedOrdersList, currentOrders, { ledgersList, chartRange });
+    perfEnd('dashboard:metrics_compute', t0, { placed: placedOrdersList.length, ledgers: ledgersList.length });
+    return res;
+  }, [placedOrdersList, currentOrders, ledgersList, chartRange]);
 
-  // Dynamic statistics calculations
-  const approvalPendingCount = currentOrders.filter((o: any) => isPendingApproval(o.status)).length;
-  const totalPendingPayments = currentOrders
-    .filter((o: any) => isPendingApproval(o.status))
-    .reduce((sum: number, o: any) => sum + ((Number(o.qty) || 0) * (Number(o.rate) || 0)), 0);
+  // Dynamic statistics calculations (memoized to prevent full scans on unrelated UI state changes)
+  const { approvalPendingCount, totalPendingPayments } = useMemo(() => {
+    let pendingCount = 0;
+    let pendingValue = 0;
+    for (const o of currentOrders) {
+      if (isPendingApproval(o?.status)) {
+        pendingCount += 1;
+        pendingValue += (Number(o?.qty) || 0) * (Number(o?.rate) || 0);
+      }
+    }
+    return { approvalPendingCount: pendingCount, totalPendingPayments: pendingValue };
+  }, [currentOrders]);
 
-  const stats = [
+  const stats = useMemo(() => [
     {
       label: 'Total Approved Orders',
       value: `${totalApprovedQtls.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} QTLS`,
@@ -1099,7 +1063,7 @@ export default function OrdersDashboard() {
       icon: CreditCard,
       color: 'text-blue-500'
     },
-  ];
+  ], [totalApprovedQtls, totalApprovedCount, approvalPendingCount, todayPlacedQtls, todayPlacedOrders.length, totalPendingPayments]);
 
   // Helper to extract all constituent placed order IDs from placed_orders docs
   const extractPlacedOrderIds = (placedList: any[]): Set<string> => {
@@ -1190,32 +1154,38 @@ export default function OrdersDashboard() {
     };
 
     try {
-      // 1. Real-time listener for placed_orders collection across all devices
+      // 1. Single authoritative real-time listener for placed_orders (no duplicate getDocsFromServer download).
+      // Server snapshots also seed the shared in-memory collectionCache so navigating to PlacedOrders/Ledger is 0ms.
+      const placedMountStart = perfStart();
+      perfRecordFirestoreOp({ collection: 'placed_orders', op: 'onSnapshot', outcome: 'listener', docCount: 0, durationMs: 0, forceFresh: false });
       unsubPlaced = onSnapshot(collection(db, 'placed_orders'), (placedSnap) => {
         if (!isMounted) return;
         const fromCache = Boolean(placedSnap.metadata?.fromCache);
         if (fromCache && hasServerSnapshot) return;
-        if (!fromCache) hasServerSnapshot = true;
+        if (!fromCache) {
+          hasServerSnapshot = true;
+          perfMark('dashboard:data_ready');
+        }
 
         const cloudPlaced: any[] = [];
         placedSnap.forEach(d => cloudPlaced.push({ id: d.id, ...d.data() }));
+        if (!fromCache) {
+          seedCollectionCache('placed_orders', cloudPlaced);
+        }
+        perfRecordFirestoreOp({
+          collection: 'placed_orders',
+          op: 'onSnapshotUpdate',
+          outcome: fromCache ? 'hit_local' : 'listener',
+          docCount: cloudPlaced.length,
+          durationMs: perfEnd('dashboard:placed_snapshot', placedMountStart, { docCount: cloudPlaced.length }),
+          forceFresh: false,
+        });
         applyPlacedSnapshot(cloudPlaced, !fromCache);
       }, (err) => {
         console.warn('Placed orders snapshot notice in OrdersDashboard:', err?.message || err);
       });
 
-      // Authoritative server fetch to bypass stale IndexedDB / localStorage caches on mount
-      getDocsFromServer(collection(db, 'placed_orders'))
-        .then((serverSnap) => {
-          if (!isMounted) return;
-          hasServerSnapshot = true;
-          const serverPlaced: any[] = [];
-          serverSnap.forEach(d => serverPlaced.push({ id: d.id, ...d.data() }));
-          applyPlacedSnapshot(serverPlaced, true);
-        })
-        .catch(() => { });
-
-      // 1B. Real-time listener & authoritative server fetch for Ledgers (Primary Ordered QTL source)
+      // 1B. Single authoritative real-time listener for Ledgers (Primary Ordered QTL source, seeds shared cache)
       let hasLedgerServerSnapshot = false;
       const applyLedgersSnapshot = (cloudLedgers: any[], persistLocal: boolean) => {
         if (!isMounted) return;
@@ -1242,6 +1212,8 @@ export default function OrdersDashboard() {
         }
       };
 
+      const ledgersMountStart = perfStart();
+      perfRecordFirestoreOp({ collection: 'ledgers', op: 'onSnapshot', outcome: 'listener', docCount: 0, durationMs: 0, forceFresh: false });
       unsubLedgers = onSnapshot(collection(db, 'ledgers'), (snap) => {
         if (!isMounted) return;
         const fromCache = Boolean(snap.metadata?.fromCache);
@@ -1249,23 +1221,29 @@ export default function OrdersDashboard() {
         if (!fromCache) hasLedgerServerSnapshot = true;
         const rows: any[] = [];
         snap.forEach(d => rows.push({ id: d.id, ...d.data() }));
+        if (!fromCache) {
+          seedCollectionCache('ledgers', rows);
+        }
+        perfRecordFirestoreOp({
+          collection: 'ledgers',
+          op: 'onSnapshotUpdate',
+          outcome: fromCache ? 'hit_local' : 'listener',
+          docCount: rows.length,
+          durationMs: perfEnd('dashboard:ledgers_snapshot', ledgersMountStart, { docCount: rows.length }),
+          forceFresh: false,
+        });
         applyLedgersSnapshot(rows, !fromCache);
       }, (err) => {
         console.warn('Ledgers snapshot notice in OrdersDashboard:', err?.message || err);
       });
 
-      getDocsFromServer(collection(db, 'ledgers'))
-        .then((serverSnap) => {
-          if (!isMounted) return;
-          hasLedgerServerSnapshot = true;
-          const serverLedgers: any[] = [];
-          serverSnap.forEach(d => serverLedgers.push({ id: d.id, ...d.data() }));
-          applyLedgersSnapshot(serverLedgers, true);
-        })
-        .catch(() => { });
-
-      // 2. Real-time listener for procurement_requests collection across all devices
-      unsubProc = onSnapshot(collection(db, 'procurement_requests'), (snapshot) => {
+      // 2. Server-side filtered listener for active procurement_requests ONLY
+      // (avoids downloading historical Completed/Rejected/Archived documents on every login)
+      const activeProcurementQuery = query(
+        collection(db, 'procurement_requests'),
+        where('status', 'in', ['Pending', 'Pending Approval', 'Approved', 'Accepted', 'Awaiting Grouping'])
+      );
+      unsubProc = onSnapshot(activeProcurementQuery, (snapshot) => {
         if (!isMounted) return;
         const deletedSet = getDeletedProcurementIds();
         const cloudOrdersMap = new Map<string, any>();
@@ -1937,6 +1915,12 @@ export default function OrdersDashboard() {
       const cleanPhone = rawFinalPhone.length >= 10 ? `91${rawFinalPhone.slice(-10)}` : '';
       return { name: b, email: prof.email || '', phone: cleanPhone };
     });
+
+    const [{ generateSupplierPOEmailHtml, resolveSupplierProfile, isAuthenticSupplierEmail }, { dispatchOrderPlacedWhatsApp, sanitizeBrandName }, { triggerDurableOrderNotifications }] = await Promise.all([
+      import('../utils/poEmailTemplate'),
+      import('../lib/whatsapp'),
+      import('../services/durableNotificationClient'),
+    ]);
 
     const supplierProfile = resolveSupplierProfile(effectiveSupplier);
     const targetSupplierEmail = (supplierProfile?.email || '').trim();
@@ -3932,49 +3916,9 @@ export default function OrdersDashboard() {
               </div>
             </div>
             <div className="h-48 w-full min-w-0">
-              <ResponsiveContainer width="100%" height="100%" minWidth={100} minHeight={100} initialDimension={{ width: 300, height: 180 }}>
-                <AreaChart data={chartData}>
-                  <defs>
-                    <linearGradient id="colorVal" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="var(--color-primary)" stopOpacity={0.2} />
-                      <stop offset="95%" stopColor="var(--color-primary)" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--color-outline-variant)" opacity={0.15} />
-                  <XAxis dataKey="name" stroke="var(--color-on-surface)" fontSize={10} tickLine={false} opacity={0.6} />
-                  <Tooltip
-                    contentStyle={{
-                      borderRadius: '16px',
-                      backgroundColor: 'var(--color-surface)',
-                      border: '1px solid var(--color-outline-variant)',
-                      boxShadow: '0 20px 40px rgba(0,0,0,0.12)',
-                      padding: '12px'
-                    }}
-                    formatter={(val: any, _name: any, item: any) => {
-                      const qtl = Number(val || 0).toLocaleString('en-IN', { minimumFractionDigits: 1, maximumFractionDigits: 2 });
-                      const count = item?.payload?.ordersCount || 0;
-                      return [
-                        `${qtl} QTL${count > 0 ? ` (${count} order${count > 1 ? 's' : ''})` : ''}`,
-                        'Quantity Placed'
-                      ];
-                    }}
-                    labelFormatter={(_label, payload) => {
-                      if (payload && payload[0] && payload[0].payload?.fullDate) {
-                        return `${payload[0].payload.name} • ${payload[0].payload.fullDate}`;
-                      }
-                      return _label;
-                    }}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="value"
-                    stroke="var(--color-primary)"
-                    strokeWidth={3}
-                    fillOpacity={1}
-                    fill="url(#colorVal)"
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
+              <Suspense fallback={<div className="h-full w-full rounded-2xl bg-surface-container-low/50 animate-pulse" />}>
+                <OrdersVolumeChart data={chartData} />
+              </Suspense>
             </div>
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mt-6 pt-6 border-t border-outline-variant/15">
               <div className="flex items-center gap-6">

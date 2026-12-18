@@ -48,9 +48,6 @@ import { getVerifiedUserRole } from '../lib/auth';
 import { cn, formatINR, getRegisteredSuppliers, getRegisteredBuyerNames, getRegisteredBuyers, sanitizeSupplierName, addDeletedArrivalIds, addDeletedSheetIds, getDeletedSheetIds } from '../lib/utils';
 import { getCollectionDocs, setCollectionDoc, deleteCollectionDoc, db, invalidateCollectionCache, autoCreateArrivalEntryForIncomingLog } from '../lib/firebase';
 import { doc, writeBatch, collection, query, where, getDocs, getDoc } from 'firebase/firestore';
-import * as XLSX from 'xlsx';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import ManifestCameraScanner, { ParsedManifestData } from '../components/ManifestCameraScanner';
 import BillPhotoModal from '../components/BillPhotoModal';
 import ArrivalPaymentModal, { PaymentEntryData } from '../components/ArrivalPaymentModal';
@@ -2744,7 +2741,8 @@ export default function ArrivalEntry() {
   };
 
   // Export current sheet only (.xlsx)
-  const exportCurrentSheet = () => {
+  const exportCurrentSheet = async () => {
+    const XLSX = await import('xlsx');
     const preparedData = (currentSheet.data || [])
       .filter(row => isMeaningfulRow(row))
       .map(row => {
@@ -2797,11 +2795,12 @@ export default function ArrivalEntry() {
   };
 
   // Export merged sheets (ONE WORKSHEET ONLY, Header once at row 0, rows appended in sequence)
-  const exportMergedSheets = () => {
+  const exportMergedSheets = async () => {
     if (selectedSheetsForMerge.length === 0) {
       alert('Please select at least one sheet to merge and export.');
       return;
     }
+    const XLSX = await import('xlsx');
 
     const headers = visibleColumns.map(col => col.label);
     const allRows: any[][] = [];
@@ -2890,7 +2889,11 @@ export default function ArrivalEntry() {
   };
 
   // Due List PDF generation with independent options
-  const handleGenerateDueListPDF = () => {
+  const handleGenerateDueListPDF = async () => {
+    const [{ jsPDF }, { default: autoTable }] = await Promise.all([
+      import('jspdf'),
+      import('jspdf-autotable'),
+    ]);
     // 1. Gather candidate records from all sheets or current sheet
     let rawCandidates: any[] = [];
     if (dueListScope === 'all_sheets' || selectedDueListMonths.length > 0) {
