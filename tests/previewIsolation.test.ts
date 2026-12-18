@@ -522,6 +522,60 @@ async function runTests() {
     }
   });
 
+  // 12. Vite Preview build-time config forwards ONLY non-secret web config and rejects missing/Production values
+  await test("12. Vite config exposes only non-secret Preview web config, blocks service account keys, and preserves Production", async () => {
+    const { loadConfigFromFile } = await import("vite");
+    const path = await import("node:path");
+    const configPath = path.resolve("vite.config.ts");
+    const prevEnv = { ...process.env };
+
+    try {
+      // Production mode: no VITE_PREVIEW_FIREBASE_* injected
+      delete process.env.VERCEL_ENV;
+      delete process.env.FORCE_PREVIEW_ISOLATION;
+      delete process.env.PREVIEW_FIREBASE_PROJECT_ID;
+      const prodLoaded = await loadConfigFromFile({ mode: "production", command: "build" }, configPath);
+      assert.ok(prodLoaded?.config?.define);
+      assert.strictEqual(prodLoaded.config.define["import.meta.env.VITE_PREVIEW_FIREBASE_PROJECT_ID"], undefined);
+
+      // Preview mode with missing staging config: fails closed
+      process.env.VERCEL_ENV = "preview";
+      await assert.rejects(
+        () => loadConfigFromFile({ mode: "production", command: "build" }, configPath),
+        /Preview Isolation Error/
+      );
+
+      // Preview mode with valid PREVIEW_FIREBASE_* and a server SA key: exposes ONLY non-secret web fields
+      process.env.PREVIEW_FIREBASE_PROJECT_ID = "tejas-staging-preview-check";
+      process.env.PREVIEW_FIREBASE_APP_ID = "1:999:web:staging";
+      process.env.PREVIEW_FIREBASE_API_KEY = "AIzaSyStagingWebKey123";
+      process.env.PREVIEW_FIREBASE_AUTH_DOMAIN = "tejas-staging-preview-check.firebaseapp.com";
+      process.env.PREVIEW_FIREBASE_SERVICE_ACCOUNT_KEY = JSON.stringify({
+        project_id: "tejas-staging-preview-check",
+        private_key: "-----BEGIN PRIVATE KEY-----\nTEST_ONLY_SECRET\n-----END PRIVATE KEY-----\n",
+      });
+
+      const previewLoaded = await loadConfigFromFile({ mode: "production", command: "build" }, configPath);
+      assert.ok(previewLoaded?.config?.define);
+      assert.strictEqual(
+        previewLoaded.config.define["import.meta.env.VITE_PREVIEW_FIREBASE_PROJECT_ID"],
+        JSON.stringify("tejas-staging-preview-check")
+      );
+      assert.strictEqual(
+        previewLoaded.config.define["import.meta.env.VITE_PREVIEW_FIREBASE_AUTH_DOMAIN"],
+        JSON.stringify("tejas-staging-preview-check.firebaseapp.com")
+      );
+      const serializedDefine = JSON.stringify(previewLoaded.config.define);
+      assert.ok(!serializedDefine.includes("SERVICE_ACCOUNT_KEY"));
+      assert.ok(!serializedDefine.includes("TEST_ONLY_SECRET"));
+    } finally {
+      for (const k of Object.keys(process.env)) {
+        if (!(k in prevEnv)) delete process.env[k];
+      }
+      Object.assign(process.env, prevEnv);
+    }
+  });
+
   console.log(`\n=== SUMMARY: ${passed} passed, ${failed} failed (total ${passed + failed}) ===`);
   process.exitCode = failed > 0 ? 1 : 0;
 }

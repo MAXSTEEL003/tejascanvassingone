@@ -31,8 +31,40 @@ export function resolveFrontendFirebaseConfig(envOverride?: Record<string, any>)
     typeof import.meta !== 'undefined' && (import.meta as any).env
       ? (import.meta as any).env
       : undefined;
+  const staticViteEnv: Record<string, string> = {};
+  const assignIfNonEmpty = (key: string, val: unknown) => {
+    if (typeof val === 'string' && val.trim()) {
+      staticViteEnv[key] = val.trim();
+    }
+  };
+  try {
+    // Literal import.meta.env.* expressions so Vite statically replaces Preview staging web config in browser bundles
+    // @ts-ignore
+    assignIfNonEmpty('VERCEL_ENV', import.meta.env.VERCEL_ENV);
+    // @ts-ignore
+    assignIfNonEmpty('VITE_VERCEL_ENV', import.meta.env.VITE_VERCEL_ENV);
+    // @ts-ignore
+    assignIfNonEmpty('FORCE_PREVIEW_ISOLATION', import.meta.env.FORCE_PREVIEW_ISOLATION);
+    // @ts-ignore
+    assignIfNonEmpty('VITE_PREVIEW_FIREBASE_PROJECT_ID', import.meta.env.VITE_PREVIEW_FIREBASE_PROJECT_ID);
+    // @ts-ignore
+    assignIfNonEmpty('VITE_PREVIEW_FIREBASE_APP_ID', import.meta.env.VITE_PREVIEW_FIREBASE_APP_ID);
+    // @ts-ignore
+    assignIfNonEmpty('VITE_PREVIEW_FIREBASE_API_KEY', import.meta.env.VITE_PREVIEW_FIREBASE_API_KEY);
+    // @ts-ignore
+    assignIfNonEmpty('VITE_PREVIEW_FIREBASE_AUTH_DOMAIN', import.meta.env.VITE_PREVIEW_FIREBASE_AUTH_DOMAIN);
+    // @ts-ignore
+    assignIfNonEmpty('VITE_PREVIEW_FIREBASE_FIRESTORE_DATABASE_ID', import.meta.env.VITE_PREVIEW_FIREBASE_FIRESTORE_DATABASE_ID);
+    // @ts-ignore
+    assignIfNonEmpty('VITE_PREVIEW_FIREBASE_STORAGE_BUCKET', import.meta.env.VITE_PREVIEW_FIREBASE_STORAGE_BUCKET);
+    // @ts-ignore
+    assignIfNonEmpty('VITE_PREVIEW_FIREBASE_MESSAGING_SENDER_ID', import.meta.env.VITE_PREVIEW_FIREBASE_MESSAGING_SENDER_ID);
+    // @ts-ignore
+    assignIfNonEmpty('VITE_PREVIEW_FIREBASE_MEASUREMENT_ID', import.meta.env.VITE_PREVIEW_FIREBASE_MEASUREMENT_ID);
+  } catch {}
+
   const nodeEnv = typeof process !== 'undefined' ? process.env : undefined;
-  const effectiveEnv = envOverride || { ...(nodeEnv || {}), ...(metaEnv || {}) };
+  const effectiveEnv = envOverride || { ...(nodeEnv || {}), ...(metaEnv || {}), ...staticViteEnv };
 
   if (isPreviewEnvironment(effectiveEnv)) {
     return resolvePreviewFirebaseConfigFromEnv(effectiveEnv, { preferVitePrefix: true });
