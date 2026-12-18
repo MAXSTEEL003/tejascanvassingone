@@ -80,7 +80,7 @@ import {
   type NotificationChannel,
   type WhatsAppDispatchJobPayload,
   type WhatsAppProviderSendResult,
-} from "./notificationReliabilityService.js";
+} from "../src/server/notificationReliabilityService.js";
 
 const currentDir = typeof __dirname !== "undefined" ? __dirname : process.cwd();
 const isVercel = Boolean(process.env.VERCEL || process.env.NOW_REGION || process.env.AWS_LAMBDA_FUNCTION_NAME);
@@ -769,9 +769,18 @@ authRouter.post("/manage-employee", (req, res) => {
     return res.json({ success: true, message: `Employee ${lowerUser} credentials deleted.` });
   }
 
-  // Create or Update
-  const pass = String(employee.password || "emp1977").trim();
-  const { hash, salt } = hashPassword(pass);
+  // Create or Update (never assign hardcoded default passwords on creation)
+  const existingRecord = employeeStore.get(lowerUser);
+  const suppliedPass = String(employee.password || "").trim();
+  if (action === "create" && !suppliedPass) {
+    return res.status(400).json({ success: false, error: "Explicit employee password is required." });
+  }
+  if (action === "update" && !suppliedPass && !existingRecord) {
+    return res.status(400).json({ success: false, error: "Explicit password is required when creating new employee record." });
+  }
+  const { hash, salt } = suppliedPass
+    ? hashPassword(suppliedPass)
+    : { hash: existingRecord!.passwordHash, salt: existingRecord!.salt };
 
   const cred: EmployeeCredential = {
     id: employee.id || `EMP-${Date.now()}`,

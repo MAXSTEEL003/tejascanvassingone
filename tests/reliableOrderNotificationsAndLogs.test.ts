@@ -17,7 +17,7 @@ import {
   validateIndianMobileForWhatsApp,
   verifyDurableStorageStatus,
   type NotificationProviderExecutors,
-} from "../api/notificationReliabilityService.js";
+} from "../src/server/notificationReliabilityService.js";
 import {
   formatTimestampISTWithSeconds,
   getOrderPlacementSortKey,

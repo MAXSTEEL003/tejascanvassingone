@@ -26,7 +26,7 @@ import {
   createInMemoryNotificationAdapter,
   createInMemoryNotificationState,
   verifyDurableStorageStatus,
-} from "../api/notificationReliabilityService.js";
+} from "../src/server/notificationReliabilityService.js";
 import {
   isNotificationDryRunMode,
   isPreviewEnvironment,

@@ -4,23 +4,23 @@ import {
   getFirebaseAdminApp,
   getExpectedFirebaseProjectId,
   getLastFirebaseAdminInitError,
-} from "./firebaseTokenVerifier.js";
-import firebaseConfig, { getBackendPreviewIsolationStatus } from "./firebaseAppletConfig.js";
+} from "../../api/firebaseTokenVerifier.js";
+import firebaseConfig, { getBackendPreviewIsolationStatus } from "../../api/firebaseAppletConfig.js";
 import {
   isNotificationDryRunMode,
   isPreviewEnvironment,
   validatePreviewRecipient,
-} from "../src/utils/previewIsolation.js";
+} from "../utils/previewIsolation.js";
 import {
   applyEmailFailureGuard,
   applyWhatsAppFailureGuard,
   getSubOrderStableKey,
   mergeSubOrderNotificationOutcomes,
-} from "../src/utils/orderNotificationMerge.js";
+} from "../utils/orderNotificationMerge.js";
 import {
   resolveOrderPlacementMeta,
   toValidIsoUtc,
-} from "../src/utils/orderChronology.js";
+} from "../utils/orderChronology.js";
 
 export type NotificationChannel = "email" | "whatsapp";
 

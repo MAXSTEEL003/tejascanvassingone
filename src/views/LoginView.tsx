@@ -427,7 +427,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
       const cleanPhoneDigits = phone.replace(/\D/g, '');
       const defaultUsername = cleanPhoneDigits || name.toLowerCase().replace(/\s+/g, '_');
-      const safeBuyerPass = (passVal.trim() === 'adinarayan1977' || !passVal.trim()) ? '' : passVal.trim();
+      const safeBuyerPass = passVal.trim();
       const newStakeholder = {
         id: userUid,
         name: name,

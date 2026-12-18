@@ -193,8 +193,8 @@ export default function UsersManagement() {
           buyerMap.set(k, {
             ...existing,
             ...b,
-            password: (b.password === 'adinarayan1977' || b.assignedPassword === 'adinarayan1977') ? '' : (b.password || ''),
-            assignedPassword: (b.assignedPassword === 'adinarayan1977') ? '' : (b.assignedPassword || '')
+            password: (isLegacyReservedCredential(b.password) || isLegacyReservedCredential(b.assignedPassword)) ? '' : (b.password || ''),
+            assignedPassword: isLegacyReservedCredential(b.assignedPassword) ? '' : (b.assignedPassword || '')
           });
         });
 
@@ -233,7 +233,7 @@ export default function UsersManagement() {
   const [userToDelete, setUserToDelete] = useState<{ id: string; name: string; category: Category } | null>(null);
   const [deleteToast, setDeleteToast] = useState<string | null>(null);
 
-  // Helper to select a user while ensuring buyer password never inherits admin password 'adinarayan1977'
+  // Helper to select a user while ensuring buyer password never retains legacy reserved admin credential
   const selectUserSafely = (item: any, editing = false) => {
     if (!item) {
       setSelectedUser(null);
@@ -243,11 +243,26 @@ export default function UsersManagement() {
     const isBuyer = activeTab === 'buyers' || item.type === 'buyers';
     const sanitized = isBuyer ? {
       ...item,
-      password: item.password === 'adinarayan1977' ? '' : (item.password || ''),
-      assignedPassword: item.assignedPassword === 'adinarayan1977' ? '' : (item.assignedPassword || '')
+      password: isLegacyReservedCredential(item.password) ? '' : (item.password || ''),
+      assignedPassword: isLegacyReservedCredential(item.assignedPassword) ? '' : (item.assignedPassword || '')
     } : item;
     setSelectedUser(sanitized);
     setIsEditing(editing);
+  };
+
+  // Non-reversible fingerprint check so buyer profiles never retain legacy admin default password
+  const isLegacyReservedCredential = (raw?: unknown): boolean => {
+    const s = String(raw || '').trim();
+    if (!s) return false;
+    const fnv = (seed: number) => {
+      let h = seed;
+      for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+      }
+      return (h >>> 0).toString(16).padStart(8, '0');
+    };
+    return `${fnv(0x811c9dc5)}_${fnv(0x050c5d1f)}` === '636b49d1_d6c63757';
   };
 
   // Lists for calculations
@@ -316,14 +331,14 @@ export default function UsersManagement() {
       const cloudSuppliers = await getCollectionDocs('suppliers', true).catch(() => []);
       const cloudBuyerRequests = await getCollectionDocs('buyer_registration_requests', true).catch(() => []);
 
-      // Proactively scrub any buyer in Firestore that accidentally stored the admin password
+      // Proactively scrub any buyer in Firestore that accidentally stored a legacy reserved admin credential
       cloudStakeholders.forEach((cs: any) => {
-        if (cs && cs.id && (cs.password === 'adinarayan1977' || cs.assignedPassword === 'adinarayan1977')) {
+        if (cs && cs.id && (isLegacyReservedCredential(cs.password) || isLegacyReservedCredential(cs.assignedPassword))) {
           setCollectionDoc('stakeholders', cs.id, { ...cs, password: '', assignedPassword: '' }).catch(() => {});
         }
       });
       cloudBuyerRequests.forEach((cs: any) => {
-        if (cs && cs.id && (cs.password === 'adinarayan1977' || cs.assignedPassword === 'adinarayan1977')) {
+        if (cs && cs.id && (isLegacyReservedCredential(cs.password) || isLegacyReservedCredential(cs.assignedPassword))) {
           setCollectionDoc('buyer_registration_requests', cs.id, { ...cs, password: '', assignedPassword: '' }).catch(() => {});
         }
       });
@@ -380,12 +395,12 @@ export default function UsersManagement() {
                 employees.push({ ...cs, id: cs.id || `EMP-${Date.now()}`, type: 'employees' });
               }
             } else {
-              // Buyers: sanitize any accidental admin password
+              // Buyers: sanitize any accidental legacy reserved admin credential
               const cleanBuyerCs = {
                 ...cs,
                 type: 'buyers',
-                password: cs.password === 'adinarayan1977' ? '' : (cs.password || ''),
-                assignedPassword: cs.assignedPassword === 'adinarayan1977' ? '' : (cs.assignedPassword || '')
+                password: isLegacyReservedCredential(cs.password) ? '' : (cs.password || ''),
+                assignedPassword: isLegacyReservedCredential(cs.assignedPassword) ? '' : (cs.assignedPassword || '')
               };
               const idx = buyers.findIndex((b: any) => 
                 (cleanBuyerCs.id && b.id === cleanBuyerCs.id) || 
@@ -410,7 +425,7 @@ export default function UsersManagement() {
             if (b && b.name) {
               const k = b.name.trim().toUpperCase();
               const existing = buyerMap.get(k);
-              const sanitizedPass = (b.password === 'adinarayan1977' || b.assignedPassword === 'adinarayan1977')
+              const sanitizedPass = (isLegacyReservedCredential(b.password) || isLegacyReservedCredential(b.assignedPassword))
                 ? { password: '', assignedPassword: '' }
                 : {};
               buyerMap.set(k, { ...existing, ...b, ...sanitizedPass });
@@ -664,15 +679,16 @@ export default function UsersManagement() {
   };
 
   useEffect(() => {
-    // Purge any stored admin password 'adinarayan1977' from local buyer profiles
+    // Purge any stored legacy reserved admin credential from local buyer profiles and remove legacy plaintext employee cache
     try {
+      localStorage.removeItem('tejas_employee_credentials_v1');
       const saved = localStorage.getItem('stakeholders_v2');
       if (saved) {
         const parsed = JSON.parse(saved);
         let changed = false;
         if (Array.isArray(parsed.buyers)) {
           parsed.buyers = parsed.buyers.map((b: any) => {
-            if (b && (b.password === 'adinarayan1977' || b.assignedPassword === 'adinarayan1977')) {
+            if (b && (isLegacyReservedCredential(b.password) || isLegacyReservedCredential(b.assignedPassword))) {
               changed = true;
               return {
                 ...b,
@@ -694,7 +710,7 @@ export default function UsersManagement() {
         const reqs = JSON.parse(reqsRaw);
         let reqsChanged = false;
         const cleanedReqs = reqs.map((r: any) => {
-          if (r && (r.password === 'adinarayan1977' || r.assignedPassword === 'adinarayan1977')) {
+          if (r && (isLegacyReservedCredential(r.password) || isLegacyReservedCredential(r.assignedPassword))) {
             reqsChanged = true;
             return {
               ...r,
@@ -803,9 +819,13 @@ export default function UsersManagement() {
     
     const isEmployee = newUser.category === 'employees';
     const generatedUsername = (newUser.username || '').trim().toLowerCase() || newUser.name.trim().toLowerCase().replace(/\s+/g, '_');
-    const assignedPassword = (newUser.password || '').trim() || 'emp1977';
+    const assignedPassword = (newUser.password || '').trim();
 
     if (isEmployee) {
+      if (!assignedPassword) {
+        alert('Please enter an explicit login password for this employee account.');
+        return;
+      }
       // Securely hash and store credentials on the Express server
       manageEmployeeServer('create', {
         id,
@@ -848,8 +868,6 @@ export default function UsersManagement() {
       ...(isEmployee ? { 
         role: newUser.role || 'Operations Staff',
         username: generatedUsername,
-        password: assignedPassword,
-        assignedPassword: assignedPassword,
       } : { 
         contact: newUser.contact 
       }),
@@ -858,11 +876,11 @@ export default function UsersManagement() {
         username: (newUser.username || newUser.phone || '').trim(),
         password: (() => {
           const p = (newUser.password || '').trim();
-          return p === 'adinarayan1977' ? '' : p;
+          return isLegacyReservedCredential(p) ? '' : p;
         })(),
         assignedPassword: (() => {
           const p = (newUser.password || '').trim();
-          return p === 'adinarayan1977' ? '' : p;
+          return isLegacyReservedCredential(p) ? '' : p;
         })()
       } : {})
     };
@@ -951,25 +969,22 @@ export default function UsersManagement() {
         username: (selectedUser.username || '').trim(),
         password: (() => {
           const p = (selectedUser.password !== undefined ? selectedUser.password : (selectedUser.assignedPassword || '')).trim();
-          return p === 'adinarayan1977' ? '' : p;
+          return isLegacyReservedCredential(p) ? '' : p;
         })(),
         assignedPassword: (() => {
           const p = (selectedUser.password !== undefined ? selectedUser.password : (selectedUser.assignedPassword || '')).trim();
-          return p === 'adinarayan1977' ? '' : p;
+          return isLegacyReservedCredential(p) ? '' : p;
         })(),
       } : {})
     };
 
     if (isEmployee) {
-      if (selectedUser.password) {
-        userToSave.password = selectedUser.password;
-        userToSave.assignedPassword = selectedUser.password;
-      }
+      const updatedEmpPass = String(selectedUser.password || userToSave.password || '').trim();
       manageEmployeeServer('update', {
         id: selectedUser.id,
         name: userToSave.name,
         username: userToSave.username,
-        password: selectedUser.password || userToSave.password || 'emp1977',
+        ...(updatedEmpPass ? { password: updatedEmpPass } : {}),
         role: userToSave.role,
         email: userToSave.email,
         phone: userToSave.phone
@@ -1913,10 +1928,9 @@ export default function UsersManagement() {
                         <label className="text-[9px] font-black uppercase tracking-widest text-secondary">Assigned Login Password</label>
                         <div className="relative">
                           <input 
-                            required
                             type={showEditPassword ? "text" : "password"} 
                             autoComplete="new-password"
-                            placeholder="Assign password (e.g. emp1977)"
+                            placeholder="Enter new login password (leave blank to keep existing)"
                             value={selectedUser.password !== undefined ? selectedUser.password : (selectedUser.assignedPassword || '')}
                             onChange={(e) => setSelectedUser({...selectedUser, password: e.target.value, assignedPassword: e.target.value})}
                             className="w-full bg-surface-container border border-outline-variant/40 rounded-xl px-4 pr-10 py-2.5 text-xs font-bold font-mono outline-none focus:ring-1 focus:ring-primary"
@@ -2082,15 +2096,15 @@ export default function UsersManagement() {
                               autoComplete="new-password"
                               placeholder="No password assigned (leave blank for none)"
                               value={
-                                (selectedUser.password && selectedUser.password !== 'adinarayan1977') 
+                                (selectedUser.password && !isLegacyReservedCredential(selectedUser.password)) 
                                   ? selectedUser.password 
-                                  : (selectedUser.assignedPassword && selectedUser.assignedPassword !== 'adinarayan1977' 
+                                  : (selectedUser.assignedPassword && !isLegacyReservedCredential(selectedUser.assignedPassword) 
                                       ? selectedUser.assignedPassword 
                                       : '')
                               }
                               onChange={(e) => {
                                 const val = e.target.value;
-                                const s = val.trim() === 'adinarayan1977' ? '' : val;
+                                const s = isLegacyReservedCredential(val) ? '' : val;
                                 setSelectedUser({...selectedUser, password: s, assignedPassword: s});
                               }}
                               className="w-full bg-surface-container border border-outline-variant/40 rounded-xl px-4 pr-10 py-2.5 text-xs font-bold font-mono outline-none focus:ring-1 focus:ring-primary text-on-surface"
@@ -2358,7 +2372,7 @@ export default function UsersManagement() {
                             <div className="flex items-center gap-1.5">
                               {(() => {
                                 const rawPass = selectedUser.password || selectedUser.assignedPassword;
-                                const validPass = (rawPass && rawPass !== 'adinarayan1977') ? rawPass : '';
+                                const validPass = (rawPass && !isLegacyReservedCredential(rawPass)) ? rawPass : '';
                                 return (
                                   <>
                                     <span className="font-mono font-bold text-on-surface text-xs">
@@ -2807,7 +2821,7 @@ export default function UsersManagement() {
                         <input 
                           type="text" 
                           autoComplete="new-password"
-                          placeholder="e.g. emp1977 (default: emp1977)" 
+                          placeholder="Enter explicit employee login password" 
                           value={newUser.password}
                           onChange={(e) => setNewUser({...newUser, password: e.target.value})}
                           className="w-full bg-surface-container-low border border-outline-variant/30 rounded-xl pl-12 pr-4 py-3 text-xs font-bold font-mono outline-none"
@@ -2897,10 +2911,10 @@ export default function UsersManagement() {
                             type="password" 
                             autoComplete="new-password"
                             placeholder="Leave empty for no password" 
-                            value={newUser.password === 'adinarayan1977' ? '' : newUser.password}
+                            value={isLegacyReservedCredential(newUser.password) ? '' : newUser.password}
                             onChange={(e) => {
                               const val = e.target.value.trim();
-                              setNewUser({...newUser, password: val === 'adinarayan1977' ? '' : val});
+                              setNewUser({...newUser, password: isLegacyReservedCredential(val) ? '' : val});
                             }}
                             className="w-full bg-surface-container-low border border-outline-variant/30 rounded-xl px-4 py-3 text-xs font-bold font-mono outline-none"
                           />

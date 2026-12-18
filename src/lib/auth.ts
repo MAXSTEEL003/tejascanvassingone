@@ -784,49 +784,46 @@ export async function verifyActionWithServer(
   }
 }
 
-// Manage employee server-side and locally
+// Manage employee server-side through the authenticated Admin backend (never stores hardcoded defaults in browser storage)
 export async function manageEmployeeServer(action: 'create' | 'update' | 'delete', employee: any): Promise<any> {
-  // 1. Immediately store in local credential store so login works even before server round-trip or if offline
+  // Remove any legacy plaintext local credential cache entries
   try {
-    const existingCredsStr = localStorage.getItem('tejas_employee_credentials_v1');
-    const existingCreds: Record<string, any> = existingCredsStr ? JSON.parse(existingCredsStr) : {};
-    const key = String(employee.username || employee.email || employee.id || '').toLowerCase().trim();
-    if (key) {
-      if (action === 'delete') {
-        delete existingCreds[key];
-      } else {
-        existingCreds[key] = {
-          id: employee.id,
-          name: employee.name,
-          username: employee.username || key,
-          password: employee.password || 'emp1977',
-          assignedPassword: employee.password || 'emp1977',
-          role: employee.role || 'Operations Staff',
-          email: employee.email || `${key}@tejasc.in`,
-          phone: employee.phone || '',
-          updatedAt: new Date().toISOString()
-        };
-      }
-      localStorage.setItem('tejas_employee_credentials_v1', JSON.stringify(existingCreds));
-      window.dispatchEvent(new Event('storage'));
-    }
-  } catch (localErr) {
-    console.warn('Error saving local employee credentials cache:', localErr);
-  }
+    localStorage.removeItem('tejas_employee_credentials_v1');
+  } catch {}
 
-  // 2. Sync to server backend
   try {
-    const token = getAuthToken();
+    const token = getValidAuthToken() || getAuthToken();
+    if (!token) {
+      return { success: false, error: 'Admin authentication required to manage employee credentials.' };
+    }
+    const sanitizedEmployee = action === 'delete'
+      ? { id: employee?.id, username: employee?.username, name: employee?.name }
+      : {
+          id: employee?.id,
+          name: employee?.name,
+          username: employee?.username,
+          role: employee?.role || 'Operations Staff',
+          email: employee?.email,
+          phone: employee?.phone || '',
+          ...(typeof employee?.password === 'string' && employee.password.trim()
+            ? { password: employee.password.trim() }
+            : {}),
+        };
+
     const res = await fetch('/api/auth/manage-employee', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+        Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ action, employee }),
+      body: JSON.stringify({ action, employee: sanitizedEmployee }),
     });
-    return await res.json().catch(() => ({ success: true }));
-  } catch {
-    return { success: true };
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      return { success: false, error: data?.error || `Failed to ${action} employee credentials.` };
+    }
+    return data || { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error while managing employee credentials.' };
   }
 }
