@@ -1,5 +1,10 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "git": {
+    "deploymentEnabled": {
+      "release/tejas-production-readiness": false
+    }
+  },
   "functions": {
     "api/index.ts": {
       "includeFiles": "{src/data/merchants_directory.json,firebase-applet-config.json}",
