@@ -1,5 +1,5 @@
 import type express from "express";
-import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
+import { getFirestore as getAdminFirestore, type Query } from "firebase-admin/firestore";
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
 import { getFirebaseAdminApp } from "../../api/firebaseTokenVerifier.js";
 import {
@@ -65,6 +65,18 @@ function isExternalVerifiedEmail(email: unknown, emailVerified: unknown): string
     return undefined;
   }
   return clean;
+}
+
+export async function readBuyerMatches(scopedQuery: Query, fetchLimit: number) {
+  const query = scopedQuery.limit(fetchLimit);
+  const rows: any[] = [];
+  let snap = await query.get();
+  while (!snap.empty) {
+    for (const doc of snap.docs) rows.push({ id: doc.id, ...doc.data() });
+    if (snap.size < fetchLimit) break;
+    snap = await query.startAfter(snap.docs[snap.size - 1]).get();
+  }
+  return rows;
 }
 
 function createDefaultLookupAndFetch() {
@@ -165,9 +177,10 @@ function createDefaultLookupAndFetch() {
       new Set([caller.uid, caller.stakeholderId].filter((x): x is string => Boolean(x && x.trim())))
     );
 
-    const runBoundedQuery = async (col: string, field: string, op: any, val: string) => {
-      const snap = await adminDb.collection(col).where(field, op, val).limit(fetchLimit).get().catch(() => null);
-      return snap ? snap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })) : [];
+    // Legacy orders have different date fields. Read every ownership match in
+    // batches before merging sources, otherwise a newer PO can fall outside the cap.
+    const runBoundedQuery = async (col: string, field: string, op: "==" | "array-contains", val: string) => {
+      return readBuyerMatches(adminDb.collection(col).where(field, op, val), fetchLimit);
     };
 
     const placedPromises: Array<Promise<any[]>> = [];
@@ -216,39 +229,19 @@ function createDefaultLookupAndFetch() {
     const procurementRequests = dedupe(procLists);
     const storeOrders = dedupe(orderLists);
 
-    // Bounded arrival lookup ONLY for PO/subOrder references present in the buyer's returned orders
-    const refKeys = new Set<string>();
-    for (const po of placedOrders) {
-      if (po.poNumber) refKeys.add(String(po.poNumber));
-      if (po.id) refKeys.add(String(po.id));
-    }
-    const arrivalChunks: string[][] = [];
-    const allRefs = Array.from(refKeys).slice(0, 30);
-    for (let i = 0; i < allRefs.length; i += 10) {
-      arrivalChunks.push(allRefs.slice(i, i + 10));
-    }
-
-    const arrivalsLists = await Promise.all(
-      arrivalChunks.map((chunk) =>
-        adminDb
-          .collection("arrival_entries")
-          .where("purchaseOrderNo", "in", chunk)
-          .limit(30)
-          .get()
-          .then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })))
-          .catch(() => [])
-      )
-    );
-
-    return {
-      placedOrders,
-      procurementRequests,
-      storeOrders,
-      arrivals: dedupe(arrivalsLists),
-    };
+    return { placedOrders, procurementRequests, storeOrders, arrivals: [] };
   };
 
-  return { verifyFirebaseBuyerToken, lookupStakeholderAndAuthStatus, fetchBuyerScopedRecords };
+  const fetchPageArrivals = async (refs: string[]) => {
+    const chunks = [];
+    for (let i = 0; i < refs.length; i += 30) {
+      chunks.push(adminDb.collection("arrival_entries")
+        .where("purchaseOrderNo", "in", refs.slice(i, i + 30)).get());
+    }
+    return (await Promise.all(chunks)).flatMap(snap => snap.docs.map(doc => doc.data()));
+  };
+
+  return { verifyFirebaseBuyerToken, lookupStakeholderAndAuthStatus, fetchBuyerScopedRecords, fetchPageArrivals };
 }
 
 export async function handleBuyerMyOrdersRequest(
@@ -359,21 +352,39 @@ export async function handleBuyerMyOrdersRequest(
 
   const limit = Math.min(Math.max(Math.floor(Number(req.query.limit) || 25), 1), 50);
   const cursor = Math.max(Math.floor(Number(req.query.cursor) || 0), 0);
-  const boundedFetchLimit = Math.min(cursor + limit + 25, 100);
+  let after: [number, string] | undefined;
+  if (req.query.after !== undefined) {
+    try {
+      const raw = req.query.after;
+      if (typeof raw !== "string" || raw.length > 4096) throw new Error();
+      const pair = JSON.parse(raw);
+      if (!Array.isArray(pair) || pair.length !== 2 || !Number.isFinite(pair[0]) ||
+          typeof pair[1] !== "string" || !pair[1]) throw new Error();
+      after = [pair[0], pair[1]];
+    } catch {
+      return res.status(400).json({ success: false, code: "INVALID_CURSOR" });
+    }
+  }
 
-  const records = await fetchRecords(caller, boundedFetchLimit);
-  const projection = projectBuyerMyOrders({
-    caller,
-    placedOrders: records.placedOrders,
-    procurementRequests: records.procurementRequests,
-    storeOrders: records.storeOrders,
-    arrivals: records.arrivals,
-    limit,
-    cursor,
-  });
-
-  return res.json({
-    success: true,
-    ...projection,
-  });
+  try {
+    const records = await fetchRecords(caller, 250);
+    const params = { caller, ...records, limit, cursor, after };
+    let projection = projectBuyerMyOrders(params);
+    if (defaults && !deps.fetchBuyerScopedRecords) {
+      const refs = new Set<string>();
+      for (const row of projection.orders) {
+        if (row.subOrderId && row.poNumber) {
+          refs.add(row.id);
+          refs.add(row.poNumber);
+        }
+      }
+      if (refs.size) {
+        const arrivals = await defaults.fetchPageArrivals([...refs]);
+        if (arrivals.length) projection = projectBuyerMyOrders({ ...params, arrivals });
+      }
+    }
+    return res.json({ success: true, ...projection });
+  } catch {
+    return res.status(503).json({ success: false, code: "ORDERS_UNAVAILABLE" });
+  }
 }

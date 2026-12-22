@@ -406,10 +406,12 @@ function MerchantOrdersView({
   orders, 
   isLoading, 
   onRefresh,
+  onLoadMore,
 }: { 
   orders: any[], 
   isLoading: boolean, 
   onRefresh: () => void,
+  onLoadMore?: () => void,
 }) {
   const [expandedOrderId, setExpandedOrderId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'CONFIRMED' | 'DISPATCHED' | 'DELIVERED'>('ALL');
@@ -807,6 +809,12 @@ function MerchantOrdersView({
             );
           })}
         </div>
+      )}
+      {onLoadMore && (
+        <button type="button" disabled={isLoading} onClick={onLoadMore}
+          className="mx-auto block rounded-xl bg-[#C22424] px-5 py-3 text-sm font-semibold text-white disabled:opacity-60">
+          {isLoading ? 'Loading…' : 'Load More Orders'}
+        </button>
       )}
     </div>
   );
@@ -2069,7 +2077,13 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     }
   };
 
-  const loadOrders = async (forceRefresh = false) => {
+  const [buyerAfter, setBuyerAfter] = useState<string | null>(null);
+  const buyerRequest = React.useRef(0);
+  const buyerSession = React.useRef('');
+  const sessionKey = () => JSON.stringify([auth.currentUser?.uid, localStorage.getItem('userId')]);
+
+  const loadOrders = async (forceRefresh = false, after: string | null = null) => {
+    const request = ++buyerRequest.current;
     const loadStartedAt = perfStart();
     perfMark('placed_orders:load_start');
     try {
@@ -2088,26 +2102,46 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           token = (await auth.currentUser?.getIdToken().catch(() => null)) || (await getValidAuthToken());
         } catch {}
 
+        if (request !== buyerRequest.current) return;
+        const session = sessionKey();
+        const stillCurrent = () => request === buyerRequest.current && sessionKey() === session;
+        if (session !== buyerSession.current) {
+          buyerSession.current = session;
+          setCurrentPlacedOrders([]);
+          after = null;
+        }
+        if (!after) setBuyerAfter(null);
         if (token) {
           try {
-            const res = await fetch('/api/buyer/my-orders?limit=50', {
+            const url = '/api/buyer/my-orders?limit=50' + (after ? '&after=' + encodeURIComponent(after) : '');
+            const res = await fetch(url, {
               headers: { Authorization: `Bearer ${token}` },
               cache: 'no-store',
             });
+            if (!stillCurrent()) return;
             if (res.ok) {
               const payload = await res.json();
+              if (!stillCurrent()) return;
               if (payload?.success && Array.isArray(payload.orders)) {
-                setCurrentPlacedOrders(payload.orders);
+                setCurrentPlacedOrders(prev => after ? [...prev, ...payload.orders] : payload.orders);
+                setBuyerAfter(payload.nextAfter ?? null);
                 return;
               }
             }
             if (res.status === 401 || res.status === 403) {
+              setBuyerAfter(null);
               setCurrentPlacedOrders([]);
               return;
             }
           } catch (apiErr) {
             console.warn('Buyer My Orders projection endpoint unavailable:', apiErr);
           }
+        }
+        if (!stillCurrent()) return;
+        if (after) {
+          setToastMessage('Could not load more orders. Please try again.');
+          setTimeout(() => setToastMessage(null), 4000);
+          return;
         }
 
         // Strict offline/startup fallback: own procurement_requests ONLY (never unscoped placed_orders)
@@ -2116,7 +2150,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         const filteredOwnProcs = (ownProcs || []).filter(
           (p: any) => p && uid && (String(p.buyerId || '') === uid || String(p.userId || '') === uid)
         );
-        setCurrentPlacedOrders(filteredOwnProcs);
+        if (stillCurrent()) setCurrentPlacedOrders(sortOrdersNewestPlacementFirst(filteredOwnProcs));
         return;
       }
 
@@ -2249,13 +2283,14 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     } catch (e) {
       console.error('Failed to load placed orders:', e);
     } finally {
-      setIsLoading(false);
+      if (request === buyerRequest.current) setIsLoading(false);
     }
   };
 
   useEffect(() => {
     perfMark('placed_orders:mounted');
     loadOrders();
+    return () => { buyerRequest.current++; };
   }, [isMerchant]);
 
   // Real-time Firestore listeners for immediate cross-device sync (debounced & seeded without redundant forceFresh downloads)
@@ -3530,6 +3565,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           orders={currentPlacedOrders} 
           isLoading={isLoading} 
           onRefresh={() => loadOrders(true)}
+          onLoadMore={buyerAfter ? () => loadOrders(false, buyerAfter) : undefined}
         />
         {renderToast()}
       </>
