@@ -1,3 +1,4 @@
+import { withAcceptedMetaMessage } from './metaProviderFixture';
 process.env.NODE_ENV = 'test';
 import assert from 'assert';
 import crypto from 'crypto';
@@ -216,10 +217,10 @@ async function runAutomaticDispatchAuthTests() {
     const token = await getValidAuthToken();
     assert(Boolean(token), "Token must exist");
 
-    const res = await executeRoute(dispatchWaHandler, {
+    const res = await withAcceptedMetaMessage(() => executeRoute(dispatchWaHandler, {
       headers: { authorization: `Bearer ${token}` },
       body: { to: "919945351166" }
-    });
+    }));
     assert.strictEqual(res.statusCode, 200, `WhatsApp dispatch must return 200 with admin token (got ${res.statusCode})`);
     assert.strictEqual(res.body.success, true);
   });

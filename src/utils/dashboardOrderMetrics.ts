@@ -224,8 +224,9 @@ function selectCanonicalLedgerRowsForPo(poRows: any[]): {
 }
 
 /**
- * Resolves the canonical Ordered QTL for a Purchase Order using Ledger records as primary truth,
- * falling back cleanly to `placed_orders` volume only when no matching Ledger records exist.
+ * Resolves the canonical Ordered QTL for a Purchase Order using Ledger records as primary truth.
+ * The placed PO volume acts as a floor when matching ledger rows are incomplete, so a partial
+ * ledger snapshot cannot make dashboard totals smaller than the originating purchase order.
  */
 export function resolvePoOrderedQtl(
   po: any,
@@ -260,10 +261,13 @@ export function resolvePoOrderedQtl(
 
   const { rows, qtySource } = selectCanonicalLedgerRowsForPo(matchedRows);
   const sum = rows.reduce((acc, item) => acc + getLedgerEntryQty(item.row, item.hasPendingSibling), 0);
+  const ledgerQty = Math.round(sum * 100) / 100;
+  const placedQty = getPlacedOrderVolume(po);
+  const orderedQty = Math.max(ledgerQty, placedQty);
 
   return {
-    orderedQty: sum > 0 ? Math.round(sum * 100) / 100 : getPlacedOrderVolume(po),
-    qtySource: sum > 0 ? qtySource : 'placed_order_fallback',
+    orderedQty,
+    qtySource: ledgerQty >= placedQty && ledgerQty > 0 ? qtySource : 'placed_order_fallback',
     matchedLedgerCount: matchedRows.length,
     dedupedLedgerCount: rows.length,
   };

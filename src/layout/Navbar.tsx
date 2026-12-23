@@ -23,6 +23,7 @@ import { cn } from '../lib/utils';
 import { useNavigate, useLocation } from 'react-router-dom';
 import React, { useEffect, useState, useRef } from 'react';
 import { getVerifiedUserRole, performSecureLogout } from '../lib/auth';
+import { useTheme } from '../hooks/useTheme';
 
 export default function Navbar({ 
   onSearchClick, 
@@ -36,14 +37,7 @@ export default function Navbar({
   const navigate = useNavigate();
   const location = useLocation();
 
-  const [isDark, setIsDark] = useState(() => {
-    try {
-      const saved = localStorage.getItem('theme');
-      return saved ? saved === 'dark' : true;
-    } catch {
-      return true;
-    }
-  });
+  const { isDark, toggleTheme } = useTheme();
 
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const [isSettingsMenuOpen, setIsSettingsMenuOpen] = useState(false);
@@ -63,40 +57,6 @@ export default function Navbar({
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
-
-  useEffect(() => {
-    try {
-      if (isDark) {
-        document.documentElement.classList.add('dark');
-        localStorage.setItem('theme', 'dark');
-      } else {
-        document.documentElement.classList.remove('dark');
-        localStorage.setItem('theme', 'light');
-      }
-    } catch (e) {
-      console.warn('Storage theme write warning:', e);
-    }
-  }, [isDark]);
-
-  useEffect(() => {
-    const handleThemeSync = () => {
-      try {
-        const saved = localStorage.getItem('theme');
-        setIsDark(saved ? saved === 'dark' : true);
-      } catch {}
-    };
-    window.addEventListener('theme-changed', handleThemeSync);
-    return () => window.removeEventListener('theme-changed', handleThemeSync);
-  }, []);
-
-  const toggleTheme = () => {
-    const nextDark = !isDark;
-    setIsDark(nextDark);
-    try {
-      localStorage.setItem('theme', nextDark ? 'dark' : 'light');
-    } catch {}
-    window.dispatchEvent(new Event('theme-changed'));
-  };
 
   const [role, setRole] = useState(() => {
     try {
@@ -268,6 +228,8 @@ export default function Navbar({
             onClick={toggleTheme}
             className="btn-tactile p-2 text-secondary hover:bg-surface-container rounded-lg transition-colors cursor-pointer"
             title={isDark ? "Switch to Light Mode" : "Switch to Night Mode"}
+            aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+            aria-pressed={isDark}
           >
             {isDark ? <Sun className="w-5 h-5 text-primary" /> : <Moon className="w-5 h-5" />}
           </button>

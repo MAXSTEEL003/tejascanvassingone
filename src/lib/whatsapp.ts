@@ -4,6 +4,7 @@
  */
 
 import { getValidAuthToken, getAuthUser } from './auth';
+import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
 
 export interface WhatsAppOrderNotificationParams {
   to?: string;
@@ -16,11 +17,15 @@ export interface WhatsAppOrderNotificationParams {
   poNumber?: string;
   customMessage?: string;
   authToken?: string;
+  manualOfflineSend?: boolean;
+  subOrderId?: string;
+  previousMessageId?: string;
 }
 
 export interface WhatsAppDispatchResult {
   success: boolean;
   status: number;
+  simulated?: boolean;
   deliveryStatus?: 'Accepted' | 'Delivered' | 'Failed' | 'Pending';
   errorCode?: string | number;
   message?: string;
@@ -74,6 +79,9 @@ export function sanitizeBrandName(product?: string): string {
 export async function dispatchOrderPlacedWhatsApp(
   params: WhatsAppOrderNotificationParams
 ): Promise<WhatsAppDispatchResult> {
+  if (!params.manualOfflineSend && isOfflinePlacedOrder(null, params.orderId, params.poNumber)) {
+    return { success: false, status: 409, deliveryStatus: 'Failed', error: 'Offline purchase orders require an explicit manual send.' };
+  }
   const targetPhone = formatIndianWhatsAppPhone(params.to || params.phone);
   if (!targetPhone || !isValidIndianPhone(targetPhone)) {
     return {
@@ -178,6 +186,9 @@ export async function dispatchOrderPlacedWhatsApp(
       headers,
       body: JSON.stringify({
         to: targetPhone,
+        manualOfflineSend: params.manualOfflineSend,
+        subOrderId: params.subOrderId,
+        previousMessageId: params.previousMessageId,
         buyerName: cleanBuyer,
         brand: cleanBrand,
         qty: cleanQtyStr,
@@ -190,6 +201,9 @@ export async function dispatchOrderPlacedWhatsApp(
     });
 
     const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success && (data.simulated || data.dryRun || data.status === 'Simulated')) {
+      return { success: true, status: res.status, simulated: true, message: data.message };
+    }
     if (res.ok && data.success) {
       console.log(`[WhatsApp Auto-Dispatch] Notification accepted by Meta API for ${targetPhone}! Message ID: ${data.messageId || 'sent'}`);
       return {

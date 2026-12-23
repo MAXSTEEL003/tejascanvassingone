@@ -12,6 +12,7 @@ import {
   Calendar,
   ExternalLink
 } from 'lucide-react';
+import PageFallback from '../components/PageFallback';
 
 interface PoSummary {
   poRef: string;
@@ -127,10 +128,7 @@ export default function AcknowledgeReceiptView() {
 
           <div className="p-6">
             {loading ? (
-              <div className="py-12 text-center">
-                <Loader2 className="w-8 h-8 animate-spin text-blue-600 mx-auto mb-3" />
-                <p className="text-sm text-slate-500 font-medium">Validating cryptographic order credentials...</p>
-              </div>
+              <PageFallback fullScreen={false} label="Validating order..." />
             ) : error ? (
               <div className="text-center py-6">
                 <div className="w-12 h-12 rounded-full bg-red-100 text-red-600 flex items-center justify-center mx-auto mb-3">

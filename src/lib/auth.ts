@@ -792,7 +792,7 @@ export async function manageEmployeeServer(action: 'create' | 'update' | 'delete
   } catch {}
 
   try {
-    const token = getValidAuthToken() || getAuthToken();
+    const token = await getValidAuthToken();
     if (!token) {
       return { success: false, error: 'Admin authentication required to manage employee credentials.' };
     }
@@ -805,6 +805,8 @@ export async function manageEmployeeServer(action: 'create' | 'update' | 'delete
           role: employee?.role || 'Operations Staff',
           email: employee?.email,
           phone: employee?.phone || '',
+          status: employee?.status,
+          disabled: employee?.disabled,
           ...(typeof employee?.password === 'string' && employee.password.trim()
             ? { password: employee.password.trim() }
             : {}),
@@ -826,4 +828,24 @@ export async function manageEmployeeServer(action: 'create' | 'update' | 'delete
   } catch (err: any) {
     return { success: false, error: err?.message || 'Network error while managing employee credentials.' };
   }
+}
+
+// Keep administrative requests same-origin and never send an empty bearer token.
+export async function fetchAdmin(path: string, init: RequestInit = {}) {
+  if (!path.startsWith('/api/')) throw new Error('Invalid API path.');
+  const token = await getValidAuthToken(false);
+  if (!token) throw new Error('Administrator sign-in required.');
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', 'Bearer ' + token);
+  return fetch(path, { ...init, headers, redirect: 'error', cache: 'no-store' });
+}
+
+export async function fetchOperations(path: string, init: RequestInit = {}) {
+  if (!path.startsWith('/api/integration/')) throw new Error('Invalid integration path.');
+  if (getVerifiedUserRole() !== 'employee') return fetchAdmin(path, init);
+  const token = getAuthToken();
+  if (!token) throw new Error('Operations sign-in required.');
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', 'Bearer ' + token);
+  return fetch(path, { ...init, headers, redirect: 'error', cache: 'no-store' });
 }

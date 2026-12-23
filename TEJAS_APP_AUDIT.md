@@ -3,7 +3,7 @@
 **Date:** September 28, 2026  
 **Repository:** https://github.com/MAXSTEEL003/tejascanvassingone  
 **Platform Domain:** Rice Brokerage, Canvassing, Mandi Logistics & Multi-Stakeholder Trade Platform  
-**Target Architecture:** React 19 (SPA) + Express Node.js Server + Google Cloud Firestore & Firebase Auth + Google Gemini 3.8 Flash AI  
+**Target Architecture:** React 19 (SPA) + Express Node.js Server + Google Cloud Firestore & Firebase Auth
 
 ---
 
@@ -11,13 +11,13 @@
 
 Tejas Canvassing is an operational, specialized rice canvassing and brokerage application built for the South Indian rice trade (primarily Yeshwanthpur APMC Bangalore, Miryalguda, Suryapet, Punjab/Haryana belts). The platform handles the end-to-end lifecycle of rice transactions:
 1. **Merchant Portal:** Catalog browsing, variety specifications (1121 Sella, Sona Masoori, HMT Kolam, IR-64, etc.), cart/bag management, godown/shop delivery coordination, and procurement indent requests.
-2. **Broker / Admin Headquarters:** Reviewing incoming buyer indents, grouping multiple merchant orders into single mill-level Purchase Orders (POs), transacting with millers, dispatching automated PO contracts via SMTP email and WhatsApp (Meta WhatsApp Cloud API), tracking lorry arrivals via an Excel-like 30+ column spreadsheet registry with Gemini AI camera OCR for lorry receipts (Bilty / LR), monitoring credit terms (overdue payments > 60 days), managing dual-entry financial ledgers (Buyer Debit / Miller Credit), generating traditional Indian agricultural settlement vouchers ("Patti"), and viewing business intelligence analytics.
+2. **Broker / Admin Headquarters:** Reviewing incoming buyer indents, grouping multiple merchant orders into single mill-level Purchase Orders (POs), transacting with millers, dispatching automated PO contracts via SMTP email and WhatsApp (Meta WhatsApp Cloud API), tracking lorry arrivals via an Excel-like 30+ column spreadsheet registry, monitoring credit terms (overdue payments > 60 days), managing dual-entry financial ledgers (Buyer Debit / Miller Credit), generating traditional Indian agricultural settlement vouchers ("Patti"), and viewing business intelligence analytics.
 3. **Warehouse / Staff Operations:** Grain inventory status, quality inspections (moisture %, sortex broken %, chalkiness), and field logistics tasks.
 
 ### Key Strengths
 - **Authentic Domain Logic:** Implements real-world Indian rice brokerage mechanisms (e.g., L.H. loading & hamali charges, C.C. canvassing commission, TDS, shortage allowances, rate difference adjustments, cheque clearance tracking, and dynamic brokerage formulas: ₹11/Qtl for standard mills, 1% of transaction value for Nidhi Agros).
 - **Offline / Local Dual-Write Resilience:** Built with optimistic LocalStorage caching combined with Cloud Firestore dual-writes, allowing mandi operations to continue during intermittent connectivity.
-- **Multimodal AI Integration:** Features camera photo OCR via Gemini 3.8 Flash (`/api/scan-manifest`) to parse lorry receipts and bilty slips directly into arrival rows, plus a conversational business analytics copilot (`/api/chat`).
+- **Feature Scope:** Gemini-based AI chat and manifest OCR are intentionally removed from the current release branch because they are not required.
 - **Tailored Role Separation:** Role-specific navigation and layouts for `admin`, `employee`, and `merchant`.
 
 ### Core Weaknesses & Critical Vulnerabilities
@@ -48,7 +48,6 @@ flowchart TD
         Server[server.ts]
         APIRouter[api/index.ts]
         AuthRouter[api/auth.ts]
-        GenAI[Google GenAI SDK - Gemini 3.8 Flash]
         Mailer[Nodemailer SMTP Relay]
         MetaWA[Meta WhatsApp Cloud API Gateway]
         Server --> APIRouter
@@ -61,14 +60,12 @@ flowchart TD
     subgraph Cloud["External Services & Database"]
         Firestore[(Google Cloud Firestore)]
         FBAuth[Firebase Authentication]
-        GeminiAPI[Google Gemini API]
         SMTPRelay[SMTP Host / Gmail Relay]
         WhatsAppAPI[Meta WhatsApp Cloud API]
     end
 
     FBClient <--> Firestore
     FBClient <--> FBAuth
-    APIRouter --> GeminiAPI
     APIRouter --> SMTPRelay
     APIRouter --> WhatsAppAPI
 ```
@@ -85,13 +82,13 @@ flowchart TD
 tejascanvassingone-main/
 ├── api/
 │   ├── auth.ts                     # PBKDF2 hashing, JWT signing/verifying, employee credential store
-│   └── index.ts                    # Express router: /api/chat, /api/scan-manifest, /api/dispatch-*, SMTP & WhatsApp
+│   └── index.ts                    # Express router: auth, dispatch, tracking, integrations, and notifications
 ├── data/
 │   ├── actual_data.csv             # Primary real-world trading dataset (April 2026 Mandi Records)
 │   └── employee_credentials.json   # Disk-persisted employee credentials (contains plaintext passwords)
 ├── public/                         # PWA manifest, logos, brand bag artwork (cow.jpg, keshar_kali.png, etc.)
 ├── src/
-│   ├── components/                 # Modals, camera OCR scanner, 3D grain shaders, command palette
+│   ├── components/                 # Modals, 3D grain shaders, command palette, and shared UI
 │   ├── context/                    # CartContext (B2B Cart state, persistence)
 │   ├── layout/                     # MainLayout, Navbar, Sidebar
 │   ├── lib/
@@ -403,7 +400,6 @@ Defined in `firebase-blueprint.json` and utilized in `src/lib/firebase.ts`:
   - Monthly transaction volume & turnover trends.
   - Buyer performance scorecards & credit aging.
   - Miller supply distribution & average rates.
-  - AI chat copilot (`/api/chat`) with Google Gemini 3.8 Flash grounded on active arrivals, orders, and ledgers.
 
 ### Issues Identified
 

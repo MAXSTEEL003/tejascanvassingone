@@ -1,3 +1,4 @@
+import { publicProfile, clearLegacyProfileSecrets } from '../utils/profilePrivacy';
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, connectAuthEmulator } from 'firebase/auth';
 import { getAnalytics, isSupported, Analytics } from 'firebase/analytics';
@@ -29,6 +30,17 @@ import { getMonthYearFromDate, normalizeDate } from '../utils/dateUtils';
 import { getCurrentMonthYearSheetName } from '../utils/arrivalSheetsManager';
 import { buildAutoLinkedLedgerEntriesForOrder } from '../utils/poLedgerLinkage';
 import { perfStart, perfEnd, perfRecordFirestoreOp } from '../utils/perfMonitor';
+
+const profileCollections = new Set(['stakeholders', 'buyer_registration_requests', 'suppliers']);
+function safeDocument(collectionName: string, data: any) {
+  return profileCollections.has(collectionName) ? publicProfile(data) : data;
+}
+if (typeof window !== 'undefined') {
+  try {
+    clearLegacyProfileSecrets(localStorage);
+    clearLegacyProfileSecrets(sessionStorage);
+  } catch { /* Storage can be unavailable in a private browsing session. */ }
+}
 
 // Initialize Firebase App safely (singleton)
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
@@ -307,7 +319,7 @@ export async function getSingleDoc(collectionName: string, docId: string): Promi
       snap = await getDoc(doc(db, collectionName, `#${rawId}`));
     }
     if (snap.exists()) {
-      return { id: rawId, ...snap.data() };
+      return { id: rawId, ...safeDocument(collectionName, snap.data()) };
     }
   } catch (e) {
     console.warn(`Firestore getSingleDoc notice for ${collectionName}/${docId}:`, e);
@@ -719,7 +731,7 @@ async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[
       const itemsMap = new Map<string, any>();
 
       rawDocs.forEach((docSnap) => {
-        const docData = docSnap.data();
+        const docData = safeDocument(collectionName, docSnap.data());
         const rawId = docSnap.id.replace(/^#/, '');
         const canonicalKey = rawId.toLowerCase();
 
@@ -983,7 +995,7 @@ export async function setCollectionDoc(collectionName: string, docId: string, da
       return null;
     }
     const rawId = String(docId).trim().replace(/^#/, '');
-    const cleanData = JSON.parse(JSON.stringify(data));
+    const cleanData = JSON.parse(JSON.stringify(safeDocument(collectionName, data)));
     if (cleanData && typeof cleanData === 'object' && cleanData.id) {
       cleanData.id = String(cleanData.id).trim().replace(/^#/, '');
     }
@@ -998,6 +1010,20 @@ export async function setCollectionDoc(collectionName: string, docId: string, da
     console.warn(`Firestore setDoc warning for ${collectionName}/${docId}:`, error);
     throw error;
   }
+}
+
+// Reserve both current and legacy IDs in the same transaction as the creation.
+export async function createOfflinePlacedOrder(order: Record<string, any>) {
+  if (!/^OFF-PO-[A-Z0-9-]+$/.test(order.id) || !order.isOfflineOrder) throw new Error('Invalid offline order.');
+  const ref = doc(db, 'placed_orders', order.id);
+  const legacy = doc(db, 'placed_orders', '#' + order.id);
+  await runTransaction(db, async tx => {
+    if ((await tx.get(ref)).exists() || (await tx.get(legacy)).exists()) {
+      throw new Error('This PO reference already exists. Please place the order again.');
+    }
+    tx.set(ref, JSON.parse(JSON.stringify(order)));
+  });
+  invalidateCollectionCache('placed_orders');
 }
 
 // Helper: Run an atomic Firestore transaction on a placed_orders document
@@ -1060,7 +1086,7 @@ export function subscribeCollectionDocs(collectionName: string, callback: (docs:
     return onSnapshot(targetRef, (snapshot) => {
       const docs = snapshot.docs.map(d => {
         const rawId = d.id.replace(/^#/, '');
-        return { id: rawId, ...d.data() };
+        return { id: rawId, ...safeDocument(collectionName, d.data()) };
       });
       callback(docs);
     }, (err) => {

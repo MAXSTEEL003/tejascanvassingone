@@ -35,7 +35,7 @@ import { cn, formatINR } from '../lib/utils';
 import { getCollectionDocs, syncCollection, auth, setCollectionDoc, deleteCollectionDoc, db, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 import { collection, onSnapshot } from 'firebase/firestore';
-import { manageEmployeeServer } from '../lib/auth';
+import { fetchAdmin, manageEmployeeServer } from '../lib/auth';
 import ExcelMerchantImportModal from '../components/ExcelMerchantImportModal';
 import merchantsDirectory from '../data/merchants_directory.json';
 import { deriveSupplierCode, getSupplierCode } from '../utils/orderOperations';
@@ -240,12 +240,7 @@ export default function UsersManagement() {
       setIsEditing(false);
       return;
     }
-    const isBuyer = activeTab === 'buyers' || item.type === 'buyers';
-    const sanitized = isBuyer ? {
-      ...item,
-      password: isLegacyReservedCredential(item.password) ? '' : (item.password || ''),
-      assignedPassword: isLegacyReservedCredential(item.assignedPassword) ? '' : (item.assignedPassword || '')
-    } : item;
+    const { password, assignedPassword, ...sanitized } = item;
     setSelectedUser(sanitized);
     setIsEditing(editing);
   };
@@ -788,7 +783,20 @@ export default function UsersManagement() {
     };
   }, []);
 
-  const handleCreateStakeholder = (e: React.FormEvent) => {
+  const savePassword = async (id: string, type: Category, password: string, createProfile?: object) => {
+    if (!password) return true;
+    try {
+      const response = await fetchAdmin('/api/auth/partner-password', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, type, password, createProfile }),
+      });
+      if (response.ok) return true;
+    } catch { /* keep form open for retry */ }
+    alert('Could not save the login. Verify administrator access and profile details.');
+    return false;
+  };
+
+  const handleCreateStakeholder = async (e: React.FormEvent) => {
     e.preventDefault();
     const prefix = newUser.category === 'suppliers' ? 'SUP' : newUser.category === 'buyers' ? 'BUY' : 'EMP';
     
@@ -827,14 +835,18 @@ export default function UsersManagement() {
         return;
       }
       // Securely hash and store credentials on the Express server
-      manageEmployeeServer('create', {
+      const login = await manageEmployeeServer('create', {
         id,
         name: newUser.name,
         username: generatedUsername,
         password: assignedPassword,
         role: newUser.role || 'Operations Staff',
         email: newUser.email ? newUser.email.trim() : `${generatedUsername}@tejasc.in`
-      }).catch(err => console.warn('Error syncing employee credentials to server:', err));
+      });
+      if (!login.success) {
+        alert(login.error || 'Employee login could not be saved.');
+        return;
+      }
     }
 
     let supplierCode = '';
@@ -855,8 +867,6 @@ export default function UsersManagement() {
       ...(newUser.category === 'suppliers' ? { 
         code: supplierCode,
         username: (newUser.username || supplierCode || '').toLowerCase().trim(),
-        password: (newUser.password || '').trim(),
-        assignedPassword: (newUser.password || '').trim(),
       } : {}),
       email: newUser.email ? newUser.email.trim() : '',
       phone: newUser.phone,
@@ -874,17 +884,10 @@ export default function UsersManagement() {
       ...(newUser.category === 'buyers' ? { 
         credit: newUser.credit || '₹ 50.0 Lakh',
         username: (newUser.username || newUser.phone || '').trim(),
-        password: (() => {
-          const p = (newUser.password || '').trim();
-          return isLegacyReservedCredential(p) ? '' : p;
-        })(),
-        assignedPassword: (() => {
-          const p = (newUser.password || '').trim();
-          return isLegacyReservedCredential(p) ? '' : p;
-        })()
       } : {})
     };
 
+    if (!isEmployee && !await savePassword(id, newUser.category, assignedPassword, entry)) return;
     const updated = {
       ...stakeholders,
       [newUser.category]: [entry, ...(stakeholders[newUser.category] || [])]
@@ -901,9 +904,7 @@ export default function UsersManagement() {
     }
 
     // Sync stakeholder profile to Firestore cloud storage
-    const cloudStakeholder = isEmployee
-      ? (() => { const { password: _p, assignedPassword: _ap, ...rest } = entry; return rest; })()
-      : entry;
+    const cloudStakeholder = entry;
     setCollectionDoc('stakeholders', entry.id, { ...cloudStakeholder, type: newUser.category }).catch(err => {
       console.error("Error creating stakeholder in cloud:", err);
     });
@@ -933,7 +934,7 @@ export default function UsersManagement() {
     });
   };
 
-  const handleUpdateUser = (e: React.FormEvent) => {
+  const handleUpdateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedUser) return;
 
@@ -958,8 +959,6 @@ export default function UsersManagement() {
       ...(isSupplier ? {
         code: (selectedUser.code || deriveSupplierCode(selectedUser.name)).trim().toUpperCase(),
         username: (selectedUser.username || selectedUser.code || '').trim(),
-        password: (selectedUser.password !== undefined ? selectedUser.password : (selectedUser.assignedPassword || '')).trim(),
-        assignedPassword: (selectedUser.password !== undefined ? selectedUser.password : (selectedUser.assignedPassword || '')).trim(),
       } : {}),
       ...(isEmployee ? {
         username: (selectedUser.username || '').trim().toLowerCase() || selectedUser.name.trim().toLowerCase().replace(/\s+/g, '_'),
@@ -967,28 +966,31 @@ export default function UsersManagement() {
       } : {}),
       ...(isBuyer ? {
         username: (selectedUser.username || '').trim(),
-        password: (() => {
-          const p = (selectedUser.password !== undefined ? selectedUser.password : (selectedUser.assignedPassword || '')).trim();
-          return isLegacyReservedCredential(p) ? '' : p;
-        })(),
-        assignedPassword: (() => {
-          const p = (selectedUser.password !== undefined ? selectedUser.password : (selectedUser.assignedPassword || '')).trim();
-          return isLegacyReservedCredential(p) ? '' : p;
-        })(),
       } : {})
     };
 
+    delete userToSave.password;
+    delete userToSave.assignedPassword;
+    if (!isEmployee && !await savePassword(userToSave.id, activeTab, String(selectedUser.password || '').trim())) return;
     if (isEmployee) {
       const updatedEmpPass = String(selectedUser.password || userToSave.password || '').trim();
-      manageEmployeeServer('update', {
+      const login = await manageEmployeeServer('update', {
         id: selectedUser.id,
         name: userToSave.name,
         username: userToSave.username,
         ...(updatedEmpPass ? { password: updatedEmpPass } : {}),
         role: userToSave.role,
         email: userToSave.email,
-        phone: userToSave.phone
-      }).catch(err => console.warn('Error updating employee credentials on server:', err));
+        phone: userToSave.phone,
+        disabled: userToSave.disabled,
+        status: userToSave.status
+      });
+      if (!login.success) {
+        alert(login.error || 'Employee login could not be saved.');
+        return;
+      }
+      delete userToSave.password;
+      delete userToSave.assignedPassword;
     }
 
     const previousUser = (stakeholders[activeTab] || []).find((item: any) => item.id === selectedUser.id);
@@ -1085,6 +1087,14 @@ export default function UsersManagement() {
   };
 
   const handleDeleteStakeholder = async (userId: string, category: Category, userName: string) => {
+    if (category === 'employees') {
+      const employee = stakeholders.employees?.find((entry: any) => entry.id === userId);
+      const login = await manageEmployeeServer('delete', { id: userId, username: employee?.username, name: userName });
+      if (!login.success) {
+        alert(login.error || 'Employee login could not be removed.');
+        return;
+      }
+    }
     // 1. Update React state & localStorage
     setStakeholders((prev: any) => {
       const currentList = prev[category] || [];
@@ -1579,10 +1589,10 @@ export default function UsersManagement() {
         </div>
       )}
 
-      <div className="grid grid-cols-12 gap-8">
+      <div className="grid grid-cols-12 gap-2 sm:gap-8">
         {/* Main Stakeholder Table */}
         <div className={cn(
-          "col-span-12 transition-all duration-300",
+          "col-span-12 min-w-0 transition-all duration-300",
           selectedUser ? "lg:col-span-7" : "lg:col-span-9"
         )}>
           <div className="floating-card liquid-glass rounded-3xl overflow-hidden border border-outline-variant/30 shadow-sm">
@@ -1862,7 +1872,7 @@ export default function UsersManagement() {
         {/* Concise Insights and Edit Profile Pane */}
         {(selectedUser || isEditing) && (
           <div className={cn(
-            "col-span-12 transition-all duration-300",
+            "col-span-12 min-w-0 transition-all duration-300",
             selectedUser ? "lg:col-span-5" : "lg:col-span-3"
           )}>
             <motion.div 
@@ -2094,7 +2104,7 @@ export default function UsersManagement() {
                             <input 
                               type={showEditPassword ? "text" : "password"} 
                               autoComplete="new-password"
-                              placeholder="No password assigned (leave blank for none)"
+                              placeholder="Leave blank to keep the current password"
                               value={
                                 (selectedUser.password && !isLegacyReservedCredential(selectedUser.password)) 
                                   ? selectedUser.password 
@@ -2499,7 +2509,7 @@ export default function UsersManagement() {
                                   </button>
                                 </>
                               ) : (
-                                <span className="text-secondary/60 italic font-normal text-xs">No password set</span>
+                                <span className="text-secondary/60 italic font-normal text-xs">Passwords are private</span>
                               )}
                             </div>
                           </div>

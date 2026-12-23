@@ -28,6 +28,7 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR, resolveBuyerProfile, syncCurrentMerchantProfile } from '../lib/utils';
 import { auth, getCollectionDocs, getCurrentCallerRole, setCollectionDoc, addCollectionDoc } from '../lib/firebase';
+import PageFallback from '../components/PageFallback';
 import { useCart } from '../context/CartContext';
 import RicePouchGraphic from '../components/RicePouchGraphic';
 import { getDeliveryLocations, getSelectedDeliveryLocationId, setSelectedDeliveryLocationId, DeliveryLocation, addDeliveryLocation } from '../utils/deliveryLocations';
@@ -1178,11 +1179,7 @@ export default function StoreManagement() {
   const isAdminOrStaff = userRole === 'admin' || userRole === 'employee' || userRole === 'officer';
 
   if (loading && productsList.length === 0) {
-    return (
-      <div className="min-h-[50vh] flex items-center justify-center p-8">
-        <div className="w-8 h-8 rounded-full border-3 border-emerald-600/30 border-t-emerald-600 animate-spin" />
-      </div>
-    );
+    return <PageFallback fullScreen={false} label="Loading products..." />;
   }
 
   const activeDeliveryLocation = deliveryLocations.find(l => l.id === selectedLocationId) || deliveryLocations[0];

@@ -13,7 +13,7 @@ export default defineConfig(() => {
   return {
   define: {
     'import.meta.env.VERCEL_ENV': JSON.stringify(process.env.VERCEL_ENV || ''),
-    'import.meta.env.FORCE_PREVIEW_ISOLATION': JSON.stringify(process.env.FORCE_PREVIEW_ISOLATION || ''),
+    'import.meta.env.FORCE_PREVIEW_ISOLATION': JSON.stringify(previewMode ? 'true' : ''),
     ...(previewWebConfig
       ? {
           'import.meta.env.VITE_PREVIEW_FIREBASE_PROJECT_ID': JSON.stringify(previewWebConfig.projectId),

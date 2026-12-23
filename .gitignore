@@ -13,3 +13,6 @@ data/po_email_tracking.json
 data/supplier_portal_sync.json
 data/miller_updates.json
 
+
+# Employee credentials must stay out of version control
+/data/employee_credentials.json

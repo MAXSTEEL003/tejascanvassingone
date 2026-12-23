@@ -48,7 +48,6 @@ import { getVerifiedUserRole } from '../lib/auth';
 import { cn, formatINR, getRegisteredSuppliers, getRegisteredBuyerNames, getRegisteredBuyers, sanitizeSupplierName, addDeletedArrivalIds, addDeletedSheetIds, getDeletedSheetIds } from '../lib/utils';
 import { getCollectionDocs, setCollectionDoc, deleteCollectionDoc, db, invalidateCollectionCache, autoCreateArrivalEntryForIncomingLog } from '../lib/firebase';
 import { doc, writeBatch, collection, query, where, getDocs, getDoc } from 'firebase/firestore';
-import ManifestCameraScanner, { ParsedManifestData } from '../components/ManifestCameraScanner';
 import BillPhotoModal from '../components/BillPhotoModal';
 import ArrivalPaymentModal, { PaymentEntryData } from '../components/ArrivalPaymentModal';
 import { recordPaymentClearedForPatti, unmarkPaymentClearedForPatti } from '../utils/pattiBookManager';
@@ -525,8 +524,6 @@ export default function ArrivalEntry() {
   // Modals
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [isColVisibilityOpen, setIsColVisibilityOpen] = useState(false);
-  const [isManifestScannerOpen, setIsManifestScannerOpen] = useState(false);
-  const [manifestSuccessToast, setManifestSuccessToast] = useState<string | null>(null);
   const [billPhotoModalState, setBillPhotoModalState] = useState<{
     isOpen: boolean;
     rowIndex: number;
@@ -3454,32 +3451,6 @@ export default function ArrivalEntry() {
     }
   };
 
-  // Paper Manifest camera capture apply
-  const handleApplyManifest = useCallback((manifest: ParsedManifestData) => {
-    const defaultDate = manifest.date || getDefaultDateForSheet(currentSheet.name);
-    const newRow = {
-      id: `row-${currentSheetId}-${manifest.billNo || Date.now()}`,
-      date: defaultDate,
-      billNo: manifest.billNo || '',
-      millerName: manifest.millerName || '',
-      partyName: manifest.partyName || '',
-      brand: manifest.brand || '',
-      qty: manifest.qty || '',
-      rate: manifest.rate || '',
-      amount: manifest.amount || '',
-      netAmt: manifest.amount || '',
-      noOfDayRec: 'Not Cleared',
-      lastUpdated: Date.now()
-    };
-
-    saveToHistory();
-    dirtyRowIds.current.add(newRow.id);
-    setData(prev => [newRow, ...prev]);
-
-    setManifestSuccessToast(`Shipment manifest #${newRow.billNo} successfully added to ledger!`);
-    setTimeout(() => setManifestSuccessToast(null), 4000);
-  }, [currentSheet.name, currentSheetId, saveToHistory, setData]);
-
   // Active cell display value and formula bar value
   const activeCellRawValue = useMemo(() => {
     if (!activeCell || !filteredData[activeCell.r] || !visibleColumns[activeCell.c]) return '';
@@ -3584,15 +3555,6 @@ export default function ArrivalEntry() {
           >
             <FileText className="w-4 h-4" />
             <span>Due List</span>
-          </button>
-
-          {/* Camera Scanner */}
-          <button
-            onClick={() => setIsManifestScannerOpen(true)}
-            className="flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:brightness-110 text-white rounded-xl text-xs font-bold uppercase tracking-wider shadow-md shadow-emerald-600/20 transition-all cursor-pointer btn-tactile"
-          >
-            <Camera className="w-4 h-4" />
-            <span>Scan Manifest</span>
           </button>
 
           {/* Import XLS Wizard */}
@@ -5351,18 +5313,6 @@ export default function ArrivalEntry() {
           setHiddenColIds(new Set());
           localStorage.removeItem('arrival_entry_col_visibility');
         }}
-      />
-
-      {/* Manifest Camera Scanner Modal */}
-      <ManifestCameraScanner
-        isOpen={isManifestScannerOpen}
-        onClose={() => setIsManifestScannerOpen(false)}
-        onApply={handleApplyManifest}
-        hasSelectedRow={!!activeCell && activeCell.r >= 0}
-        selectedRowIndex={activeCell?.r}
-        knownSuppliers={allAvailableSuppliers}
-        knownBuyers={allAvailableBuyers}
-        knownBrands={dynamicBrands.length > 0 ? dynamicBrands : BRANDS}
       />
 
       {/* Bill Photo Modal */}

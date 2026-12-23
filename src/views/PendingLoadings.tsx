@@ -1054,7 +1054,7 @@ export default function PendingLoadings() {
             </div>
 
             {/* Date Range Filter */}
-            <div className="flex items-center bg-slate-100 dark:bg-neutral-900 rounded-xl p-0.5 border border-slate-200/60 dark:border-neutral-800 text-xs">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center bg-slate-100 dark:bg-neutral-900 rounded-xl p-0.5 border border-slate-200/60 dark:border-neutral-800 text-xs">
               {(['all', 'today', 'yesterday', 'week', 'month'] as const).map(tab => (
                 <button
                   key={tab}

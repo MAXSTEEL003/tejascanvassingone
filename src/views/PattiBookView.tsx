@@ -52,6 +52,7 @@ import {
 } from '../utils/pattiBookManager';
 import PattiDigitalBook from '../components/PattiDigitalBook';
 import PattiFormDisplay from '../components/PattiFormDisplay';
+import PageFallback from '../components/PageFallback';
 import { cn, formatINR } from '../lib/utils';
 import { normalizeDate } from '../utils/dateUtils';
 
@@ -633,8 +634,8 @@ export default function PattiBookView() {
       </div>
 
       {/* Tab Navigation Strip */}
-      <div className="flex items-center justify-between border-b border-slate-200 dark:border-white/10 pb-2">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap min-w-0 items-center justify-between border-b border-slate-200 dark:border-white/10 pb-2">
+        <div className="flex flex-wrap min-w-0 items-center gap-2">
           <button
             onClick={() => setActiveTab('today')}
             className={cn(
@@ -1009,10 +1010,7 @@ export default function PattiBookView() {
             /* 2. STRUCTURED TABULAR AUDIT MATRIX VIEW */
             <div className="bg-white/90 dark:bg-[#0d1e15]/80 border border-slate-200/80 dark:border-white/10 rounded-3xl shadow-sm overflow-hidden">
               {isLoading ? (
-                <div className="py-20 text-center text-slate-400">
-                  <RefreshCw className="w-8 h-8 animate-spin mx-auto mb-2 opacity-50" />
-                  <p className="text-xs font-semibold">Loading cleared transactions...</p>
-                </div>
+                <PageFallback fullScreen={false} label="Loading transactions..." />
               ) : filteredRecords.length === 0 ? (
                 <div className="py-20 text-center text-slate-400">
                   <AlertCircle className="w-10 h-10 mx-auto mb-2 opacity-40" />

@@ -1,3 +1,4 @@
+import { withAcceptedMetaMessage } from './metaProviderFixture';
 process.env.NODE_ENV = 'test';
 import assert from 'assert';
 import crypto from 'crypto';
@@ -135,9 +136,9 @@ async function runWhatsAppRetryAuthTests() {
       email: 'nani@tejasc.in',
       name: 'Tejas Admin'
     });
-    const res = await executeRoute(dispatchWaHandler, {
+    const res = await withAcceptedMetaMessage(() => executeRoute(dispatchWaHandler, {
       headers: { authorization: `Bearer ${serverHmacToken}` }
-    });
+    }));
     // In test environment, Meta WhatsApp Cloud API accepts dispatch or returns 200
     assert.strictEqual(res.statusCode, 200, "Valid server-signed admin token must be accepted");
     assert.strictEqual(res.body.success, true);
@@ -251,9 +252,9 @@ async function runWhatsAppRetryAuthTests() {
 
   // 11. Test token allowance in test environment works for verification
   await test("11. Automated test environment token (test-firebase-token) is accepted for dispatch integration in test environment", async () => {
-    const res = await executeRoute(dispatchWaHandler, {
+    const res = await withAcceptedMetaMessage(() => executeRoute(dispatchWaHandler, {
       headers: { authorization: 'Bearer test-firebase-token' }
-    });
+    }));
     assert.strictEqual(res.statusCode, 200, "test-firebase-token must be accepted in test environment");
     assert.strictEqual(res.body.success, true);
   });

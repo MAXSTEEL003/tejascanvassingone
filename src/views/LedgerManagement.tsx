@@ -590,8 +590,8 @@ export default function LedgerManagement() {
             </div>
 
             {/* Date Range & Specific Date Filter */}
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <div className="flex items-center bg-slate-100 dark:bg-neutral-900 rounded-xl p-0.5 border border-slate-200/60 dark:border-neutral-800 text-xs">
+            <div className="flex min-w-0 max-w-full items-center gap-1.5 flex-wrap">
+              <div className="flex min-w-0 max-w-full flex-wrap items-center bg-slate-100 dark:bg-neutral-900 rounded-xl p-0.5 border border-slate-200/60 dark:border-neutral-800 text-xs">
                 <button
                   type="button"
                   onClick={() => {

@@ -1,3 +1,6 @@
+import { isIsolatedFirebaseProject } from '../lib/firebaseAppletConfig';
+import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
+import { fetchAdmin } from '../lib/auth';
 import React, { useState, useEffect } from 'react';
 import { 
   X, 
@@ -22,6 +25,8 @@ import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
 
 export type PoEmailStatus = 
+  | 'Not Sent'
+  | 'Failed'
   | 'Queued'
   | 'Sending'
   | 'Sent'
@@ -71,11 +76,20 @@ interface EmailTrackingModalProps {
   order: any;
   isOpen: boolean;
   onClose: () => void;
+  onRetry: () => Promise<void>;
   onRefresh?: () => void;
 }
 
 export const getStatusBadgeConfig = (status: PoEmailStatus | string) => {
   switch (status) {
+    case 'Not Sent':
+      return {
+        label: 'Not Sent',
+        icon: Clock,
+        bg: 'bg-neutral-500/10 text-neutral-600 dark:text-neutral-400 border-neutral-500/20',
+        dot: 'bg-neutral-400',
+        desc: 'No email was sent for this order.'
+      };
     case 'Acknowledged':
       return {
         label: 'Acknowledged',
@@ -108,6 +122,7 @@ export const getStatusBadgeConfig = (status: PoEmailStatus | string) => {
         dot: 'bg-amber-500',
         desc: 'The email was sent, but no reliable delivery evidence is available. Awaiting delivery proof or supplier acknowledgement.'
       };
+    case 'Failed':
     case 'Bounced/Failed':
       return {
         label: 'Bounced / Failed',
@@ -148,6 +163,7 @@ export default function EmailTrackingModal({
   order,
   isOpen,
   onClose,
+  onRetry,
   onRefresh,
 }: EmailTrackingModalProps) {
   const [record, setRecord] = useState<PoEmailTrackingRecord | null>(null);
@@ -163,7 +179,7 @@ export default function EmailTrackingModal({
     if (!orderId) return;
     try {
       setLoading(true);
-      const res = await fetch(`/api/po-tracking/${encodeURIComponent(orderId)}`);
+      const res = await fetchAdmin(`/api/po-tracking/${encodeURIComponent(orderId)}`);
       if (res.ok) {
         const data = await res.json();
         if (data.record) setRecord(data.record);
@@ -183,13 +199,13 @@ export default function EmailTrackingModal({
 
   if (!isOpen) return null;
 
-  const currentStatus: PoEmailStatus = record?.status || (order?.purchaseOrderSent ? 'Sent' : 'Queued');
+  const currentStatus: PoEmailStatus = record?.status || (order?.purchaseOrderSent ? 'Sent' : isOfflinePlacedOrder(order) ? (order.poEmailStatus || 'Not Sent') : 'Queued');
   const badgeConfig = getStatusBadgeConfig(currentStatus);
   const StatusIcon = badgeConfig.icon;
 
   const recipientEmail = record?.recipientEmail || order?.sellerEmail || '';
   const remarksStr = order?.remarks || (order?.originalOrders && order?.originalOrders[0]?.remarks) || 'Standard dispatch';
-  const gmailComposeUrl = recipientEmail 
+  const gmailComposeUrl = !isIsolatedFirebaseProject && recipientEmail
     ? `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(recipientEmail)}&cc=nani@tejasc.in&su=${encodeURIComponent(`Tejas Canvassing: Purchase Order ${orderId} - ${record?.supplierName || order?.supplier || 'Supplier'}`)}&body=${encodeURIComponent(`Official Purchase Order ${orderId}\nSupplier: ${record?.supplierName || order?.supplier || 'Supplier'}\nTotal: ${order?.total || ''}\nRemarks: ${remarksStr}\n\nPlease confirm delivery.`)}` 
     : '';
 
@@ -204,7 +220,7 @@ export default function EmailTrackingModal({
     try {
       setCheckingBounces(true);
       setFeedbackMessage(null);
-      const res = await fetch('/api/po-tracking/check-bounces');
+      const res = await fetchAdmin('/api/po-tracking/check-bounces');
       const data = await res.json();
       if (data.success) {
         setFeedbackMessage(`Mailbox checked. Bounces found: ${data.bouncesFound}`);
@@ -225,17 +241,7 @@ export default function EmailTrackingModal({
     try {
       setRetrying(true);
       setFeedbackMessage(null);
-      const res = await fetch(`/api/po-tracking/${encodeURIComponent(orderId)}/retry`, {
-        method: 'POST',
-      });
-      const data = await res.json();
-      if (res.ok && data.success) {
-        setFeedbackMessage(data.message || "PO Email transmitted successfully!");
-        fetchRecord();
-        if (onRefresh) onRefresh();
-      } else {
-        setFeedbackMessage(data.error || data.message || "Email dispatch failed.");
-      }
+      await onRetry();
     } catch (e: any) {
       setFeedbackMessage(e?.message || "Error initiating retry.");
     } finally {
@@ -450,22 +456,15 @@ export default function EmailTrackingModal({
                 href={gmailComposeUrl}
                 target="_blank"
                 rel="noreferrer"
-                onClick={async () => {
-                  if (orderId) {
-                    await fetch(`/api/po-tracking/${encodeURIComponent(orderId)}/mark-sent`, { method: 'POST' }).catch(() => {});
-                    fetchRecord();
-                    if (onRefresh) onRefresh();
-                  }
-                }}
                 className="px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl font-bold text-xs transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm"
                 title={`Send PO email to ${recipientEmail} via Gmail Web`}
               >
                 <Send className="w-3.5 h-3.5" />
-                <span>Open & Send via Gmail</span>
+                <span>Open Gmail draft</span>
               </a>
             )}
 
-            {(currentStatus === 'Queued' || currentStatus === 'Sending' || currentStatus === 'Bounced/Failed') && (
+            {(currentStatus === 'Queued' || currentStatus === 'Failed' || currentStatus === 'Bounced/Failed') && (
               <button
                 type="button"
                 onClick={handleRetrySending}

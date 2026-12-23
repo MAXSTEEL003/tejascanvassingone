@@ -22,6 +22,7 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR, sanitizeSupplierName, cleanMerchantDisplayName } from '../lib/utils';
 import { auth, getCollectionDocs } from '../lib/firebase';
+import PageFallback from '../components/PageFallback';
 
 interface CommissionLine {
   id: string;
@@ -540,10 +541,7 @@ export default function BrokerageView() {
 
         {/* Card-Based Brokerage Ledger (Ultra-compact Accordion Dropdowns) */}
         {loading ? (
-          <div className="py-12 text-center space-y-2 font-sans">
-            <span className="w-5 h-5 mx-auto block border-2 border-[#C22424] border-t-transparent rounded-full animate-spin" />
-            <p className="text-neutral-400 text-[10.5px] font-bold uppercase tracking-wider font-sans">Loading ledger...</p>
-          </div>
+          <PageFallback fullScreen={false} label="Loading ledger..." />
         ) : filteredLines.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-8 text-center space-y-2 bg-white dark:bg-[#141414] rounded-xl border border-dashed border-[#E5E7EB] dark:border-[#262626] p-5 shadow-xs font-sans">
             <div className="w-8 h-8 bg-red-50 dark:bg-red-950/40 text-[#C22424] rounded-lg flex items-center justify-center border border-red-200">

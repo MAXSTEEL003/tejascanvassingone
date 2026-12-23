@@ -1,9 +1,11 @@
+import { fetchOperations } from '../lib/auth';
 import React, { useState, useEffect } from 'react';
 import { NavLink, useNavigate, useLocation } from 'react-router-dom';
 import { performSecureLogout, getVerifiedUserRole, ENABLE_MILLER_PORTAL } from '../lib/auth';
 import { 
   ShoppingCart, 
   Package, 
+  ClipboardList,
   Users, 
   User,
   HelpCircle, 
@@ -29,6 +31,7 @@ import { cn } from '../lib/utils';
 const navItems = [
   { icon: ShoppingCart, label: 'Dashboard', path: '/admin', roles: ['admin', 'officer'] },
   { icon: Package, label: 'Placed Orders', path: '/placed-orders', roles: ['admin', 'officer'] },
+  { icon: ClipboardList, label: 'Offline Orders', path: '/offline-orders', roles: ['admin', 'officer'] },
   { icon: MessageSquare, label: 'Miller Updates', path: '/miller-updates', roles: ['admin', 'officer'] },
   { icon: Building2, label: 'Miller Portal', path: '/miller', roles: ['miller'] },
   { icon: Warehouse, label: 'Inventory', path: '/inventory', roles: ['admin', 'officer', 'employee'] },
@@ -97,7 +100,7 @@ export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
     const fetchBackendUnread = async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
       try {
-        const res = await fetch('/api/integration/miller-updates');
+        const res = await fetchOperations('/api/integration/miller-updates');
         if (res.ok) {
           const data = await res.json();
           if (data && typeof data.unreadCount === 'number') {

@@ -3,7 +3,7 @@ import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64.js";
-import { isNotificationDryRunMode } from "../src/utils/previewIsolation.js";
+import { isNotificationDryRunMode, validatePreviewRecipient } from "../src/utils/previewIsolation.js";
 
 // Load local environment files if present (inner project .env only; never parent ../.env)
 const currentDir = typeof __dirname !== "undefined" ? __dirname : process.cwd();
@@ -82,14 +82,12 @@ export function getStoredOAuthCredentials(): GmailOAuthCredentials {
   const CLIENT_SECRET_KEYS = [
     "GMAIL_OAUTH_CLIENT_SECRET", "GMAIL_CLIENT_SECRET",
     "GOOGLE_OAUTH_CLIENT_SECRET", "GOOGLE_CLIENT_SECRET",
-    "VITE_GMAIL_OAUTH_CLIENT_SECRET", "VITE_GMAIL_CLIENT_SECRET",
-    "VITE_GOOGLE_CLIENT_SECRET", "CLIENT_SECRET"
+    "CLIENT_SECRET"
   ];
   const REFRESH_TOKEN_KEYS = [
     "GMAIL_OAUTH_REFRESH_TOKEN", "GMAIL_REFRESH_TOKEN",
     "GOOGLE_OAUTH_REFRESH_TOKEN", "GOOGLE_REFRESH_TOKEN",
     "GMAIL_TOKEN", "GOOGLE_TOKEN", "REFRESH_TOKEN",
-    "VITE_GMAIL_REFRESH_TOKEN", "VITE_GOOGLE_REFRESH_TOKEN"
   ];
   const REDIRECT_URI_KEYS = [
     "GMAIL_OAUTH_REDIRECT_URI", "GMAIL_REDIRECT_URI",
@@ -145,7 +143,7 @@ export function getStoredOAuthCredentials(): GmailOAuthCredentials {
   let fileCreds: Partial<GmailOAuthCredentials> = {};
   try {
     ensureDataDir();
-    if (fs.existsSync(OAUTH_FILE)) {
+    if (process.env.NODE_ENV !== "test" && fs.existsSync(OAUTH_FILE)) {
       const raw = fs.readFileSync(OAUTH_FILE, "utf-8");
       fileCreds = JSON.parse(raw);
     }
@@ -183,7 +181,7 @@ export function saveOAuthCredentials(creds: Partial<GmailOAuthCredentials>): Gma
 
   // Persist to disk
   try {
-    fs.writeFileSync(OAUTH_FILE, JSON.stringify(updated, null, 2), "utf-8");
+    if (process.env.NODE_ENV !== "test") fs.writeFileSync(OAUTH_FILE, JSON.stringify(updated, null, 2), "utf-8");
   } catch (err) {
     console.warn("Could not write gmail_oauth.json to disk:", err);
   }
@@ -206,7 +204,7 @@ export function saveOAuthCredentials(creds: Partial<GmailOAuthCredentials>): Gma
   }
 
   // If local development (not serverless), also update local .env file
-  if (!process.env.VERCEL) {
+  if (!process.env.VERCEL && process.env.NODE_ENV !== "test") {
     try {
       const envPath = path.join(process.cwd(), ".env");
       if (fs.existsSync(envPath)) {
@@ -424,7 +422,7 @@ export function buildMimeMessage(options: {
   const boundaryAlt = `alt_${crypto.randomBytes(12).toString("hex")}`;
 
   const cleanTo = options.to.trim();
-  const cleanCc = (options.cc && options.cc.toLowerCase() !== cleanTo.toLowerCase()) ? options.cc.trim() : effectiveSender;
+  const cleanCc = process.env.TEJAS_STAGE === "staging" ? "" : (options.cc && options.cc.toLowerCase() !== cleanTo.toLowerCase()) ? options.cc.trim() : effectiveSender;
   const cleanSubject = options.subject.replace(/[\r\n]/g, " ").trim();
   const encodedSubject = `=?UTF-8?B?${Buffer.from(cleanSubject).toString("base64")}?=`;
 
@@ -545,10 +543,17 @@ export async function sendEmailViaGmailApi(options: {
       "[Dry-Run Guard] Live Gmail API transmission is strictly disabled in Preview / dry-run mode."
     );
   }
+  const staging = process.env.TEJAS_STAGE === "staging";
+  if (staging && (!validatePreviewRecipient("email", options.to).allowed || options.accessToken)) {
+    throw new Error("Unapproved staging Gmail request.");
+  }
   let accessToken = options.accessToken || await getVerifiedAccessToken();
   const creds = getStoredOAuthCredentials();
   const effectiveSender = options.from || creds.authorizedEmail || process.env.GMAIL_SENDER_EMAIL || process.env.GMAIL_USER_EMAIL || process.env.GMAIL_SENDER || GMAIL_SENDER;
 
+  if (staging && (!validatePreviewRecipient("email", effectiveSender).allowed || effectiveSender !== process.env.GMAIL_SENDER_EMAIL)) {
+    throw new Error("Unapproved staging sender.");
+  }
   const mime = buildMimeMessage({
     ...options,
     from: effectiveSender

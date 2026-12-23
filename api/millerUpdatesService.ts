@@ -1,3 +1,4 @@
+import { isPreviewEnvironment } from '../src/utils/previewIsolation';
 import crypto from "crypto";
 import { initializeApp, getApps, getApp } from "firebase/app";
 import {
@@ -50,12 +51,9 @@ export function verifyIntegrationSignature(
   signatureHeader: string | undefined,
   timestampHeader: string | undefined
 ): { valid: boolean; error?: string; code: number } {
-  const sharedSecret = (process.env.INTEGRATION_SHARED_SECRET || "tejas_integration_shared_secret_2026").trim();
-
-  // If secret not configured in dev, warn and proceed
+  const sharedSecret = (process.env.INTEGRATION_SHARED_SECRET || "").trim();
   if (!sharedSecret) {
-    console.warn("[Supplier Webhook] INTEGRATION_SHARED_SECRET is not configured on server.");
-    return { valid: true, code: 200 };
+    return { valid: false, code: 503, error: "Supplier webhook is not configured." };
   }
 
   if (!signatureHeader || typeof signatureHeader !== "string") {
@@ -81,14 +79,10 @@ export function verifyIntegrationSignature(
 
   // Validate timestamp freshness (15 minutes tolerance if timestamp provided)
   if (timestamp) {
-    const tsNum = Number(timestamp);
-    if (!isNaN(tsNum)) {
-      const now = Date.now();
-      const diffMs = Math.abs(now - tsNum);
-      const maxAgeMs = 15 * 60 * 1000;
-      if (diffMs > maxAgeMs) {
-        console.warn(`[Supplier Webhook] Warning: Timestamp skew of ${Math.round(diffMs / 1000)}s`);
-      }
+    const epoch = Number(timestamp);
+    const issued = epoch < 1e12 ? epoch * 1000 : epoch;
+    if (!Number.isFinite(issued) || Math.abs(Date.now() - issued) > 15 * 60 * 1000) {
+      return { valid: false, code: 401, error: "Invalid or stale supplier timestamp." };
     }
   }
 
@@ -104,10 +98,10 @@ export function verifyIntegrationSignature(
       candidateBuffers.push(Buffer.from(`${timestamp}.${JSON.stringify(bodyObj)}`, "utf8"));
     }
   }
-  if (rawStr) {
+  if (!timestamp && rawStr) {
     candidateBuffers.push(Buffer.from(rawStr, "utf8"));
   }
-  if (bodyObj) {
+  if (!timestamp && bodyObj) {
     candidateBuffers.push(Buffer.from(JSON.stringify(bodyObj), "utf8"));
   }
 
@@ -620,6 +614,7 @@ export async function syncAcceptedOrdersFromAppB(): Promise<{
   totalUpdates: number;
   message: string;
 }> {
+  if (isPreviewEnvironment()) return { success: false, countAccepted: 0, countLoadings: 0, countBills: 0, totalUpdates: 0, message: "Supplier sync disabled in Preview." };
   const appBUrl = (process.env.APP_B_URL || "https://kesharkali.vercel.app").replace(/\/$/, "");
 
   // 1. Remove any lingering test updates from the store

@@ -1,10 +1,14 @@
+import { reserveManualDispatch } from './manualDispatch';
+import { matchesSecret, savePartnerSecret } from './partnerCredentials';
+import { activeStaff, findStaff, changeStaff, type StaffRecord } from './staffStore';
+import { recordOfflineReceipt } from './offlineReceipts';
+import { isOfflinePlacedOrder } from '../src/utils/offlineOrderPolicy';
 import express from "express";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
-import { GoogleGenAI } from "@google/genai";
 import {
   getStoredOAuthCredentials,
   saveOAuthCredentials,
@@ -103,11 +107,12 @@ const envCandidates = !isVercel && fs.existsSync(projectEnv) ? [projectEnv] : []
    SECTION 1: AUTHENTICATION & CREDENTIAL MANAGEMENT
    ========================================================================== */
 // Secret key for cryptographic HMAC-SHA256 session signatures
-const SERVER_AUTH_SECRET = process.env.AUTH_SECRET || process.env.JWT_SECRET || "tejas_secure_auth_secret_2026_salt_wholesalemandi";
+// Never accept a repository-wide signing key. Unconfigured local sessions expire on restart.
+const SERVER_AUTH_SECRET = process.env.AUTH_SECRET?.trim() || process.env.JWT_SECRET?.trim() || crypto.randomBytes(48).toString("hex");
 
 // Default admin configuration (can be overridden via environment variables)
 const DEFAULT_ADMIN_USER = (process.env.ADMIN_USERNAME || "tejasadinarayan").toLowerCase();
-const DEFAULT_ADMIN_PASS = process.env.ADMIN_PASSWORD || "adinarayan1977";
+const DEFAULT_ADMIN_PASS = process.env.ADMIN_PASSWORD || crypto.randomBytes(48).toString("hex");
 
 // Helper: Secure password hashing using PBKDF2
 export function hashPassword(password: string, salt?: string): { hash: string; salt: string } {
@@ -138,18 +143,14 @@ const adminPasswordRecord = envAdminHash
   : hashPassword(DEFAULT_ADMIN_PASS, adminSalt);
 
 // In-memory & disk-persisted store for staff & employee credentials
-interface EmployeeCredential {
-  id: string;
-  name: string;
-  username: string;
-  email: string;
-  role: string;
-  phone?: string;
-  status?: string;
-  disabled?: boolean;
-  passwordHash: string;
-  salt: string;
-  updatedAt: string;
+type EmployeeCredential = StaffRecord;
+function durableStaffEnabled() {
+  return process.env.STAFF_STORE === "firestore" || (process.env.NODE_ENV !== "test" && (isVercel || process.env.NODE_ENV === "production"));
+}
+function staffDb() {
+  const admin = getFirebaseAdminApp();
+  if (!admin) throw new Error("Staff storage unavailable");
+  return getAdminFirestore(admin);
 }
 
 const employeeStore = new Map<string, EmployeeCredential>();
@@ -167,6 +168,7 @@ function ensureDataDir() {
 }
 
 function savePersistedEmployees() {
+  if (process.env.NODE_ENV === "test") return;
   try {
     ensureDataDir();
     const list = Array.from(employeeStore.values()).map(e => {
@@ -180,6 +182,7 @@ function savePersistedEmployees() {
 }
 
 function loadPersistedEmployees() {
+  if (process.env.NODE_ENV === "test") return;
   try {
     ensureDataDir();
     if (fs.existsSync(EMP_CREDS_FILE)) {
@@ -201,12 +204,13 @@ function loadPersistedEmployees() {
 // Pre-seed default employee accounts with hashed passwords (never store plaintext)
 function seedDefaultEmployees() {
   const defaults = [
-    { id: "EMP-01", name: "Operations Employee", username: "employee", pass: "adinarayan1977", role: "Operations Staff", email: "employee@tejasc.in" },
-    { id: "EMP-02", name: "Senior Operations Staff", username: "employee1", pass: "employee1977", role: "Operations Staff", email: "employee1@tejasc.in" },
-    { id: "EMP-03", name: "Sortex Quality Officer", username: "sortex", pass: "sortex2026", role: "Quality Officer", email: "sortex@tejasc.in" }
+    { id: "EMP-01", name: "Operations Employee", username: "employee", pass: process.env.EMPLOYEE_PASSWORD || "", role: "Operations Staff", email: "employee@tejasc.in" },
+    { id: "EMP-02", name: "Senior Operations Staff", username: "employee1", pass: process.env.EMPLOYEE1_PASSWORD || "", role: "Operations Staff", email: "employee1@tejasc.in" },
+    { id: "EMP-03", name: "Sortex Quality Officer", username: "sortex", pass: process.env.SORTEX_PASSWORD || "", role: "Quality Officer", email: "sortex@tejasc.in" }
   ];
 
   defaults.forEach(d => {
+    if (!d.pass) return;
     const { hash, salt } = hashPassword(d.pass);
     employeeStore.set(d.username.toLowerCase(), {
       id: d.id,
@@ -221,7 +225,7 @@ function seedDefaultEmployees() {
   });
 
   // Also load any custom employees saved to disk
-  loadPersistedEmployees();
+  if (!durableStaffEnabled()) loadPersistedEmployees();
 }
 
 seedDefaultEmployees();
@@ -231,6 +235,7 @@ export interface AuthTokenPayload {
   sub: string;
   username: string;
   role: "admin" | "employee" | "merchant";
+  staffVersion?: string;
   email: string;
   name: string;
   exp: number;
@@ -325,7 +330,7 @@ authRouter.post("/login", async (req, res) => {
       "nani"
     ];
     const isAdminUser = validAdminUsers.includes(lowerUser);
-    const isAdminPass = verifyPassword(cleanPass, adminPasswordRecord.hash, adminPasswordRecord.salt);
+    const isAdminPass = isAdminUser && verifyPassword(cleanPass, adminPasswordRecord.hash, adminPasswordRecord.salt);
 
     // Check Admin Authentication
     if (roleHint === "admin" || isAdminUser) {
@@ -374,8 +379,8 @@ authRouter.post("/login", async (req, res) => {
     const isEmployeeIdentifier = ["employee", "employee1", "sortex", "staff", "operations", "weighbridge"].includes(lowerUser);
     if (roleHint === "employee" || isEmployeeIdentifier) {
       // Find employee by username, email, phone, or id
-      let empRecord = employeeStore.get(lowerUser);
-      if (!empRecord) {
+      let empRecord = durableStaffEnabled() ? await findStaff(staffDb(), lowerUser) : employeeStore.get(lowerUser);
+      if (!empRecord && !durableStaffEnabled()) {
         const lowerClean = cleanUser.toLowerCase();
         const digitsClean = cleanUser.replace(/\D/g, "");
         for (const record of employeeStore.values()) {
@@ -413,6 +418,7 @@ authRouter.post("/login", async (req, res) => {
           sub: empUid,
           username: empRecord.username || lowerUser,
           role: "employee",
+          staffVersion: empRecord.sessionVersion,
           email: displayEmail,
           name: displayName,
         });
@@ -420,6 +426,7 @@ authRouter.post("/login", async (req, res) => {
         const fbCustom = await mintFirebaseCustomToken(empUid, {
           role: "employee",
           staff: true,
+          staffVersion: empRecord.sessionVersion,
           username: empRecord.username || lowerUser,
         });
         if (fbCustom.error === "user_disabled") {
@@ -598,14 +605,18 @@ authRouter.post("/login", async (req, res) => {
             }
             const rawAssigned = String(b.password || b.assignedPassword || "").trim();
             const expectedPass = rawAssigned === "adinarayan1977" ? "" : rawAssigned;
-            if (!expectedPass) {
+            const stored = await adminDb.collection("private_partners").doc(docSnap.id).get();
+            if (!stored.exists && !expectedPass) {
               return res.status(401).json({
                 success: false,
                 code: "INVALID_CREDENTIALS",
                 error: "Password authentication is not configured for this Buyer profile. Sign in with verified Firebase credentials.",
               });
             }
-            if (expectedPass !== cleanPass) {
+            const validPassword = stored.exists
+              ? stored.get("type") === "buyers" && await matchesSecret(cleanPass, stored.data()!)
+              : expectedPass === cleanPass;
+            if (!validPassword) {
               return res.status(401).json({
                 success: false,
                 code: "WRONG_PASSWORD",
@@ -740,22 +751,31 @@ authRouter.post("/verify-action", (req, res) => {
   return res.status(403).json({ authorized: false, error: "Action unauthorized. Admin privileges required." });
 });
 
+authRouter.post("/partner-password", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, {disallowBodyPassword:true, failClosed:true}))) return res.sendStatus(403);
+  const {id, type, password, createProfile} = req.body || {};
+  if (typeof password !== "string" || !password.trim() || typeof id !== "string" ||
+      !id || id.includes("/") || !["buyers","suppliers"].includes(type)) return res.sendStatus(400);
+  try {
+    await savePartnerSecret(staffDb(), id, type, password, createProfile);
+    return res.json({success:true});
+  } catch {
+    return res.status(409).json({success:false,error:"Could not save profile credentials. Check profile and storage."});
+  }
+});
+
 // 4. POST /api/auth/manage-employee (Admin employee creation / update with secure server-side hashing)
-authRouter.post("/manage-employee", (req, res) => {
-  const authHeader = req.headers.authorization || req.headers["x-auth-token"];
-  const token = typeof authHeader === "string"
-    ? (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim())
-    : null;
-
-  const payload = token ? verifySignedToken(token) : null;
-  // Strictly enforce cryptographic admin role verification. No bypass headers allowed.
-  const isAuthorizedAdmin = Boolean(payload && payload.role === "admin");
-
+authRouter.post("/manage-employee", async (req, res) => {
+  const isAuthorizedAdmin = await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true });
   if (!isAuthorizedAdmin) {
     return res.status(403).json({ success: false, error: "Only Admin can manage employee credentials." });
   }
 
   const { action, employee } = req.body;
+  if (!["create", "update", "delete"].includes(action)) {
+    return res.status(400).json({ success: false, error: "Invalid employee action." });
+  }
   if (!employee || (!employee.username && !employee.name)) {
     return res.status(400).json({ success: false, error: "Employee username or name is required." });
   }
@@ -763,14 +783,35 @@ authRouter.post("/manage-employee", (req, res) => {
   const rawUser = employee.username || (employee.name ? String(employee.name).toLowerCase().replace(/\s+/g, "_") : `emp_${Date.now()}`);
   const lowerUser = String(rawUser).trim().toLowerCase();
 
+  if (durableStaffEnabled()) {
+    try {
+      const password = String(employee.password || "").trim();
+      if (action === "create" && !password) return res.status(400).json({success:false,error:"Employee password required."});
+      const result = await changeStaff(staffDb(), action, lowerUser, employee, password ? hashPassword(password) : undefined);
+      if (!result) return res.status(409).json({success:false,error:"Employee account missing or conflicting."});
+      return res.json({success:true, employee:result});
+    } catch {
+      return res.status(503).json({success:false,error:"Employee storage unavailable."});
+    }
+  }
+
   if (action === "delete") {
-    employeeStore.delete(lowerUser);
+    const account = employee.id
+      ? Array.from(employeeStore.values()).find(record => record.id === employee.id)
+      : employeeStore.get(lowerUser);
+    if (account) employeeStore.delete(account.username.toLowerCase());
     savePersistedEmployees();
     return res.json({ success: true, message: `Employee ${lowerUser} credentials deleted.` });
   }
 
   // Create or Update (never assign hardcoded default passwords on creation)
   const existingRecord = employeeStore.get(lowerUser);
+  if (existingRecord && (action === "create" || (employee.id && existingRecord.id !== employee.id))) {
+    return res.status(409).json({ success: false, error: "Employee username already belongs to an account." });
+  }
+  if (!existingRecord && employee.id && Array.from(employeeStore.values()).some(record => record.id === employee.id)) {
+    return res.status(409).json({ success: false, error: "Use the existing employee login name." });
+  }
   const suppliedPass = String(employee.password || "").trim();
   if (action === "create" && !suppliedPass) {
     return res.status(400).json({ success: false, error: "Explicit employee password is required." });
@@ -783,7 +824,9 @@ authRouter.post("/manage-employee", (req, res) => {
     : { hash: existingRecord!.passwordHash, salt: existingRecord!.salt };
 
   const cred: EmployeeCredential = {
-    id: employee.id || `EMP-${Date.now()}`,
+    id: existingRecord?.id || employee.id || `EMP-${Date.now()}`,
+    disabled: typeof employee.disabled === "boolean" ? employee.disabled : existingRecord?.disabled,
+    status: employee.status || existingRecord?.status,
     name: employee.name || "Operations Staff",
     username: lowerUser,
     email: employee.email || `${lowerUser}@tejasc.in`,
@@ -812,7 +855,7 @@ authRouter.post("/manage-employee", (req, res) => {
 });
 
 // 5. GET /api/auth/employees (List staff accounts without exposing passwords)
-authRouter.get("/employees", (req, res) => {
+authRouter.get("/employees", async (req, res) => {
   const authHeader = req.headers.authorization || req.headers["x-auth-token"];
   const token = typeof authHeader === "string"
     ? (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim())
@@ -823,7 +866,15 @@ authRouter.get("/employees", (req, res) => {
     return res.status(403).json({ success: false, error: "Staff authorization required." });
   }
 
-  const sanitized = Array.from(employeeStore.values()).map(e => ({
+  let employees = Array.from(employeeStore.values());
+  if (durableStaffEnabled()) {
+    try {
+      employees = (await staffDb().collection("private_staff").get()).docs.map(d => d.data() as StaffRecord).filter(e => !e.deleted);
+    } catch {
+      return res.status(503).json({success:false,error:"Employee storage unavailable."});
+    }
+  }
+  const sanitized = employees.map(e => ({
     id: e.id,
     name: e.name,
     username: e.username,
@@ -1005,7 +1056,7 @@ export function verifyMetaSignature(
       process.env.VERCEL_ENV === "preview" ||
       isPreviewEnvironment(process.env) ||
       process.env.REQUIRE_META_WEBHOOK_SIGNATURE === "true" ||
-      (process.env.NODE_ENV === "production" && process.env.ALLOW_UNSIGNED_META_WEBHOOK !== "true");
+      process.env.NODE_ENV === "production" || Boolean(process.env.K_SERVICE || process.env.VERCEL);
 
     if (mustFailClosed) {
       console.error("[WhatsApp Webhook] Rejecting webhook: META_APP_SECRET is required in Production and Preview.");
@@ -1079,9 +1130,7 @@ export function handleGetVerification(req: express.Request, res: express.Respons
   const token = req.query["hub.verify_token"] as string | undefined;
   const challenge = req.query["hub.challenge"] as string | undefined;
 
-  const expectedToken =
-    process.env.META_WHATSAPP_VERIFY_TOKEN ||
-    (process.env.NODE_ENV !== "test" ? "tejas_wa_verify_2026_mandi" : undefined);
+  const expectedToken = process.env.META_WHATSAPP_VERIFY_TOKEN;
 
   if (!expectedToken) {
     console.error("[WhatsApp Webhook] Verification failed: META_WHATSAPP_VERIFY_TOKEN is not configured on server.");
@@ -1231,7 +1280,10 @@ export async function handlePostWebhook(req: express.Request, res: express.Respo
                 maskPhoneNumber(status.recipient_id)
               );
               if (maybePromise && typeof (maybePromise as Promise<any>).then === "function") {
-                pendingStatusPersists.push(Promise.resolve(maybePromise));
+                pendingStatusPersists.push(Promise.resolve(maybePromise).catch(error => {
+                  processedEventCache.delete(dedupKey);
+                  throw error;
+                }));
               }
             } catch (listenerErr) {
               console.warn("[WhatsApp Webhook] Status listener error:", listenerErr);
@@ -1294,7 +1346,10 @@ export async function handlePostWebhook(req: express.Request, res: express.Respo
   }
 
   if (pendingStatusPersists.length > 0) {
-    await Promise.allSettled(pendingStatusPersists);
+    const writes = await Promise.allSettled(pendingStatusPersists);
+    if (writes.some(write => write.status === "rejected")) {
+      return res.status(503).json({ success: false, error: "Delivery receipt storage unavailable." });
+    }
   }
 
   // Prompt acknowledgement: Meta expects HTTP 200 within a few seconds
@@ -1375,6 +1430,19 @@ app.use((req, _res, next) => {
   next();
 });
 
+app.use(async (req, res, next) => {
+  if (!durableStaffEnabled()) return next();
+  const raw = req.headers.authorization || req.get("x-auth-token");
+  const payload = raw && verifySignedToken(raw.replace(/^Bearer /, ""));
+  if (!payload || payload.role !== "employee") return next();
+  try {
+    if (await activeStaff(staffDb(), payload.sub, payload.staffVersion)) return next();
+    return res.status(401).json({valid:false,error:"Staff session expired. Sign in again."});
+  } catch {
+    return res.status(503).json({valid:false,error:"Cannot verify staff session."});
+  }
+});
+
 // Server-side Authentication & Session Authorization routes
 app.use(["/api/auth", "/auth"], authRouter);
 
@@ -1403,139 +1471,6 @@ app.all(["/api/health", "/health", "/healthz", "/_ah/health", "/readyz", "/livez
       failClosedProtected: storageHealth.failClosedProtected,
     },
   });
-});
-
-// AI Chat Bot endpoint for business data insights
-app.post(["/api/chat", "/chat"], async (req, res) => {
-  try {
-    const { message, history, context } = req.body;
-
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.status(500).json({
-        error: "GEMINI_API_KEY environment variable is not configured. Please define it in your Secrets panel."
-      });
-    }
-
-    // Initialize the official Google GenAI SDK
-    const ai = new GoogleGenAI({
-      apiKey: apiKey,
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        }
-      }
-    });
-
-    // Construct a detailed system instruction for the LLM to ground it on business data
-    const systemInstruction = `You are "Mandi AI," a brilliant, highly capable, and localized Procurement AI companion for the RiceAggregator Procurement Portal (operated by Tejas Canvassing).
-Your goal is to answer client, trade, financial, and logistics-related analytics questions instantly and accurately, based purely on live business datasets provided in your data context.
-
-=== INSTRUCTIONS & STRATEGY ===
-1. **Pending Payments Queries**:
-   - Look at the "arrivals" list. Each arrival row represents a cargo shipment with dynamic values.
-   - If "noOfDayRec" is "Not Cleared" or "noOfDayRec" does not equal "Cleared", that shipment's payment is outstanding/pending!
-   - Under "arrivals", "partyName" represents the Buyer/Client (e.g. 'V.K FOODS', 'PLATINUM TRADERS'). "netAmt" or "amount" is the outstanding amount.
-   - Summarize the ledger records to say which Buyers/Clients have outstanding payments, what is their exact balance sum, and print a clear list sorted by balance size.
-   - Example clients from seed data: 'V.K FOODS', 'PLATINUM TRADERS', 'POPULAR TRADERS', etc.
-
-2. **Quantity Pending to be Loaded (Contracts & Placed Orders)**:
-   - Look at the "orders" list. Each order represents a contract agreement.
-   - When an order's status is "Placed" or "Confirmed", it means the cargo is active but hasn't arrived/finished loading at destination yet! (Only status === "Arrived" means it is loaded and delivered).
-   - Compute the sum of "qty" (quintals - QTLS) for the matching "buyer" or client where status is not "Arrived" yet.
-   - For example, if they ask: "For a certain client how much quantity is pending to be loaded?", find their orders with status !== "Arrived", aggregate the quantities, and summarize clearly.
-
-3. **General Business Search**:
-   - You have access to detailed arrivals, orders, and ledger information. Answer queries about millers (suppliers), brands (e.g., 'Royal Heritage', 'Golden Grains'), locations (e.g., 'Amritsar', 'Patiala'), or general volumes.
-   - Keep answers objective, highly technical, yet clean and friendly.
-   - NEVER invent/simulate data outside of the provided context. If a client is not found, respectfully say: "I couldn't find active matching records for that client, but here are the clients listed in our current base..."
-
-4. **Formatting**:
-   - Always format currency sums nicely in Indian Rupees (use ₹ and standard format like ₹ 8,70,000).
-   - Express grain quantities with the suffix QTLS (Quintals) (e.g., 220 QTLS).
-   - Use scannable markdown bullet lists and bold text highlights for high readability.
-
-=== ACTIVE BUSINESS DATA CONTEXT ===
-- Physical Arrivals (Spreadsheet): ${JSON.stringify(context?.arrivals || [])}
-- Placed Orders (Contracts): ${JSON.stringify(context?.orders || [])}
-- Ledger Accounts: ${JSON.stringify(context?.ledgers || [])}
-==================================
-Current Date/Time: ${new Date().toISOString()}
-User Identity: ${context?.userEmail || "Authorized Staff Member"}
-User Role Context: ${context?.userRole || "Administrator / Broker"}
-
-Write a polite, precise, and professional response that solves the user's specific request using the live context.`;
-
-    // Structure chat messages
-    const contents = [];
-    if (history && Array.isArray(history)) {
-      for (const msg of history) {
-        contents.push({
-          role: msg.role === "user" ? "user" : "model",
-          parts: [{ text: msg.text || msg.content }]
-        });
-      }
-    }
-    contents.push({
-      role: "user",
-      parts: [{ text: message }]
-    });
-
-    // Helper for calling Gemini with exponential backoff for rate limits (429 / RESOURCE_EXHAUSTED)
-    const callWithRetry = async (fn: () => Promise<any>, maxRetries = 3) => {
-      let delay = 1200;
-      for (let attempt = 0; attempt < maxRetries; attempt++) {
-        try {
-          return await fn();
-        } catch (err: any) {
-          const isRateLimit =
-            err?.status === 429 ||
-            err?.code === 429 ||
-            String(err?.message || "").toLowerCase().includes("rate") ||
-            String(err?.message || "").toLowerCase().includes("quota") ||
-            String(err?.message || "").toLowerCase().includes("resource_exhausted");
-
-          if (isRateLimit && attempt < maxRetries - 1) {
-            console.warn(`[Gemini API] Rate limit hit on /api/chat. Retrying in ${delay}ms (attempt ${attempt + 1}/${maxRetries})...`);
-            await new Promise((resolve) => setTimeout(resolve, delay));
-            delay *= 2;
-            continue;
-          }
-          throw err;
-        }
-      }
-    };
-
-    const response = await callWithRetry(() =>
-      ai.models.generateContent({
-        model: "gemini-3.8-flash",
-        contents: contents,
-        config: {
-          systemInstruction: systemInstruction,
-          temperature: 0.15,
-        }
-      })
-    );
-
-    res.json({ text: response.text });
-  } catch (error: any) {
-    console.error("Gemini API Error in Express router /api/chat:", error);
-    const isRateLimit =
-      error?.status === 429 ||
-      error?.code === 429 ||
-      String(error?.message || "").toLowerCase().includes("rate") ||
-      String(error?.message || "").toLowerCase().includes("quota") ||
-      String(error?.message || "").toLowerCase().includes("resource_exhausted");
-
-    if (isRateLimit) {
-      return res.status(429).json({
-        error: "AI request rate limit reached. Please wait a few seconds and try again.",
-        isRateLimit: true
-      });
-    }
-
-    res.status(500).json({ error: error.message || "Failed to generate AI insights." });
-  }
 });
 
 // In-memory log of recent dispatches for live verification
@@ -1594,15 +1529,23 @@ setStatusUpdateListener(async (metaMessageId, status, timestamp, errors, recipie
   }
 
   try {
-    await getDefaultNotificationService().handleMetaWebhookStatusEvent({
+    const result = await getDefaultNotificationService().handleMetaWebhookStatusEvent({
       metaMessageId,
       status,
       metaTimestamp: timestamp,
       recipientMasked,
       errors,
     });
+    if (!result.foundJob && ['sent', 'delivered', 'read', 'failed'].includes(status)) {
+      const app = getFirebaseAdminApp();
+      const instant = new Date(Number(timestamp) * 1000);
+      if (app && Number.isFinite(instant.getTime())) {
+        await recordOfflineReceipt(getAdminFirestore(app), metaMessageId, status[0].toUpperCase() + status.slice(1), instant.toISOString());
+      }
+    }
   } catch (persistErr: any) {
-    console.warn("[WhatsApp Webhook] Could not persist status event to Firestore:", persistErr?.message || persistErr);
+    console.warn("[WhatsApp Webhook] Could not persist status event to Firestore.");
+    throw persistErr;
   }
 });
 
@@ -1611,6 +1554,15 @@ setStatusUpdateListener(async (metaMessageId, status, timestamp, errors, recipie
 // ==========================================================================
 
 // 1. AUTOMATIC PO DISPATCHING ENDPOINT (Section 5, 6, 9)
+async function requiresManualOfflineDispatch(orderId: unknown, poNumber: unknown, snapshot?: unknown) {
+  if (isOfflinePlacedOrder(snapshot, orderId, poNumber)) return true;
+  const id = String(orderId || poNumber || "").trim().replace(/^#/, "");
+  const adminApp = getFirebaseAdminApp();
+  if (!id || id.includes("/") || !adminApp) return false;
+  const order = await getAdminFirestore(adminApp).collection("placed_orders").doc(id).get();
+  return isOfflinePlacedOrder(order.data());
+}
+
 app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-email"], async (req, res) => {
   if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
     return res.status(401).json({
@@ -1638,7 +1590,7 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
       googleAccessToken
     } = req.body;
 
-    const effectiveToken = reqAccessToken || googleAccessToken;
+    const effectiveToken = process.env.TEJAS_STAGE === "staging" ? undefined : reqAccessToken || googleAccessToken;
 
     const poNumber = reqPoNumber || orderDetails?.id;
     const supplier = String(reqSupplierName || orderDetails?.supplier || "Supplier").trim();
@@ -1646,9 +1598,16 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
     const poRef = String(poNumber || batchId || orderId).trim();
     const recipientEmail = String(to || "").trim();
 
+    if (req.body?.manualOfflineSend !== true && await requiresManualOfflineDispatch(orderId, poRef, orderDetails)) {
+      return res.status(409).json({ success: false, code: "OFFLINE_MANUAL_SEND_REQUIRED", error: "Offline purchase orders require an explicit manual send." });
+    }
+
     // 1A. DUPLICATE-PREVENTION & IDEMPOTENCY CHECK (Section 9)
-    if (!isManualRetry && isOrderAlreadySent(orderId)) {
+    if (!isNotificationDryRunMode() && !isManualRetry && isOrderAlreadySent(orderId)) {
       const existingRecord = getTrackingRecord(orderId);
+      if (existingRecord?.status === "Sending") {
+        return res.status(409).json({ success: false, code: "DISPATCH_IN_PROGRESS", error: "Email dispatch is still in progress." });
+      }
       console.log(`[Email Dispatcher] Order ${orderId} already sent or processed (Status: ${existingRecord?.status}). Duplicate email prevented.`);
       return res.status(200).json({
         success: true,
@@ -1721,6 +1680,14 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
       });
     }
 
+    const offlineManual = req.body.manualOfflineSend === true;
+    const finish = offlineManual
+      ? await reserveManualDispatch(staffDb(), orderId, "email", "", req.body.previousMessageId)
+      : null;
+    if (offlineManual && !finish) {
+      return res.status(409).json({success:false,code:"DISPATCH_IN_PROGRESS",error:"Refresh the PO and check prior dispatch before resending."});
+    }
+
     // 1C. CRYPTOGRAPHIC ACKNOWLEDGEMENT TOKEN & URL (Section 8)
     const host = req.get("host") || "app.tejasc.in";
     const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" || host.includes("tejasc.in") ? "https" : "http";
@@ -1728,7 +1695,7 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
 
     const { token, dateStr } = generateAcknowledgementToken(orderId, recipientEmail);
     const ackUrl = `${baseUrl}/acknowledge-po?po=${encodeURIComponent(orderId)}&t=${token}&d=${dateStr}`;
-    const trackingPixelUrl = `${baseUrl}/api/track-open?po=${encodeURIComponent(orderId)}&t=${token}`;
+    const trackingPixelUrl = `${baseUrl}/api/track-open?po=${encodeURIComponent(orderId)}&t=${token}&d=${dateStr}`;
 
     // 1D. QUEUE EMAIL JOB (Section 7)
     queueEmailJob({
@@ -1822,7 +1789,7 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
     }
 
     // Try Method 2: Verified SMTP transporter (if SMTP_PASS is configured)
-    if (!sentMessageId && hasSmtpConfig) {
+    if (!sentMessageId && hasSmtpConfig && !(offlineManual && /timeout|timed out|ECONNRESET|socket|network|fetch failed/i.test(lastError || ""))) {
       try {
         console.log(`[Email Dispatcher] Transmitting PO via SMTP transporter (${smtpUser}) to ${recipientEmail}...`);
         const nodemailer = await import("nodemailer");
@@ -1858,7 +1825,7 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
         const info = await transporter.sendMail({
           from: `"Tejas Canvassing" <${process.env.SMTP_FROM || smtpUser}>`,
           to: recipientEmail,
-          cc: uniqueCc || process.env.SMTP_FROM || smtpUser,
+          cc: process.env.TEJAS_STAGE === "staging" ? undefined : uniqueCc || process.env.SMTP_FROM || smtpUser,
           subject: finalSubject,
           html: finalHtml,
           text: finalText,
@@ -1874,6 +1841,7 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
 
     // If an actual email was successfully transmitted:
     if (sentMessageId) {
+      if (finish) await finish(sentMessageId).catch(() => console.error("Manual email needs reconciliation."));
       const updatedRecord = updateTrackingStatus(orderId, {
         status: "Sent",
         sentAt: new Date().toISOString(),
@@ -1906,6 +1874,7 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
     }
 
     // Both methods failed: NEVER return fake 200 "Sent"! Return 500 error!
+    if (finish && !/timeout|timed out|ECONNRESET|socket|network|fetch failed/i.test(lastError || '')) await finish();
     const failureReason = lastError || "Neither Gmail API nor SMTP transporter could deliver the message.";
     const failedRecord = updateTrackingStatus(orderId, {
       status: "Bounced/Failed",
@@ -1943,14 +1912,25 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
 });
 
 // 2. GMAIL OAUTH AUTHORIZATION URL ROUTE (Section 6)
-app.get(["/api/auth/gmail/authorize", "/auth/gmail/authorize"], (req, res) => {
+function gmailState(nonce: string, issued: number) {
+  const data = nonce + "." + issued;
+  return data + "." + crypto.createHmac("sha256", SERVER_AUTH_SECRET).update("gmail:" + data).digest("hex");
+}
+
+app.get(["/api/auth/gmail/authorize", "/auth/gmail/authorize"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   try {
     const host = req.get("host") || "app.tejasc.in";
     const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" || host.includes("tejasc.in") ? "https" : "http";
     const redirectUri = `${protocol}://${host}/api/auth/gmail/callback`;
 
-    const url = getAuthorizationUrl(redirectUri);
-    return res.redirect(url);
+    const nonce = crypto.randomBytes(32).toString("hex");
+    const state = gmailState(nonce, Date.now());
+    res.cookie("gmail_state", state, { httpOnly: true, sameSite: "lax", secure: req.secure || protocol === "https", maxAge: 600000 });
+    return res.json({ url: getAuthorizationUrl(redirectUri, state) });
   } catch (err: any) {
     return res.status(400).json({ success: false, error: err?.message || "Could not generate Google authorization URL." });
   }
@@ -1958,7 +1938,14 @@ app.get(["/api/auth/gmail/authorize", "/auth/gmail/authorize"], (req, res) => {
 
 // 3. GMAIL OAUTH CALLBACK ROUTE (Section 6)
 app.get(["/api/auth/gmail/callback", "/auth/gmail/callback"], async (req, res) => {
-  const { code, error } = req.query;
+  const { code, error, state } = req.query;
+  const cookie = req.headers.cookie?.match(/(?:^|;\s*)gmail_state=([a-f0-9]{64}\.\d{13}\.[a-f0-9]{64})(?:;|$)/)?.[1];
+  const [nonce, issued] = cookie?.split(".") || [];
+  if (!cookie || Date.now() - Number(issued) > 600000 || cookie !== gmailState(nonce, Number(issued))) {
+    return res.status(403).json({ error: "Expired or invalid authorization state." });
+  }
+  if (!cookie || state !== cookie) return res.status(403).json({ error: "Invalid authorization state." });
+  res.clearCookie("gmail_state");
 
   if (error) {
     console.error("[Gmail OAuth Callback] Authorization error:", error);
@@ -1986,6 +1973,10 @@ app.get(["/api/auth/gmail/callback", "/auth/gmail/callback"], async (req, res) =
 // 4. GMAIL OAUTH STATUS ROUTE (Section 6)
 // 4B. TEST GMAIL API REST CONNECTIVITY
 app.get(["/api/auth/gmail/test", "/auth/gmail/test"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   try {
     const result = await testGmailApiConnection();
     return res.json(result);
@@ -1994,7 +1985,11 @@ app.get(["/api/auth/gmail/test", "/auth/gmail/test"], async (req, res) => {
   }
 });
 
-app.get(["/api/auth/gmail/status", "/auth/gmail/status"], (req, res) => {
+app.get(["/api/auth/gmail/status", "/auth/gmail/status"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   const creds = getStoredOAuthCredentials();
   const configured = isGmailOAuthConfigured();
   return res.json({
@@ -2044,6 +2039,10 @@ app.post(["/api/update-gmail-oauth-credentials", "/update-gmail-oauth-credential
 
 // 6. PO EMAIL TRACKING LIST & STATS (Section 7, 10)
 app.get(["/api/po-tracking", "/po-tracking"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   const localRecords = getAllTrackingRecords();
   const mergedMap = new Map<string, any>();
   localRecords.forEach((r) => {
@@ -2118,6 +2117,10 @@ app.get(["/api/po-tracking", "/po-tracking"], async (req, res) => {
 
 // 7. CHECK GMAIL MAILBOX FOR BOUNCES (Section 8)
 app.get(["/api/po-tracking/check-bounces", "/po-tracking/check-bounces"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   if (!isGmailOAuthConfigured()) {
     return res.json({ success: false, error: "Gmail OAuth not configured." });
   }
@@ -2167,6 +2170,10 @@ app.get(["/api/po-tracking/check-bounces", "/po-tracking/check-bounces"], async 
 
 // 8. GET SPECIFIC PO TRACKING RECORD (Section 7)
 app.get(["/api/po-tracking/:orderId", "/po-tracking/:orderId"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   const orderId = req.params.orderId;
   let record: any = getTrackingRecord(orderId);
   if (!record) {
@@ -2211,7 +2218,11 @@ app.get(["/api/po-tracking/:orderId", "/po-tracking/:orderId"], async (req, res)
 });
 
 // MARK PO EMAIL SENT ACTION (e.g. sent via Gmail Web or external client)
-app.post(["/api/po-tracking/:orderId/mark-sent", "/po-tracking/:orderId/mark-sent"], (req, res) => {
+app.post(["/api/po-tracking/:orderId/mark-sent", "/po-tracking/:orderId/mark-sent"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   const { orderId } = req.params;
   const updated = updateTrackingStatus(orderId, {
     status: "Sent",
@@ -2233,6 +2244,9 @@ app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], asy
     });
   }
   const orderId = req.params.orderId;
+  if (await requiresManualOfflineDispatch(orderId, orderId).catch(() => true)) {
+    return res.status(409).json({success:false,code:"OFFLINE_MANUAL_SEND_REQUIRED",error:"Use the offline PO confirmation dialog to resend."});
+  }
   const record = getTrackingRecord(orderId);
   if (!record) {
     return res.status(404).json({ success: false, error: `Tracking record for order ${orderId} not found.` });
@@ -2352,7 +2366,7 @@ app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], asy
       const info = await transporter.sendMail({
         from: `"Tejas Canvassing" <${process.env.SMTP_FROM || smtpUser}>`,
         to: record.recipientEmail,
-        cc: process.env.SMTP_FROM || smtpUser,
+        cc: process.env.TEJAS_STAGE === "staging" ? undefined : process.env.SMTP_FROM || smtpUser,
         subject,
         html: htmlContent,
         text: textContent,
@@ -2428,7 +2442,11 @@ app.post(["/api/integration/sync-po", "/integration/sync-po"], async (req, res) 
 /**
  * Read-only status route for a specific PO's synchronization state
  */
-app.get(["/api/integration/sync-status/:poNumber", "/integration/sync-status/:poNumber"], (req, res) => {
+app.get(["/api/integration/sync-status/:poNumber", "/integration/sync-status/:poNumber"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   const poNumber = req.params.poNumber;
   const record = getSyncRecord(poNumber);
   return res.json({
@@ -2441,7 +2459,11 @@ app.get(["/api/integration/sync-status/:poNumber", "/integration/sync-status/:po
 /**
  * List all synchronization records for integration monitoring
  */
-app.get(["/api/integration/sync-records", "/integration/sync-records"], (req, res) => {
+app.get(["/api/integration/sync-records", "/integration/sync-records"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   const records = getAllSyncRecords();
   return res.json({
     success: true,
@@ -2477,11 +2499,21 @@ app.post(
   }
 );
 
+async function requireOperations(req: express.Request, res: express.Response, next: express.NextFunction) {
+  res.setHeader("Cache-Control", "private, no-store");
+  const session = verifySignedToken(req.headers.authorization?.replace(/^Bearer /, "") || "");
+  if (session?.role === "employee" || await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true })) {
+    return next();
+  }
+  return res.status(401).json({ success: false, error: "Operations sign-in required." });
+}
+
 /**
  * Feed of recent miller updates (bills, loadings, confirmations)
  */
 app.get(
   ["/api/integration/miller-updates", "/integration/miller-updates"],
+  requireOperations,
   (_req, res) => {
     try {
       const updates = getAllMillerUpdates();
@@ -2506,6 +2538,7 @@ app.get(
  */
 app.post(
   ["/api/integration/miller-updates/mark-read", "/integration/miller-updates/mark-read"],
+  requireOperations,
   (req, res) => {
     const { id } = req.body || {};
     if (!id) return res.status(400).json({ success: false, error: "Missing update 'id'." });
@@ -2519,6 +2552,7 @@ app.post(
  */
 app.post(
   ["/api/integration/miller-updates/mark-all-read", "/integration/miller-updates/mark-all-read"],
+  requireOperations,
   (_req, res) => {
     const marked = markAllUpdatesAsRead();
     return res.json({ success: true, marked, unreadCount: 0 });
@@ -2530,6 +2564,7 @@ app.post(
  */
 app.all(
   ["/api/integration/sync-app-b", "/integration/sync-app-b"],
+  requireOperations,
   async (_req, res) => {
     try {
       const result = await syncAcceptedOrdersFromAppB();
@@ -2549,7 +2584,10 @@ app.all(
  */
 app.post(
   ["/api/integration/miller-updates/clear-test-data", "/integration/miller-updates/clear-test-data"],
-  (_req, res) => {
+  async (req, res) => {
+    if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+      return res.status(401).json({ success: false, error: "Administrator authentication required." });
+    }
     try {
       const removed = removeTestUpdates();
       return res.json({ success: true, removed, count: getAllMillerUpdates().length });
@@ -2672,7 +2710,7 @@ app.post(["/api/dispatch-quote", "/dispatch-quote"], async (req, res) => {
       </html>
     `;
 
-    const dryRun = isNotificationDryRunMode();
+    const dryRun = isNotificationDryRunMode() || process.env.TEJAS_STAGE === "staging";
     let sendResult: { id: string | null } | null = null;
     if (dryRun) {
       console.log("[Quote Dispatcher][Dry-Run] Preview dry-run active — quote email to nani@tejasc.in NOT dispatched.");
@@ -2794,7 +2832,8 @@ app.get(["/api/track-open", "/track-open"], (req, res) => {
   const { po } = req.query;
   const orderId = String(po || "").trim();
 
-  if (orderId) {
+  const record = orderId ? getTrackingRecord(orderId) : null;
+  if (record && verifyAcknowledgementToken(orderId, record.recipientEmail, String(req.query.t || ""), String(req.query.d || ""))) {
     recordEmailOpen(orderId);
   }
 
@@ -2885,6 +2924,16 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
     languageCode,
   } = req.body;
 
+  if (req.body?.manualOfflineSend !== true) {
+    try {
+      if (await requiresManualOfflineDispatch(orderId, poNumber)) {
+        return res.status(409).json({ success: false, code: "OFFLINE_MANUAL_SEND_REQUIRED", error: "Offline purchase orders require an explicit manual send." });
+      }
+    } catch {
+      return res.status(503).json({ success: false, error: "Could not verify the order before dispatch." });
+    }
+  }
+
   // Enforce secure server-side Meta credentials only - never accept client tokens or phone IDs
   const metaCreds = getMetaWhatsAppCredentials();
   const activePhoneId = metaCreds.phoneId || process.env.META_WHATSAPP_PHONE_NUMBER_ID || "";
@@ -2949,10 +2998,9 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
   // 1. Check for Meta WhatsApp Cloud API Credentials on server
   if (activePhoneId && activeToken) {
     console.log("[Meta WhatsApp Cloud API] Initiating dispatch:", {
-      destination: digits,
+      destination: maskPhoneNumber(digits),
       phoneId: activePhoneId,
       template: activeTemplate || "(raw text)",
-      tokenPrefix: `${activeToken.substring(0, 8)}...`
     });
 
     try {
@@ -3030,15 +3078,21 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
         });
       }
 
+      const manual = req.body.manualOfflineSend === true;
+      const finish = manual ? await reserveManualDispatch(staffDb(), String(orderId), "whatsapp", req.body.subOrderId, req.body.previousMessageId) : null;
+      if (manual && !finish) {
+        return res.status(409).json({success:false,code:"DISPATCH_IN_PROGRESS",error:"Check the current suborder status before resending."});
+      }
       const { response: metaResponse, data: metaData } = await sendMetaMessage(metaPayload);
 
       console.log("[Meta WhatsApp API Response]:", {
         status: metaResponse.status,
-        data: metaData
+        errorCode: metaData.error?.code
       });
 
-      if (metaResponse.ok && !metaData.error) {
-        const messageId = metaData.messages?.[0]?.id || "accepted";
+      if (metaResponse.ok && !metaData.error && metaData.messages?.[0]?.id) {
+        const messageId = metaData.messages[0].id;
+        if (finish) await finish(messageId).catch(() => console.error("Manual WhatsApp needs reconciliation."));
         const logged = recordDispatch({
           type: "whatsapp",
           target: e164,
@@ -3052,6 +3106,19 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
         });
 
         const trackingRef = String(poNumber || orderId || "").trim();
+        if (req.body.manualOfflineSend === true && req.body.subOrderId && isOfflinePlacedOrder(null, trackingRef) && !trackingRef.includes("/")) {
+          const admin = getFirebaseAdminApp();
+          if (admin) {
+            try {
+              await recordOfflineReceipt(getAdminFirestore(admin), messageId, "Accepted", new Date().toISOString(), {
+                orderId: trackingRef, subId: String(req.body.subOrderId),
+              });
+            } catch {
+              // Meta has accepted the send. Returning a send failure here would encourage duplicate sends.
+              console.error("[Offline PO] Could not persist WhatsApp receipt linkage.");
+            }
+          }
+        }
         if (trackingRef) {
           try {
             updateTrackingStatus(trackingRef, {
@@ -3080,6 +3147,7 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
           log: logged
         });
       } else {
+        if (finish && metaResponse.status >= 400 && metaResponse.status < 500) await finish();
         const errorMsg = metaData.error?.message || metaData.error?.error_user_msg || `Meta WhatsApp API error (HTTP ${metaResponse.status})`;
         const errorCode = metaData.error?.code || metaResponse.status;
         const httpStatus = metaResponse.status >= 400 ? metaResponse.status : 400;
@@ -3610,7 +3678,7 @@ async function executeServerPoEmailSend(
       const info = await transporter.sendMail({
         from: `"Tejas Canvassing" <${process.env.SMTP_FROM || smtpUser}>`,
         to: recipientEmail,
-        cc: uniqueCc || process.env.SMTP_FROM || smtpUser,
+        cc: process.env.TEJAS_STAGE === "staging" ? undefined : uniqueCc || process.env.SMTP_FROM || smtpUser,
         subject: finalSubject,
         html: finalHtml,
         text: finalText,
@@ -4147,7 +4215,11 @@ app.get(["/api/orders/:orderId/edit-logs", "/orders/:orderId/edit-logs"], async 
 });
 
 // DISPATCH HISTORY & LIVE TEST BENCH ROUTE
-app.get(["/api/dispatch-history", "/dispatch-history"], (req, res) => {
+app.get(["/api/dispatch-history", "/dispatch-history"], async (req, res) => {
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
+  res.setHeader("Cache-Control", "private, no-store");
   const smtpConfigured = !!(
     process.env.SMTP_HOST &&
     process.env.SMTP_USER &&
@@ -4171,7 +4243,7 @@ app.get(["/api/dispatch-history", "/dispatch-history"], (req, res) => {
       webhook: Boolean(webhookConfigured.verifyToken && webhookConfigured.appSecret),
     },
     metaWhatsappPhoneNumberId: process.env.META_WHATSAPP_PHONE_NUMBER_ID || null,
-    metaWhatsappTokenPrefix: process.env.META_WHATSAPP_TOKEN ? `${process.env.META_WHATSAPP_TOKEN.substring(0, 8)}...` : null,
+    metaWhatsappTokenPrefix: null,
     metaWhatsappTemplateName: getMetaTemplateName(),
     metaWhatsappWabaId: process.env.META_WHATSAPP_BUSINESS_ACCOUNT_ID || "",
     webhookConfigured,
@@ -4195,6 +4267,9 @@ const handleUpdateMetaWhatsapp = async (req: any, res: any) => {
     return res.status(400).json({ error: "Meta WhatsApp Phone Number ID and Access Token are required." });
   }
 
+  if ([phoneNumberId, token, wabaId, templateName].some(value => /[\r\n]/.test(String(value || "")))) {
+    return res.status(400).json({ error: "Invalid multiline credential." });
+  }
   const cleanPhoneId = String(phoneNumberId).trim();
   const cleanToken = String(token).trim().replace(/^["']|["']$/g, '');
   const cleanWabaId = String(wabaId || "").trim();
@@ -4212,7 +4287,7 @@ const handleUpdateMetaWhatsapp = async (req: any, res: any) => {
   const isServerless = !!(process.env.VERCEL || process.env.NOW_REGION || process.env.AWS_LAMBDA_FUNCTION_NAME);
 
   // In non-serverless local environments, persist to .env
-  if (!isServerless) {
+  if (!isServerless && process.env.NODE_ENV !== "test") {
     try {
       const fs = await import("fs");
       const path = await import("path");
@@ -4246,7 +4321,7 @@ const handleUpdateMetaWhatsapp = async (req: any, res: any) => {
       ? "Meta WhatsApp Cloud API credentials updated in runtime memory. On Vercel serverless, persist credentials via Vercel Project Settings -> Environment Variables."
       : "Meta WhatsApp Cloud API credentials connected and saved successfully!",
     phoneNumberId: cleanPhoneId,
-    tokenPrefix: `${cleanToken.substring(0, 8)}...`,
+    tokenPrefix: null,
     templateName: cleanTemplate,
     isServerless,
   });
@@ -4301,7 +4376,7 @@ app.post(["/api/update-smtp-credentials", "/update-smtp-credentials"], async (re
     const isServerless = !!(process.env.VERCEL || process.env.NOW_REGION || process.env.AWS_LAMBDA_FUNCTION_NAME);
 
     // Persist to .env only in local non-serverless environment
-    if (!isServerless) {
+    if (!isServerless && process.env.NODE_ENV !== "test") {
       try {
         const fs = await import("fs");
         const path = await import("path");
@@ -4343,178 +4418,6 @@ app.post(["/api/update-smtp-credentials", "/update-smtp-credentials"], async (re
       success: false,
       error: `SMTP connection failed: ${err?.message || "Check your host, username, and password."}`,
       details: err?.code || err?.response || String(err)
-    });
-  }
-});
-
-// MANIFEST OCR & PARSING ROUTE: Parses camera photos of shipment paper manifests
-app.post(["/api/scan-manifest", "/scan-manifest"], async (req, res) => {
-  try {
-    const { image, mimeType } = req.body;
-
-    if (!image) {
-      return res.status(400).json({ error: "Missing required 'image' data in request body." });
-    }
-
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.status(500).json({
-        error: "GEMINI_API_KEY environment variable is not configured. Please define it in your Secrets panel."
-      });
-    }
-
-    // Extract base64 payload and detect mimeType if provided as data URL
-    let cleanBase64 = String(image).trim();
-    let detectedMime = mimeType || "image/jpeg";
-
-    const dataUrlMatch = cleanBase64.match(/^data:([a-zA-Z0-9]+\/[a-zA-Z0-9-.+]+);base64,(.+)$/);
-    if (dataUrlMatch) {
-      detectedMime = dataUrlMatch[1];
-      cleanBase64 = dataUrlMatch[2];
-    }
-
-    // Initialize GoogleGenAI SDK
-    const ai = new GoogleGenAI({
-      apiKey: apiKey,
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        }
-      }
-    });
-
-    const promptText = `You are an expert OCR and paper manifest parsing AI specializing in Indian agricultural logistics, grain mandis, and rice transport records.
-Carefully analyze this camera photo/scan of a paper manifest, lorry receipt (LR / Bilty), transport consignment note, weighbridge slip, delivery challan, or tax invoice.
-
-Extract all arrival and commercial fields into a valid JSON object with the following schema:
-{
-  "date": "YYYY-MM-DD", // Shipment, invoice, or bilty date. If day/month is found without year, assume 2026.
-  "millerName": "string", // Supplier, Consignor, or Rice Mill name (e.g., ANNAPURNA RICE & AGRO INDUSTRIES)
-  "place": "string", // Origin mandi / dispatch city / mill location (e.g., MIRYALGUDA, SURYAPET, KARNAL)
-  "brand": "string", // Rice variety or brand (e.g., KESHAR KALI, 1121 Sella Rice, Sona Masoori, Broken Rice 100%)
-  "partyName": "string", // Buyer, Consignee, or Trading Party name (e.g., V.K FOODS, PLATINUM TRADERS)
-  "area": "string", // Buyer delivery market, shop area, or destination (e.g., 4TH BLOCK, APMC YARD)
-  "billNo": "string", // Invoice number, Bilty number, Manifest number, or LR number
-  "qty": 0.0, // Total weight in Quintals (QTLS). If bags are given (e.g., 520 bags @ 50kg), calculate quintals = 260.0.
-  "rate": 0.0, // Rate or price per quintal in INR
-  "amount": 0.0, // Gross value / invoice amount in INR (typically qty * rate)
-  "lh": 0.0, // Loading & Hamali (L.H.) charges if stated
-  "cc": 0.0, // Commission or brokerage (C.C.) charges if stated
-  "tds": 0.0, // TDS deduction if stated
-  "shortage": 0.0, // Shortage, moisture or tare allowance if stated
-  "diffIn": 0.0, // Price difference or discount adjustment if stated
-  "netAmt": 0.0, // Net payable / final receivable amount in INR
-  "noOfDayRec": "Not Cleared", // Initial payment status
-  "truckNo": "string", // Truck / lorry registration number if visible (e.g., AP24TX8892)
-  "purchaseOrderNo": "string", // Associated purchase order or contract number if referenced
-  "confidence": 0.95, // Numerical confidence score from 0.0 to 1.0 based on document clarity
-  "detectedDocType": "string", // e.g. "Lorry Receipt (Bilty)", "Tax Invoice", "Weighbridge Slip", "Delivery Challan"
-  "summary": "string" // A brief 1-2 sentence overview of what was parsed
-}
-
-Rules:
-1. If a numeric value is not visible or unknown, return null.
-2. If a text field is not visible, return empty string "".
-3. Standardize dates to YYYY-MM-DD.
-4. Clean all numeric fields so they are pure JSON numbers (no currency symbols or commas).
-5. Output ONLY the raw JSON object.`;
-
-    const imagePart = {
-      inlineData: {
-        mimeType: detectedMime,
-        data: cleanBase64,
-      }
-    };
-
-    // Helper for calling Gemini with exponential backoff for rate limits (429 / RESOURCE_EXHAUSTED)
-    const callWithRetry = async (fn: () => Promise<any>, maxRetries = 3) => {
-      let delay = 1500;
-      for (let attempt = 0; attempt < maxRetries; attempt++) {
-        try {
-          return await fn();
-        } catch (err: any) {
-          const isRateLimit =
-            err?.status === 429 ||
-            err?.code === 429 ||
-            String(err?.message || "").toLowerCase().includes("rate") ||
-            String(err?.message || "").toLowerCase().includes("quota") ||
-            String(err?.message || "").toLowerCase().includes("resource_exhausted");
-
-          if (isRateLimit && attempt < maxRetries - 1) {
-            console.warn(`[Gemini API] Rate limit hit on /api/scan-manifest. Retrying in ${delay}ms (attempt ${attempt + 1}/${maxRetries})...`);
-            await new Promise((resolve) => setTimeout(resolve, delay));
-            delay *= 2;
-            continue;
-          }
-          throw err;
-        }
-      }
-    };
-
-    const response = await callWithRetry(() =>
-      ai.models.generateContent({
-        model: "gemini-3.8-flash",
-        contents: {
-          parts: [
-            imagePart,
-            { text: promptText }
-          ]
-        },
-        config: {
-          responseMimeType: "application/json",
-          temperature: 0.1,
-        }
-      })
-    );
-
-    const rawOutput = response.text || "{}";
-    let parsedData: any = {};
-    try {
-      parsedData = JSON.parse(rawOutput);
-    } catch (parseErr) {
-      // Clean possible backticks
-      const sanitized = rawOutput.replace(/```json/gi, "").replace(/```/g, "").trim();
-      parsedData = JSON.parse(sanitized);
-    }
-
-    // Sanitize calculations if not provided
-    if ((parsedData.amount === null || parsedData.amount === undefined || parsedData.amount === 0) && parsedData.qty && parsedData.rate) {
-      parsedData.amount = Math.round(Number(parsedData.qty) * Number(parsedData.rate));
-    }
-    if ((parsedData.netAmt === null || parsedData.netAmt === undefined || parsedData.netAmt === 0) && parsedData.amount) {
-      const lh = Number(parsedData.lh) || 0;
-      const cc = Number(parsedData.cc) || 0;
-      const tds = Number(parsedData.tds) || 0;
-      const shortage = Number(parsedData.shortage) || 0;
-      const diffIn = Number(parsedData.diffIn) || 0;
-      parsedData.netAmt = Math.round(Number(parsedData.amount) + lh + cc - tds - shortage + diffIn);
-    }
-
-    return res.json({
-      success: true,
-      manifest: parsedData,
-      rawOutput,
-    });
-  } catch (error: any) {
-    console.error("Error in /api/scan-manifest:", error);
-    const isRateLimit =
-      error?.status === 429 ||
-      error?.code === 429 ||
-      String(error?.message || "").toLowerCase().includes("rate") ||
-      String(error?.message || "").toLowerCase().includes("quota") ||
-      String(error?.message || "").toLowerCase().includes("resource_exhausted");
-
-    if (isRateLimit) {
-      return res.status(429).json({
-        success: false,
-        isRateLimit: true,
-        error: "AI optical scanner rate limit reached. Please wait a few seconds and try scanning again.",
-      });
-    }
-
-    return res.status(500).json({
-      success: false,
-      error: error.message || "Failed to scan and parse paper manifest using camera image.",
     });
   }
 });

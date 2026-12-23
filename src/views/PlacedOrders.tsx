@@ -1,8 +1,11 @@
+import { fetchAdmin } from '../lib/auth';
+import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
 import React, { useState, useEffect, useMemo, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
 import { 
   Package, 
+  ClipboardList,
   Truck, 
   Clock, 
   MapPin, 
@@ -74,6 +77,7 @@ const SupplierPortalSyncModal = lazy(() => import('../components/SupplierPortalS
 const BuyerLedgerModal = lazy(() => import('../components/BuyerLedgerModal'));
 const EditPlacedOrderModal = lazy(() => import('../components/EditPlacedOrderModal'));
 const PlacedOrderChangeLogsModal = lazy(() => import('../components/PlacedOrderChangeLogsModal'));
+const OfflineOrderComposer = lazy(() => import('../components/OfflineOrderComposer'));
 import { motion, AnimatePresence } from 'motion/react';
 import {
   purgeOperationalAndLedgerRecords, 
@@ -87,6 +91,7 @@ import {
   getValidDeduplicatedPlacedOrders
 } from '../utils/orderOperations';
 import { perfMark, perfStart, perfEnd } from '../utils/perfMonitor';
+import PageFallback from '../components/PageFallback';
 
 const BUYER_PROFILES: Record<string, { address: string; gstin: string; phone: string; email: string }> = {};
 
@@ -561,10 +566,7 @@ function MerchantOrdersView({
 
       {/* Orders List matching Screen 7 Cards */}
       {isLoading && orders.length === 0 ? (
-        <div className="py-20 text-center space-y-3">
-          <Loader2 className="w-8 h-8 mx-auto text-[#C22424] animate-spin" />
-          <p className="text-xs font-bold text-[#6B7280]">Loading orders...</p>
-        </div>
+        <PageFallback fullScreen={false} label="Loading orders..." />
       ) : filteredOrders.length === 0 ? (
         <div className="bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-2xl p-8 text-center space-y-3 shadow-xs">
           <Package className="w-8 h-8 mx-auto text-neutral-300" />
@@ -839,9 +841,10 @@ function MerchantOrdersView({
 
 interface PlacedOrdersProps {
   forceMerchantView?: boolean;
+  offlineOnly?: boolean;
 }
 
-export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = {}) {
+export default function PlacedOrders({ forceMerchantView, offlineOnly = false }: PlacedOrdersProps = {}) {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
@@ -864,26 +867,22 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   const [sortOrder, setSortOrder] = useState<OrderPlacementSortDirection>('newest');
   const sortOrderRef = React.useRef<OrderPlacementSortDirection>('newest');
   const [showAutoSentBanner, setShowAutoSentBanner] = useState(false);
+  const [offlineContactOrder, setOfflineContactOrder] = useState<any>(null);
+  const [isOfflineOrderComposerOpen, setIsOfflineOrderComposerOpen] = useState(false);
 
   // Email Tracking states (Section 7, 10)
   const [selectedBuyerForLedger, setSelectedBuyerForLedger] = useState<string | null>(null);
   const [selectedOrderForTracking, setSelectedOrderForTracking] = useState<any | null>(null);
   const [selectedOrderForPortalSync, setSelectedOrderForPortalSync] = useState<any | null>(null);
   const [trackingRecordMap, setTrackingRecordMap] = useState<Record<string, any>>({});
+  const [orderSearch, setOrderSearch] = useState('');
   const [emailFilter, setEmailFilter] = useState<'all' | 'queued' | 'sent_unconfirmed' | 'delivered' | 'bounced' | 'awaiting_ack' | 'acknowledged'>('all');
   const [retryingOrderEmail, setRetryingOrderEmail] = useState<string | null>(null);
   const [retryingOrderWhatsApp, setRetryingOrderWhatsApp] = useState<string | null>(null);
 
-  const handleMarkPoEmailSent = async (orderId: string) => {
-    try {
-      await fetch(`/api/po-tracking/${encodeURIComponent(orderId)}/mark-sent`, { method: 'POST' }).catch(() => {});
-      fetchTrackingRecords();
-    } catch {}
-  };
-
   const fetchTrackingRecords = async () => {
     try {
-      const res = await fetch('/api/po-tracking?_path=/api/po-tracking', {
+      const res = await fetchAdmin('/api/po-tracking?_path=/api/po-tracking', {
         headers: { 'x-requested-path': '/api/po-tracking' }
       });
       if (res.ok) {
@@ -942,14 +941,17 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   };
 
   useEffect(() => {
-    fetchTrackingRecords();
+    // Cancel a superseded mount before starting a network request.
+    let active = true;
+    queueMicrotask(() => { if (active) void fetchTrackingRecords(); });
+    return () => { active = false; };
   }, []);
 
   const [isCheckingBounces, setIsCheckingBounces] = useState(false);
   const handleCheckBounces = async () => {
     setIsCheckingBounces(true);
     try {
-      const res = await fetch('/api/po-tracking/check-bounces');
+      const res = await fetchAdmin('/api/po-tracking/check-bounces');
       const data = await res.json();
       await fetchTrackingRecords();
       setToastMessage(`Gmail mailbox scan complete. Bounces updated: ${data.bouncesFound || 0}`);
@@ -963,6 +965,11 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   const handleRetryEmail = async (order: any, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     if (!order || !order.id) return;
+    if (isOfflinePlacedOrder(order)) {
+      setOfflineContactOrder(order);
+      return;
+    }
+
 
     setRetryingOrderEmail(order.id);
     try {
@@ -1104,6 +1111,11 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   const handleRetryWhatsApp = async (order: any, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     if (!order || !order.id) return;
+    if (isOfflinePlacedOrder(order)) {
+      setOfflineContactOrder(order);
+      return;
+    }
+
 
     setRetryingOrderWhatsApp(order.id);
     try {
@@ -1369,21 +1381,26 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     cleanupGhostSubOrders();
   }, []);
 
+  const ordersInView = React.useMemo(
+    () => offlineOnly ? currentPlacedOrders.filter((order) => isOfflinePlacedOrder(order)) : currentPlacedOrders,
+    [currentPlacedOrders, offlineOnly],
+  );
+
   const totalVolumeAll = React.useMemo(() => {
-    return currentPlacedOrders.reduce((sum, ord) => {
+    return ordersInView.reduce((sum, ord) => {
       return sum + getPlacedOrderVolume(ord);
     }, 0);
-  }, [currentPlacedOrders]);
+  }, [ordersInView]);
 
   const totalValueAll = React.useMemo(() => {
-    return currentPlacedOrders.reduce((sum, ord) => {
+    return ordersInView.reduce((sum, ord) => {
       return sum + calculateGroupedPoTotalAmount(ord);
     }, 0);
-  }, [currentPlacedOrders]);
+  }, [ordersInView]);
 
   const allSuppliers = React.useMemo(() => {
     const suppliersSet = new Set<string>();
-    currentPlacedOrders.forEach(o => {
+    ordersInView.forEach(o => {
       if (o.supplier) {
         suppliersSet.add(o.supplier);
       }
@@ -1395,12 +1412,12 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
       }
     });
     return Array.from(suppliersSet).filter(Boolean).sort();
-  }, [currentPlacedOrders]);
+  }, [ordersInView]);
 
   const counts = React.useMemo(() => {
     let arrived = 0;
     let inTransit = 0;
-    currentPlacedOrders.forEach(o => {
+    ordersInView.forEach(o => {
       if (isOrderArrived(o)) {
         arrived++;
       } else {
@@ -1408,11 +1425,11 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
       }
     });
     return {
-      all: currentPlacedOrders.length,
+      all: ordersInView.length,
       arrived,
       inTransit
     };
-  }, [currentPlacedOrders]);
+  }, [ordersInView]);
 
   const emailCounts = React.useMemo(() => {
     let queued = 0;
@@ -1422,9 +1439,9 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     let awaitingAck = 0;
     let acknowledged = 0;
 
-    currentPlacedOrders.forEach(o => {
+    ordersInView.forEach(o => {
       const trk = trackingRecordMap[o.id];
-      const status = trk?.status || (o.purchaseOrderSent ? 'Sent' : 'Queued');
+      const status = trk?.status || (o.purchaseOrderSent ? 'Sent' : isOfflinePlacedOrder(o) ? (o.poEmailStatus || 'Not Sent') : 'Queued');
       const acked = Boolean(trk?.acknowledgedAt);
 
       if (status === 'Queued' || status === 'Sending') queued++;
@@ -1436,7 +1453,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     });
 
     return {
-      all: currentPlacedOrders.length,
+      all: ordersInView.length,
       queued,
       sentUnconfirmed,
       delivered,
@@ -1444,10 +1461,10 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
       awaitingAck,
       acknowledged
     };
-  }, [currentPlacedOrders, trackingRecordMap]);
+  }, [ordersInView, trackingRecordMap]);
 
   const filteredPlacedOrders = React.useMemo(() => {
-    let list = currentPlacedOrders;
+    let list = ordersInView;
 
     // Arrived status filter
     if (statusFilter === 'arrived') {
@@ -1460,7 +1477,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     if (emailFilter !== 'all') {
       list = list.filter(o => {
         const trk = trackingRecordMap[o.id];
-        const status = trk?.status || (o.purchaseOrderSent ? 'Sent' : 'Queued');
+        const status = trk?.status || (o.purchaseOrderSent ? 'Sent' : isOfflinePlacedOrder(o) ? (o.poEmailStatus || 'Not Sent') : 'Queued');
         const acked = Boolean(trk?.acknowledgedAt);
 
         if (emailFilter === 'queued') {
@@ -1500,13 +1517,24 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         return false;
       });
     }
+    const search = orderSearch.trim().toLowerCase();
+    if (search) {
+      const matches = (entry: any) => [
+        entry.id, entry.poNumber, entry.supplier, entry.buyer, entry.product,
+        entry.brand, entry.orderNo, entry.subOrderNo, entry.supplierSubOrderNo,
+      ].some((value) => String(value ?? '').toLowerCase().includes(search));
+      list = list.filter((order) =>
+        matches(order) || (Array.isArray(order.originalOrders) && order.originalOrders.some(matches)) ||
+        resolveGroupedPoNumber(order).toLowerCase().includes(search)
+      );
+    }
     return sortOrdersByPlacement(list, sortOrder);
-  }, [currentPlacedOrders, statusFilter, emailFilter, supplierFilter, trackingRecordMap, sortOrder]);
+  }, [ordersInView, statusFilter, emailFilter, supplierFilter, trackingRecordMap, sortOrder, orderSearch]);
 
   const [visibleCardCount, setVisibleCardCount] = useState(30);
   useEffect(() => {
     setVisibleCardCount(30);
-  }, [statusFilter, emailFilter, supplierFilter, sortOrder]);
+  }, [statusFilter, emailFilter, supplierFilter, sortOrder, orderSearch]);
 
   const displayedPlacedOrders = React.useMemo(
     () => filteredPlacedOrders.slice(0, visibleCardCount),
@@ -2769,6 +2797,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         batchId: poOrder.id,
         supplierName: supplierName,
         orderDetails: poOrder,
+        manualOfflineSend: isOfflinePlacedOrder(poOrder),
       });
 
       if (dispatchRes.success && (dispatchRes.isLiveSent || dispatchRes.status === 'Sent')) {
@@ -3475,7 +3504,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                 <div className="grid grid-cols-3 gap-3 pt-1">
                   <div className="p-3 bg-surface rounded-xl border border-red-500/20 text-center">
                     <span className="text-[10px] font-bold text-secondary uppercase block">Orders</span>
-                    <span className="text-sm font-black text-on-surface font-mono mt-0.5 block">{currentPlacedOrders.length}</span>
+                    <span className="text-sm font-black text-on-surface font-mono mt-0.5 block">{ordersInView.length}</span>
                   </div>
                   <div className="p-3 bg-surface rounded-xl border border-red-500/20 text-center">
                     <span className="text-[10px] font-bold text-secondary uppercase block">Volume</span>
@@ -3607,14 +3636,25 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   }
 
   return (
-    <div className="p-8 space-y-8 max-w-7xl mx-auto pb-32">
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+    <div className="p-4 sm:p-8 space-y-8 max-w-7xl mx-auto pb-32">
+      <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
         <div className="space-y-1">
-          <h1 className="text-3xl font-black tracking-tight">Logistics Pipeline</h1>
-          <p className="text-secondary text-sm font-medium">Tracking and history of all procurement shipments with Firestore integration.</p>
+          <h1 className="flex items-center gap-2.5 text-3xl font-black tracking-tight">
+            {offlineOnly && <ClipboardList className="h-7 w-7 text-sky-600 dark:text-sky-400" />}
+            {offlineOnly ? 'Offline Orders' : 'Logistics Pipeline'}
+          </h1>
+          <p className="text-sm font-medium text-secondary">
+            {offlineOnly ? 'Tracking and history of offline procurement shipments.' : 'Tracking and history of all procurement shipments with Firestore integration.'}
+          </p>
         </div>
         <div className="flex items-center gap-3 flex-wrap">
-          <button 
+          {offlineOnly && (
+            <button type="button" onClick={() => setIsOfflineOrderComposerOpen(true)}
+              className="flex items-center gap-2 rounded-xl bg-sky-700 px-4 py-2 text-xs font-black uppercase tracking-wider text-white hover:bg-sky-800">
+              <PlusCircle className="size-4" /> Create Offline Order
+            </button>
+          )}
+          {!offlineOnly && <button
             type="button"
             onClick={() => {
               setIsDeleteAllModalOpen(true);
@@ -3627,18 +3667,23 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           >
             <Trash2 className="w-3.5 h-3.5 text-red-500" />
             <span>Delete Whole Placed Orders</span>
-          </button>
+          </button>}
           <button 
             onClick={() => loadOrders(true)}
-            className="px-4 py-2 border border-outline-variant bg-surface rounded-xl text-xs font-black uppercase tracking-wider hover:bg-surface-container transition-all text-primary flex items-center gap-2 shadow-sm cursor-pointer"
+            className={cn(
+              "px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2 shadow-sm cursor-pointer",
+              offlineOnly
+                ? "border border-sky-500/25 bg-sky-500/5 text-sky-700 hover:bg-sky-500/10 dark:text-sky-300"
+                : "border border-outline-variant bg-surface hover:bg-surface-container text-primary",
+            )}
           >
-            {isLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : "Refresh Pipeline"}
+            {isLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : offlineOnly ? "Refresh Offline Orders" : "Refresh Pipeline"}
           </button>
         </div>
       </div>
 
       <AnimatePresence>
-        {showAutoSentBanner && (
+        {!offlineOnly && showAutoSentBanner && (
           <motion.div
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
@@ -3671,12 +3716,15 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         initial={{ opacity: 0, y: 16, scale: 0.99 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.42, ease: [0.16, 1, 0.3, 1] }}
-        className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 liquid-glass p-4 rounded-2xl premium-border shadow-sm"
+        className={cn(
+          "flex flex-col lg:flex-row lg:items-center justify-between gap-3 liquid-glass p-3.5 sm:p-4 rounded-2xl shadow-sm",
+          "premium-border",
+        )}
       >
         {/* Status / Arrived Filter Tabs */}
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1.5 text-xs font-black text-secondary uppercase tracking-widest mr-1">
-            <Filter className="w-4 h-4 text-primary" />
+            <Filter className={cn("w-4 h-4", "text-primary")} />
             <span>Filter:</span>
           </div>
 
@@ -3689,6 +3737,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                 ? "bg-primary text-on-primary border-primary shadow-sm"
                 : "bg-surface text-secondary hover:bg-surface-container border-outline-variant/40"
             )}
+            aria-pressed={statusFilter === 'all'}
           >
             <span>All Orders</span>
             <span className={cn(
@@ -3708,6 +3757,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                 ? "bg-emerald-600 text-white border-emerald-600 shadow-md shadow-emerald-600/20"
                 : "bg-surface text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10 border-outline-variant/40"
             )}
+            aria-pressed={statusFilter === 'arrived'}
           >
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
             <span>Arrived</span>
@@ -3728,6 +3778,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                 ? "bg-amber-600 text-white border-amber-600 shadow-md shadow-amber-600/20"
                 : "bg-surface text-secondary hover:bg-surface-container border-outline-variant/40"
             )}
+            aria-pressed={statusFilter === 'in_transit'}
           >
             <Truck className="w-3.5 h-3.5 text-amber-500" />
             <span>In Transit</span>
@@ -3741,9 +3792,19 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         </div>
 
         {/* Dropdown Selectors */}
-        <div className="flex flex-wrap md:flex-nowrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label className="relative w-full sm:w-48">
+            <Search aria-hidden="true" className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-secondary" />
+            <input
+              aria-label="Search placed orders"
+              value={orderSearch}
+              onChange={(event) => setOrderSearch(event.target.value)}
+              placeholder="Search PO, buyer, brand…"
+              className="w-full rounded-xl border border-outline-variant bg-surface-container py-2.5 pl-9 pr-3 text-xs text-on-surface focus:outline-none focus:ring-1 focus:ring-primary"
+            />
+          </label>
           {/* Date Sort Order Dropdown */}
-          <div className="w-full sm:w-44">
+          <div className="w-full sm:w-40">
             <select
               aria-label="Sort placed orders by date"
               value={sortOrder}
@@ -3760,7 +3821,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           </div>
 
           {/* Status Dropdown Filter */}
-          <div className="w-full sm:w-48">
+          <div className="w-full sm:w-44">
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value as any)}
@@ -3774,7 +3835,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
 
           {/* Supplier Dropdown Filter */}
           {allSuppliers.length > 0 && (
-            <div className="w-full sm:w-60">
+            <div className="w-full sm:w-52">
               <select
                 value={supplierFilter}
                 onChange={(e) => setSupplierFilter(e.target.value)}
@@ -3789,6 +3850,27 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           )}
         </div>
       </motion.div>
+
+      {(isOfflineOrderComposerOpen || offlineContactOrder) && (
+        <Suspense fallback={<PageFallback fullScreen={false} label="Opening offline order form…" />}>
+          <OfflineOrderComposer
+            supplierOptions={allSuppliers}
+            initialOrder={offlineContactOrder}
+            onClose={() => {
+              setIsOfflineOrderComposerOpen(false);
+              setOfflineContactOrder(null);
+            }}
+            onPlaced={(order) => {
+              setCurrentPlacedOrders((current) => [order, ...current.filter((item) => String(item.id) !== String(order.id))]);
+              setStatusFilter('all');
+              setOrderSearch('');
+              setSupplierFilter('all');
+              setEmailFilter('all');
+              setVisibleCardCount(30);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* PO Email Tracking Filter Sub-Bar */}
       <motion.div
@@ -3852,34 +3934,29 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         </div>
       </motion.div>
 
-      <div className="grid grid-cols-12 gap-8 font-sans">
+      <div className="grid grid-cols-12 gap-2 sm:gap-8 font-sans">
         <div className="col-span-12 space-y-6">
-          {isLoading && currentPlacedOrders.length === 0 ? (
-            <div className="p-16 text-center select-none bg-surface border border-outline-variant rounded-2xl flex flex-col items-center justify-center gap-4">
-              <Loader2 className="w-8 h-8 text-primary animate-spin" />
-              <p className="text-sm font-bold text-secondary">Retrieving online state logs...</p>
-            </div>
-          ) : currentPlacedOrders.length === 0 ? (
+          {isLoading && ordersInView.length === 0 ? (
+            <PageFallback fullScreen={false} label="Loading orders..." />
+          ) : ordersInView.length === 0 ? (
             <div className="p-16 text-center select-none bg-surface border border-dashed border-outline-variant rounded-2xl">
-              <p className="text-sm text-secondary italic">No orders placed yet. Group active requests in the Orders view to begin.</p>
+              <p className="text-sm text-secondary italic">
+                {offlineOnly ? 'No offline POs yet. Create one here when an order was agreed outside the app.' : 'No orders placed yet. Group active requests in the Orders view to begin.'}
+              </p>
             </div>
           ) : filteredPlacedOrders.length === 0 ? (
             <div className="p-16 text-center select-none bg-surface border border-dashed border-outline-variant rounded-2xl space-y-3">
               <p className="text-xs text-secondary italic font-bold uppercase tracking-wider">
-                {statusFilter === 'arrived' && supplierFilter !== 'all'
-                  ? `No arrived shipments found for supplier "${supplierFilter}".`
-                  : statusFilter === 'arrived'
-                  ? 'No shipments with "Arrived" status found.'
-                  : statusFilter === 'in_transit'
-                  ? 'No shipments currently in transit.'
-                  : `No shipments match supplier: "${supplierFilter}"`}
+                No orders match the current filters.
               </p>
-              {(statusFilter !== 'all' || supplierFilter !== 'all') && (
+              {(statusFilter !== 'all' || supplierFilter !== 'all' || emailFilter !== 'all' || orderSearch.trim()) && (
                 <button
                   type="button"
                   onClick={() => {
                     setStatusFilter('all');
                     setSupplierFilter('all');
+                    setEmailFilter('all');
+                    setOrderSearch('');
                   }}
                   className="px-4 py-1.5 bg-primary/10 hover:bg-primary/20 text-primary rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer"
                 >
@@ -3895,13 +3972,15 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
               return (
                 <motion.div 
                   key={order.id}
-                  initial={{ opacity: 0, y: 16 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  whileHover={{ y: -3, transition: { duration: 0.2, ease: "easeOut" } }}
-                  transition={{ 
-                    duration: 0.25, 
-                    delay: Math.min(idx, 6) * 0.025,
-                    ease: [0.16, 1, 0.3, 1] 
+                  layout="position"
+                  initial={{ opacity: 0, y: 10, scale: 0.99 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  whileHover={{ y: -3, transition: { type: 'spring', stiffness: 360, damping: 28 } }}
+                  transition={{
+                    layout: { type: 'spring', stiffness: 320, damping: 32 },
+                    opacity: { duration: 0.2, delay: Math.min(idx, 6) * 0.018, ease: 'easeOut' },
+                    y: { type: 'spring', stiffness: 280, damping: 26, delay: Math.min(idx, 6) * 0.018 },
+                    scale: { duration: 0.2, delay: Math.min(idx, 6) * 0.018, ease: 'easeOut' },
                   }}
                   className="floating-card liquid-glass p-6 rounded-2xl flex flex-col gap-6 relative overflow-hidden group interactive-card premium-border transition-all duration-300"
                 >
@@ -4048,6 +4127,11 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                           <span className="font-mono text-primary font-black tracking-wide text-lg" title="Encrypted Confidential Purchase Order Reference">
                             {resolveGroupedPoNumber(order)}
                           </span>
+                        {isOfflinePlacedOrder(order) && (
+                          <span className="rounded-full border border-sky-500/20 bg-sky-500/10 px-2.5 py-0.5 text-[9px] font-black uppercase tracking-wider text-sky-700 dark:text-sky-300">
+                            Offline PO
+                          </span>
+                        )}
                           {order.supplierSubOrderNo && (
                             <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded bg-blue-50 dark:bg-blue-900/30 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300" title="Supplier Sub-Order Reference">
                               {order.supplierSubOrderNo}
@@ -4055,7 +4139,9 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                           )}
                           {(() => {
                             const trk = trackingRecordMap[order.id];
-                            const status = trk?.status || (order.purchaseOrderSent || order.poEmailStatus === 'Sent' ? 'Sent' : 'Queued');
+                            const status = trk?.status || (isOfflinePlacedOrder(order)
+                              ? (order.poEmailStatus || 'Not Sent')
+                              : (order.purchaseOrderSent || order.poEmailStatus === 'Sent' ? 'Sent' : 'Queued'));
                             const cfg = getStatusBadgeConfig(status);
                             const supplierEmail = trk?.recipientEmail || order.sellerEmail || '';
                             const isQueued = status === 'Queued' || status === 'Ready' || status === 'Pending';
@@ -6580,6 +6666,10 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         <Suspense fallback={null}>
           <EmailTrackingModal
             order={selectedOrderForTracking}
+            onRetry={() => {
+              setSelectedOrderForTracking(null);
+              return handleRetryEmail(selectedOrderForTracking);
+            }}
             isOpen={Boolean(selectedOrderForTracking)}
             onClose={() => setSelectedOrderForTracking(null)}
             onRefresh={fetchTrackingRecords}

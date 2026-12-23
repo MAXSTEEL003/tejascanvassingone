@@ -58,6 +58,58 @@ async function runTests() {
     authMethod: "server-hmac",
   };
 
+  await test("Offline POs bypass durable dispatch, retry and recovery", async () => {
+    const legacyId = "TC-OFFLINE1";
+    const newId = "OFF-PO-20260706-A1B2C3";
+    const state = createInMemoryNotificationState({
+      placedOrders: {
+        [legacyId]: { id: legacyId, source: "offline-direct" },
+        [newId]: { id: newId, isOfflineOrder: true },
+      },
+    });
+    let calls = 0;
+    const service = new NotificationReliabilityService({
+      sendEmail: async () => { calls++; throw new Error("Unexpected provider call"); },
+      sendWhatsApp: async () => { calls++; throw new Error("Unexpected provider call"); },
+    }, createInMemoryNotificationAdapter(state));
+    const request = {
+      emailRequest: { to: "mill@example.org", subject: "Synthetic PO", html: "<p>Fixture</p>", supplierName: "Fixture Mill", poNumber: newId },
+      whatsappRequests: [{ to: "919876543210", buyerName: "Fixture", brand: "Rice", qty: "10", rate: "100", poNumber: newId }],
+    };
+    for (const orderId of [legacyId, newId]) {
+      const result = await service.dispatchOrderNotificationsDurable({ ...request, orderId, orderSnapshot: { id: orderId } });
+      assert.equal(result.overallEmailStatus, "Not Sent");
+      await service.dispatchOrderNotificationsDurable({ ...request, orderId, isRetry: true, forceResendEmail: true });
+    }
+    assert.equal(state.jobs.size, 0);
+    state.jobs.set("legacy-job", {
+      id: "legacy-job", orderId: legacyId, poNumber: legacyId, channel: "email", status: "Queued",
+      emailPayload: request.emailRequest,
+    } as import("../src/server/notificationReliabilityService.js").NotificationJobRecord);
+    await service.recoverStalledJobs(undefined);
+    assert.equal(calls, 0);
+  });
+
+  await test("Direct offline notification endpoints require an explicit manual send", async () => {
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert(address && typeof address !== "string");
+    try {
+      for (const path of ["dispatch-po", "dispatch-whatsapp"]) {
+        const response = await fetch(`http://127.0.0.1:${address.port}/api/${path}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer test-admin-token" },
+          body: JSON.stringify({ orderId: "OFF-PO-20260706-A1B2C3" }),
+        });
+        assert.equal(response.status, 409);
+      }
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   // 1. Gmail succeeds / WhatsApp fails independently
   await test("1. Gmail succeeds / WhatsApp fails: independent execution, durable records, order preserved", async () => {
     const officialPlacedAt = "2026-11-25T09:15:30.000Z";

@@ -1,0 +1,6 @@
+# Tejas Canvassing development
+
+- Base ongoing work on `release/tejas-production-readiness`. Keep `main` untouched. Obtain explicit user approval before merging into `main`, deploying to production, or triggering any live notification.
+- Preserve existing features, Firebase security rules and authorization, buyer data isolation, Vercel configuration, and notification safeguards.
+- Use the Firebase Emulator or explicitly isolated development resources for testing. Use synthetic data and simulated or mocked delivery. Do not use production Firebase credentials, real recipients, or live notification provider credentials for tests.
+- Run `bash scripts/test-firebase-local.sh` from the checkout for Firestore rules and buyer privacy integration tests. See the README for prerequisites.

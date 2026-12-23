@@ -1,3 +1,4 @@
+import { isIsolatedFirebaseProject } from '../lib/firebaseAppletConfig';
 /**
  * Reliable PO Email Dispatch Client
  * 
@@ -10,6 +11,7 @@
  */
 
 import { getValidAuthToken, getAuthUser } from '../lib/auth';
+import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
 
 export interface DispatchPoPayload {
   to: string;
@@ -23,12 +25,13 @@ export interface DispatchPoPayload {
   supplierName: string;
   orderDetails?: any;
   authToken?: string;
+  manualOfflineSend?: boolean;
 }
 
 export interface DispatchPoResult {
   success: boolean;
   isLiveSent: boolean;
-  status: 'Sent' | 'Queued' | 'Failed';
+  status: 'Sent' | 'Queued' | 'Failed' | 'Simulated';
   messageId?: string;
   method?: 'backend_smtp' | 'backend_gmail' | 'client_gmail_api';
   error?: string;
@@ -111,13 +114,16 @@ function buildMimeMessage(options: {
  * Dispatches a PO Email using backend SMTP first, with graceful client-side Gmail API fallback
  */
 export async function dispatchPurchaseOrderEmail(payload: DispatchPoPayload): Promise<DispatchPoResult> {
+  if (!payload.manualOfflineSend && isOfflinePlacedOrder(payload.orderDetails, payload.orderId, payload.poNumber, payload.batchId)) {
+    return { success: false, isLiveSent: false, status: 'Failed', error: 'Offline purchase orders require an explicit manual send.' };
+  }
   const recipientEmail = (payload.to || '').trim();
   const poRef = payload.poNumber || payload.batchId || payload.orderId;
   const adminSender = payload.from || (typeof window !== 'undefined' ? localStorage.getItem('companyEmail') : null) || 'nani@tejasc.in';
   // Remove automatic PO email copies to tejascanvassing@gmail.com and tejasadinarayan@gmail.com. Preserve nani@tejasc.in.
   const ccEmails = ['nani@tejasc.in'].filter(e => e.toLowerCase() !== recipientEmail.toLowerCase()).join(', ');
 
-  const composeUrl = `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(recipientEmail)}&cc=${encodeURIComponent(ccEmails)}&su=${encodeURIComponent(payload.subject)}&body=${encodeURIComponent(payload.text || `Official Purchase Order ${poRef}\nSupplier: ${payload.supplierName}\n\nPlease review order particulars below.`)}`;
+  const composeUrl = isIsolatedFirebaseProject ? "" : `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(recipientEmail)}&cc=${encodeURIComponent(ccEmails)}&su=${encodeURIComponent(payload.subject)}&body=${encodeURIComponent(payload.text || `Official Purchase Order ${poRef}\nSupplier: ${payload.supplierName}\n\nPlease review order particulars below.`)}`;
 
   if (!recipientEmail || !recipientEmail.includes('@')) {
     return {
@@ -162,6 +168,9 @@ export async function dispatchPurchaseOrderEmail(payload: DispatchPoPayload): Pr
       headers,
       body: JSON.stringify({
         to: recipientEmail,
+        manualOfflineSend: payload.manualOfflineSend,
+        previousMessageId: payload.manualOfflineSend ? payload.orderDetails?.smtpMessageId : undefined,
+        isManualRetry: payload.manualOfflineSend && !!payload.orderDetails?.smtpMessageId,
         from: adminSender,
         cc: ccEmails,
         adminEmail: typeof window !== 'undefined' ? (localStorage.getItem('userEmail') || localStorage.getItem('companyEmail') || 'nani@tejasc.in') : 'nani@tejasc.in',
@@ -179,9 +188,18 @@ export async function dispatchPurchaseOrderEmail(payload: DispatchPoPayload): Pr
       })
     });
 
+    if (res.status === 409) {
+      const data = await res.clone().json().catch(() => ({}));
+      if (data.code === 'OFFLINE_MANUAL_SEND_REQUIRED' || data.code === 'DISPATCH_IN_PROGRESS') {
+        return { success: false, isLiveSent: false, status: 'Failed', error: data.error };
+      }
+    }
     const contentType = res.headers.get('content-type') || '';
     if (res.ok && contentType.includes('application/json')) {
       const data = await res.json();
+      if (data.success && (data.simulated || data.dryRun || data.status === 'Simulated')) {
+        return { success: true, isLiveSent: false, status: 'Simulated' };
+      }
       if (data.success && (data.isLiveSent || data.status === 'Sent' || data.messageId)) {
         return {
           success: true,

@@ -1,3 +1,4 @@
+import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
 import crypto from "crypto";
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import {
@@ -1130,10 +1131,14 @@ export class NotificationReliabilityService {
     cleanOrderId: string,
     poNumber: string,
     correlationId: string
-  ): Promise<void> {
-    await this.adapter.runTransaction(async (tx) => {
+  ): Promise<boolean> {
+    return this.adapter.runTransaction(async (tx) => {
       const nowIso = tx.nowIso;
       const existingOrder = await tx.getPlacedOrder(cleanOrderId);
+
+      if (isOfflinePlacedOrder(existingOrder, cleanOrderId, poNumber) || isOfflinePlacedOrder(input.orderSnapshot)) {
+        return false;
+      }
 
       if (!existingOrder && input.orderSnapshot) {
         const snapMeta = resolveOrderPlacementMeta(input.orderSnapshot);
@@ -1261,6 +1266,7 @@ export class NotificationReliabilityService {
           });
         }
       }
+      return true;
     });
   }
 
@@ -1277,7 +1283,19 @@ export class NotificationReliabilityService {
     const correlationId = input.correlationId || `corr_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
     const retryChannel = input.retryChannel || "all";
 
-    await this.prepareDurablePlacementAndJobs(input, cleanOrderId, poNumber, correlationId);
+    const prepared = await this.prepareDurablePlacementAndJobs(input, cleanOrderId, poNumber, correlationId);
+    if (!prepared) {
+      return {
+        success: false,
+        orderId: cleanOrderId,
+        poNumber,
+        correlationId,
+        persistenceMode: this.adapter.kind,
+        whatsappResults: [],
+        overallEmailStatus: "Not Sent",
+        overallWaStatus: "Not Sent",
+      };
+    }
 
     const runEmailTask = async () => {
       if (!input.emailRequest || (retryChannel !== "all" && retryChannel !== "email")) {
@@ -2363,6 +2381,14 @@ export class NotificationReliabilityService {
         (job.status === "Failed" && !job.retryable) ||
         (job.attemptCount || 0) >= MAX_AUTO_RECOVERY_ATTEMPTS
       ) {
+        skipped++;
+        return { jobId: job.id, orderId: job.orderId, channel: job.channel, status: job.status };
+      }
+
+      const offline = await this.adapter.runTransaction(async (tx) =>
+        isOfflinePlacedOrder(await tx.getPlacedOrder(job.orderId), job.orderId, job.poNumber)
+      );
+      if (offline) {
         skipped++;
         return { jobId: job.id, orderId: job.orderId, channel: job.channel, status: job.status };
       }

@@ -1,3 +1,4 @@
+import { testAdminPassword, testEmployeePassword } from './isolatedLoginFixture';
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -135,11 +136,13 @@ async function run() {
 
       // Temporarily verify fail-closed behavior without emulator env vars
       const savedAuthEmu = process.env.FIREBASE_AUTH_EMULATOR_HOST;
+      const savedKey = process.env.FIREBASE_SERVICE_ACCOUNT_KEY;
+      delete process.env.FIREBASE_SERVICE_ACCOUNT_KEY;
       delete process.env.FIREBASE_AUTH_EMULATOR_HOST;
       resetFirebaseAdminInitStateForTest();
 
       try {
-        const res = await loginWithServer("tejasadinarayan", process.env.ADMIN_PASSWORD || "adinarayan1977", "admin", undefined, {
+        const res = await loginWithServer("tejasadinarayan", testAdminPassword, "admin", undefined, {
           deferSessionCommit: true,
         });
         assert.strictEqual(res.success, true);
@@ -154,6 +157,7 @@ async function run() {
         }
       } finally {
         if (savedAuthEmu) process.env.FIREBASE_AUTH_EMULATOR_HOST = savedAuthEmu;
+        if (savedKey) process.env.FIREBASE_SERVICE_ACCOUNT_KEY = savedKey;
         resetFirebaseAdminInitStateForTest();
         clearAuthSession();
       }
@@ -177,7 +181,7 @@ async function run() {
       const origBase = activeBaseUrl;
       activeBaseUrl = "http://127.0.0.1:1"; // unreachable port
       try {
-        const res = await loginWithServer("tejasadinarayan", "adinarayan1977", "admin");
+        const res = await loginWithServer("tejasadinarayan", testAdminPassword, "admin");
         assert.strictEqual(res.success, false);
         assert.strictEqual(res.code, "BACKEND_UNAVAILABLE");
         assert.strictEqual(getAuthToken(), null);
@@ -307,7 +311,7 @@ async function run() {
           const tStart = Date.now();
           const beforeAuthCalls = authUrlCalls.length;
 
-          const loginRes = await loginWithServer("tejasadinarayan", process.env.ADMIN_PASSWORD || "adinarayan1977", "admin", undefined, {
+          const loginRes = await loginWithServer("tejasadinarayan", testAdminPassword, "admin", undefined, {
             deferSessionCommit: true,
           });
           assert.strictEqual(loginRes.success, true);
@@ -359,7 +363,7 @@ async function run() {
         await test("8. [EMULATOR] Staff login reads placed_orders/arrivals/procurement cleanly while ledgers/patti remain blocked", async () => {
           await performSecureLogout();
 
-          const empRes = await loginWithServer("employee", "adinarayan1977", "employee", undefined, {
+          const empRes = await loginWithServer("employee", testEmployeePassword, "employee", undefined, {
             deferSessionCommit: true,
           });
           assert.strictEqual(empRes.success, true);

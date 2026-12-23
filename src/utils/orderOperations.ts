@@ -343,7 +343,7 @@ export function generateRandomPoNumber(): string {
 }
 
 /**
- * Resolves a valid confidential Grouped PO reference (e.g. "TC-K8M492").
+ * Resolves a valid grouped PO reference (e.g. "TC-K8M492" or an "OFF-PO-…" reference).
  * Strictly filters out legacy IDs and buyer request references (MA-, MO-, SO-, OD-).
  * Generates a stable confidential reference if not already present.
  */
@@ -353,6 +353,7 @@ export function resolveGroupedPoNumber(order: any): string {
   for (const c of candidates) {
     if (c && typeof c === 'string') {
       const clean = c.trim().toUpperCase();
+      if (/^OFF-PO-\d{8}-[A-Z0-9]{6}$/i.test(clean)) return clean;
       if (/^TC-[A-Z0-9]{4,10}$/i.test(clean)) {
         return clean;
       }

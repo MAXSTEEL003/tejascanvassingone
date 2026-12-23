@@ -55,6 +55,7 @@ export function isPreviewEnvironment(
 ): boolean {
   if (!env) return false;
   return (
+    env.TEJAS_STAGE === 'staging' ||
     String(env.VERCEL_ENV || '').trim().toLowerCase() === 'preview' ||
     String(env.VITE_VERCEL_ENV || '').trim().toLowerCase() === 'preview' ||
     String(env.FORCE_PREVIEW_ISOLATION || '').trim().toLowerCase() === 'true'
@@ -69,6 +70,19 @@ export function isNotificationDryRunMode(
   env: Record<string, any> | undefined = typeof process !== 'undefined' ? process.env : undefined
 ): boolean {
   if (!env) return false;
+  // A separate staging project may deliver only to explicitly approved recipients.
+  // Vercel Preview and forced isolation always win, even if staging is misconfigured.
+  if (env.TEJAS_STAGE === 'staging') {
+    if (isPreviewEnvironment({ ...env, TEJAS_STAGE: '' })) return true;
+    if (env.STAGING_LIVE_DELIVERY !== 'approved' || env.NOTIFICATION_DRY_RUN !== 'false' ||
+        env.FIREBASE_AUTH_EMULATOR_HOST || env.FIRESTORE_EMULATOR_HOST) return true;
+    try {
+      const config = resolvePreviewFirebaseConfigFromEnv(env);
+      return !env.STAGING_PROJECT_ID || config.projectId !== env.STAGING_PROJECT_ID;
+    } catch {
+      return true;
+    }
+  }
   if (isPreviewEnvironment(env)) return true;
   return String(env.NOTIFICATION_DRY_RUN || '').trim().toLowerCase() === 'true';
 }
@@ -216,6 +230,18 @@ export function validatePreviewRecipient(
     return { allowed: true };
   }
 
+  if (env?.TEJAS_STAGE === 'staging') {
+    const input = String(recipient || '');
+    const email = channel === 'email';
+    const valid = email ? /^[a-z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(input) : /^(?:\+?91)?[6-9]\d{9}$/.test(input);
+    const value = email ? input.toLowerCase() : '91' + input.slice(-10);
+    const list = String(email ? env.STAGING_ALLOWED_EMAILS || '' : env.STAGING_ALLOWED_PHONES || '')
+      .split(',').map(item => item.trim().toLowerCase());
+    if (!valid || /[\r\n]/.test(input) || !list.includes(value)) {
+      return { allowed: false, code: 'STAGING_RECIPIENT_BLOCKED', reason: 'Recipient is not approved for staging.' };
+    }
+    return { allowed: true };
+  }
   const raw = String(recipient || '').trim();
   if (!raw) {
     return { allowed: true };

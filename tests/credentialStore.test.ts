@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict';
+import { initializeApp, deleteApp } from 'firebase-admin/app';
+import { getFirestore } from 'firebase-admin/firestore';
+import { randomUUID } from 'node:crypto';
+import { activeStaff, changeStaff, findStaff, importStaff } from '../api/staffStore';
+import { matchesSecret, migratePartner, savePartnerSecret } from '../api/partnerCredentials';
+assert.match(process.env.FIRESTORE_EMULATOR_HOST || '', /^(localhost|127\.0\.0\.1):\d+$/);
+const app = initializeApp({projectId:'demo-staff-'+randomUUID().slice(0,8)});
+const db = getFirestore(app);
+try {
+  const user = {id:'1',username:'staff',role:'Staff',name:'Test',email:'ops@example.test',salt:'salt',passwordHash:'test',updatedAt:new Date().toISOString()};
+  await importStaff(db,[user]);
+  await assert.rejects(importStaff(db,[user]));
+  const record = (await findStaff(db,user.email))!;
+  assert.equal(record.role,user.role);
+  assert(await activeStaff(db,user.id,record.sessionVersion));
+  const updated = await changeStaff(db,'update','staff',user,{hash:'new',salt:'new'});
+  assert(updated && !('passwordHash' in updated));
+  assert(!await activeStaff(db,user.id,record.sessionVersion));
+  const next = (await findStaff(db,'STAFF'))!;
+  assert(await activeStaff(db,user.id,next.sessionVersion));
+  await changeStaff(db,'update','staff',{...user,disabled:true});
+  assert(!await activeStaff(db,user.id,next.sessionVersion));
+  await changeStaff(db,'delete','staff',user);
+  assert(!await findStaff(db,'staff'));
+  const password = randomUUID();
+  await db.doc('stakeholders/2').set({type:'buyers',name:'Test',password,assignedPassword:password});
+  assert(await migratePartner(db,'2'));
+  assert(!await migratePartner(db,'2'));
+  assert.deepEqual((await db.doc('stakeholders/2').get()).data(),{type:'buyers',name:'Test'});
+  const credential = (await db.doc('private_partners/2').get()).data()!;
+  assert(await matchesSecret(password,credential));
+  assert(!await matchesSecret('wrong',credential));
+  await savePartnerSecret(db,'3','suppliers',password,{name:'Test',password});
+  assert.equal((await db.doc('stakeholders/3').get()).get('password'),undefined);
+  console.log('PASS: transactional staff import, password change, disabling, deletion, partner migration and sanitized creation');
+} finally { await deleteApp(app); }

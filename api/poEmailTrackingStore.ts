@@ -102,7 +102,7 @@ loadPersistedRecords();
 /**
  * Secret key used for cryptographic HMAC-SHA256 acknowledgement tokens
  */
-const SERVER_AUTH_SECRET = process.env.AUTH_SECRET || process.env.JWT_SECRET || "tejas_secure_auth_secret_2026_salt_wholesalemandi";
+const SERVER_AUTH_SECRET = process.env.PO_ACKNOWLEDGEMENT_SECRET || process.env.AUTH_SECRET || process.env.JWT_SECRET || crypto.randomBytes(48).toString("hex");
 
 /**
  * Generates an unguessable, cryptographic HMAC-SHA256 acknowledgement token

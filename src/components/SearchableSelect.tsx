@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { ChevronDown, Check, X } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { motion, AnimatePresence } from 'motion/react';
+import { createPortal } from 'react-dom';
 
 interface Option {
   value: string;
@@ -16,6 +16,7 @@ interface SearchableSelectProps {
   className?: string;
   disabled?: boolean;
   allowCustom?: boolean;
+  commitOnSelection?: boolean;
 }
 
 export default function SearchableSelect({
@@ -25,12 +26,43 @@ export default function SearchableSelect({
   placeholder = 'Select option...',
   className,
   disabled,
-  allowCustom = false
+  allowCustom = false,
+  commitOnSelection = false
 }: SearchableSelectProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState<React.CSSProperties>({});
+  const menuId = React.useId();
+  const edited = useRef(false);
+  React.useLayoutEffect(() => {
+    if (!isOpen || disabled) return;
+    const place = () => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const height = window.visualViewport?.height ?? window.innerHeight;
+      const below = height - rect.bottom - 12;
+      const above = rect.top - 12;
+      const openAbove = below < 200 && above > below;
+      setPosition({
+        left: rect.left,
+        width: rect.width,
+        ...(openAbove ? { bottom: window.innerHeight - rect.top + 6 } : { top: rect.bottom + 6 }),
+        maxHeight: Math.max(40, Math.min(240, openAbove ? above : below)),
+      });
+    };
+    place();
+    window.addEventListener('scroll', place, true);
+    window.addEventListener('resize', place);
+    window.visualViewport?.addEventListener('resize', place);
+    return () => {
+      window.removeEventListener('scroll', place, true);
+      window.removeEventListener('resize', place);
+      window.visualViewport?.removeEventListener('resize', place);
+    };
+  }, [isOpen, disabled]);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Normalize options array to standard Option[]
@@ -69,22 +101,19 @@ export default function SearchableSelect({
     setHighlightedIndex(0);
   }, [search]);
 
-  // Close when clicking outside and commit custom value if typed
   useEffect(() => {
-    function handleClickOutside(event: MouseEvent) {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        if (allowCustom && search.trim()) {
-          const exactMatch = normalizedOptions.find(opt => String(opt?.label || '').toLowerCase() === search.trim().toLowerCase());
-          onChange(exactMatch ? exactMatch.value : search.trim());
-        }
-        setIsOpen(false);
-      }
-    }
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [allowCustom, search, normalizedOptions, onChange]);
+    if (!isOpen) return;
+    const handleOutside = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (containerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setIsOpen(false);
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    return () => document.removeEventListener('pointerdown', handleOutside);
+  }, [isOpen]);
 
   const handleSelect = (option: Option) => {
+    edited.current = false;
     onChange(option.value);
     setSearch(option.label);
     setIsOpen(false);
@@ -120,6 +149,7 @@ export default function SearchableSelect({
           if (exactMatch) {
             handleSelect(exactMatch);
           } else if (allowCustom) {
+            edited.current = false;
             onChange(search.trim());
             setIsOpen(false);
           }
@@ -127,15 +157,9 @@ export default function SearchableSelect({
         e.preventDefault();
         break;
       case 'Escape':
+        edited.current = false;
         setIsOpen(false);
         e.preventDefault();
-        break;
-      case 'Tab':
-        if (allowCustom && search.trim()) {
-          const exactMatch = normalizedOptions.find(opt => String(opt?.label || '').toLowerCase() === search.trim().toLowerCase());
-          onChange(exactMatch ? exactMatch.value : search.trim());
-        }
-        setIsOpen(false);
         break;
       default:
         break;
@@ -154,7 +178,7 @@ export default function SearchableSelect({
         onClick={() => {
           if (!disabled) {
             setIsOpen(true);
-            setTimeout(() => inputRef.current?.focus(), 50);
+            inputRef.current?.focus({ preventScroll: true });
           }
         }}
         className={cn(
@@ -168,8 +192,9 @@ export default function SearchableSelect({
           value={isOpen ? search : selectedLabel}
           onChange={(e) => {
             if (!isOpen) setIsOpen(true);
+            edited.current = true;
             setSearch(e.target.value);
-            if (allowCustom) {
+            if (allowCustom && !commitOnSelection) {
               onChange(e.target.value);
             }
           }}
@@ -178,11 +203,21 @@ export default function SearchableSelect({
             setSearch(selectedLabel || '');
           }}
           onBlur={() => {
-            if (allowCustom && search.trim()) {
-              const exactMatch = normalizedOptions.find(opt => String(opt?.label || '').toLowerCase() === search.trim().toLowerCase());
-              onChange(exactMatch ? exactMatch.value : search.trim());
+            if (allowCustom && edited.current) {
+              const typed = search.trim();
+              const exact = normalizedOptions.find((option) => option.label.toLowerCase() === typed.toLowerCase());
+              const next = exact?.value ?? typed;
+              if (next !== value) onChange(next);
             }
+            edited.current = false;
+            setIsOpen(false);
           }}
+          role="combobox"
+          aria-label={placeholder}
+          aria-expanded={isOpen}
+          aria-controls={isOpen ? menuId : undefined}
+          aria-autocomplete="list"
+          aria-activedescendant={isOpen && filteredOptions[highlightedIndex] ? `${menuId}-${highlightedIndex}` : undefined}
           onKeyDown={handleKeyDown}
           placeholder={placeholder}
           disabled={disabled}
@@ -193,8 +228,11 @@ export default function SearchableSelect({
           {(!disabled && (value || search)) && (
             <button 
               type="button"
+              aria-label="Clear selection"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={(e) => {
                 e.stopPropagation();
+                edited.current = false;
                 onChange('');
                 setSearch('');
               }}
@@ -207,20 +245,22 @@ export default function SearchableSelect({
         </div>
       </div>
 
-      <AnimatePresence>
-        {isOpen && !disabled && (
-          <motion.div
-            initial={{ opacity: 0, y: 4, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 4, scale: 0.98 }}
-            transition={{ duration: 0.15 }}
-            className="absolute left-0 right-0 z-50 mt-2 max-h-60 overflow-y-auto rounded-2xl bg-surface border border-outline-variant/50 shadow-2xl p-2 scrollbar-thin"
+      {isOpen && !disabled && createPortal(
+          <div
+            id={menuId}
+            ref={menuRef}
+            role="listbox"
+            style={position}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={(event) => event.stopPropagation()}
+            className="fixed z-[150] overflow-y-auto overscroll-contain rounded-2xl border border-outline-variant/50 bg-surface p-2 shadow-2xl scrollbar-thin"
           >
             {/* Show custom option pill if allowCustom is true and user typed non-matching text */}
             {allowCustom && search.trim() && !hasExactMatch && (
               <div 
                 className="flex items-center justify-between px-4 py-2.5 rounded-xl text-xs font-bold text-primary hover:bg-primary/10 cursor-pointer border border-dashed border-primary/30 mb-1.5 transition-all"
                 onClick={() => {
+                  edited.current = false;
                   onChange(search.trim());
                   setSearch(search.trim());
                   setIsOpen(false);
@@ -244,6 +284,9 @@ export default function SearchableSelect({
                 return (
                   <div
                     key={option.value}
+                    id={`${menuId}-${index}`}
+                    role="option"
+                    aria-selected={isSelected}
                     onClick={() => handleSelect(option)}
                     className={cn(
                       "flex items-center justify-between px-4 py-2.5 rounded-xl text-sm font-bold cursor-pointer transition-all",
@@ -257,9 +300,9 @@ export default function SearchableSelect({
                 );
               })
             )}
-          </motion.div>
-        )}
-      </AnimatePresence>
+          </div>,
+          document.body,
+      )}
     </div>
   );
 }

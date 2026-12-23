@@ -42,6 +42,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { getCollectionDocs, syncCollection, db, deleteCollectionDoc, setCollectionDoc } from '../lib/firebase';
 import { doc, deleteDoc } from 'firebase/firestore';
 import AdminBroadcastNoticeModal from '../components/AdminBroadcastNoticeModal';
+import PageFallback from '../components/PageFallback';
 
 const DEFAULT_SUPPLIERS: string[] = [];
 
@@ -865,11 +866,7 @@ export default function ProductInventory() {
   };
 
   if (loading) {
-    return (
-      <div className="min-h-[50vh] flex items-center justify-center">
-        <div className="w-8 h-8 rounded-full border-4 border-primary border-t-transparent animate-spin" />
-      </div>
-    );
+    return <PageFallback fullScreen={false} label="Loading products..." />;
   }
 
   return (

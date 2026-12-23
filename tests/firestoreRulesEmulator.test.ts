@@ -231,6 +231,19 @@ async function runEmulatorRulesTests() {
         })
       );
     });
+    await test("8. Credential documents stay private and revoked staff cannot read orders", async () => {
+      await testEnv.withSecurityRulesDisabled(async ctx => {
+        await ctx.firestore().doc("private_staff/versioned").set({sessionVersion:"new",disabled:false,status:"Active"});
+      });
+      const access = (version:string) => testEnv.authenticatedContext("versioned", {
+        role:"employee", staffVersion:version, admin:false, email_verified:false, email:"staff@example.test"
+      }).firestore();
+      await assertSucceeds(getDoc(doc(access("new"), "placed_orders", "TC-EMU-100")));
+      await assertFails(getDoc(doc(access("old"), "placed_orders", "TC-EMU-100")));
+      await assertFails(getDoc(doc(adminDb, "private_staff", "versioned")));
+      await assertFails(getDoc(doc(adminDb, "private_partners", "example")));
+      await assertFails(setDoc(doc(adminDb, "stakeholders", "example"), {type:"buyers", password:"synthetic"}));
+    });
   } finally {
     await testEnv.cleanup();
   }

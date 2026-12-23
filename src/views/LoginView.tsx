@@ -427,15 +427,12 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
       const cleanPhoneDigits = phone.replace(/\D/g, '');
       const defaultUsername = cleanPhoneDigits || name.toLowerCase().replace(/\s+/g, '_');
-      const safeBuyerPass = passVal.trim();
       const newStakeholder = {
         id: userUid,
         name: name,
         type: 'buyers',
         phone: phone,
         username: defaultUsername,
-        password: safeBuyerPass,
-        assignedPassword: safeBuyerPass,
         email: emailVal,
         gstin: gstinVal,
         address: 'APMC Yard, Yeshwanthpur, Bangalore, Karnataka - 560022',
@@ -469,8 +466,6 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
             name: existing.name || name,
             phone: existing.phone || phone,
             username: existing.username || defaultUsername,
-            password: safeBuyerPass || existing.password || '',
-            assignedPassword: safeBuyerPass || existing.assignedPassword || '',
             email: existing.email || emailVal,
             gstin: existing.gstin || gstinVal,
             lastLoginAt: new Date().toISOString()

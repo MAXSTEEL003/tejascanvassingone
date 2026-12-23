@@ -76,3 +76,6 @@ export function resolveFrontendFirebaseConfig(envOverride?: Record<string, any>)
 export const firebaseConfig: FirebaseAppletConfig = resolveFrontendFirebaseConfig();
 
 export default firebaseConfig;
+
+// In browser bundles process.env is absent. Use the already validated Vite project.
+export const isIsolatedFirebaseProject = firebaseConfig.projectId !== PRODUCTION_FIREBASE_PROJECT_ID;

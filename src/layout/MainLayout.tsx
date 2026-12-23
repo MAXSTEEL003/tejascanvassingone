@@ -11,6 +11,7 @@ import { getDeliveryLocations, saveDeliveryLocations, addDeliveryLocation, remov
 import { perfMark } from '../utils/perfMonitor';
 import { getBroadcastNotifications, getReadNotificationIds } from '../utils/storeNotifications';
 import PageFallback from '../components/PageFallback';
+import { useTheme } from '../hooks/useTheme';
 
 const CommandPalette = lazy(() => import('../components/CommandPalette'));
 const PwaInstallModal = lazy(() => import('../components/PwaInstallModal'));
@@ -20,36 +21,7 @@ function MerchantHeader({ onSearchClick }: { onSearchClick?: () => void }) {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const [isDark, setIsDark] = useState(() => {
-    const saved = localStorage.getItem('theme');
-    return saved ? saved === 'dark' : true;
-  });
-
-  useEffect(() => {
-    if (isDark) {
-      document.documentElement.classList.add('dark');
-      localStorage.setItem('theme', 'dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-      localStorage.setItem('theme', 'light');
-    }
-  }, [isDark]);
-
-  useEffect(() => {
-    const handleThemeSync = () => {
-      const saved = localStorage.getItem('theme');
-      setIsDark(saved ? saved === 'dark' : true);
-    };
-    window.addEventListener('theme-changed', handleThemeSync);
-    return () => window.removeEventListener('theme-changed', handleThemeSync);
-  }, []);
-
-  const toggleTheme = () => {
-    const nextDark = !isDark;
-    setIsDark(nextDark);
-    localStorage.setItem('theme', nextDark ? 'dark' : 'light');
-    window.dispatchEvent(new Event('theme-changed'));
-  };
+  const { isDark, toggleTheme } = useTheme();
 
   // Notifications State
   const [isNotifModalOpen, setIsNotifModalOpen] = useState(false);
@@ -384,7 +356,8 @@ function MerchantHeader({ onSearchClick }: { onSearchClick?: () => void }) {
               onClick={toggleTheme}
               className="w-8 h-8 rounded-xl bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 text-neutral-700 dark:text-slate-200 border border-neutral-200 dark:border-neutral-700 transition-all active:scale-95 cursor-pointer flex items-center justify-center"
               title={isDark ? "Switch to Light Mode" : "Switch to Dark Mode"}
-              aria-label="Toggle Theme"
+              aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+              aria-pressed={isDark}
             >
               {isDark ? (
                 <Sun className="w-4 h-4 text-amber-400" />
@@ -538,22 +511,7 @@ function EmployeeHeader() {
   const location = useLocation();
   const userName = localStorage.getItem('userName') || 'Logistics Operations Staff';
 
-  const [isDark, setIsDark] = useState(() => {
-    const saved = localStorage.getItem('theme');
-    return saved ? saved === 'dark' : true;
-  });
-
-  const toggleTheme = () => {
-    const nextDark = !isDark;
-    setIsDark(nextDark);
-    if (nextDark) {
-      document.documentElement.classList.add('dark');
-      localStorage.setItem('theme', 'dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-      localStorage.setItem('theme', 'light');
-    }
-  };
+  const { isDark, toggleTheme } = useTheme();
 
   const handleLogout = async () => {
     try {
@@ -639,7 +597,9 @@ function EmployeeHeader() {
             type="button"
             onClick={toggleTheme}
             className="w-8 h-8 rounded-xl bg-white dark:bg-neutral-800 text-neutral-700 dark:text-slate-200 border border-neutral-200 dark:border-neutral-700 flex items-center justify-center transition-all cursor-pointer active:scale-95"
-            title="Toggle Theme"
+            title={isDark ? "Switch to Light Mode" : "Switch to Dark Mode"}
+            aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+            aria-pressed={isDark}
           >
             {isDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-neutral-700" />}
           </button>
@@ -782,23 +742,17 @@ function MainLayoutContent({ onSearchClick }: { onSearchClick: () => void }) {
         <div className="w-full max-w-4xl min-h-dvh bg-[#FAFBFA] dark:bg-[#0A0A0A] relative flex flex-col">
           <EmployeeHeader />
           <main className="flex-1 w-full relative pb-20 p-3 sm:p-4">
-            <AnimatePresence mode="wait" initial={false}>
-              <motion.div
-                key={location.pathname}
-                initial={{ opacity: 0, scale: 0.99, y: 4 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 1.01, y: -4 }}
-                transition={{ 
-                  duration: 0.28, 
-                  ease: [0.22, 1, 0.36, 1] 
-                }}
-                className="w-full h-full"
-              >
-                <React.Suspense fallback={<PageFallback />}>
-                  <Outlet />
-                </React.Suspense>
-              </motion.div>
-            </AnimatePresence>
+            <motion.div
+              key={location.pathname}
+              initial={{ opacity: 0, y: 3 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              className="w-full h-full"
+            >
+              <React.Suspense fallback={<PageFallback fullScreen={false} label="Loading page..." />}>
+                <Outlet />
+              </React.Suspense>
+            </motion.div>
           </main>
           <EmployeeBottomBar />
         </div>
@@ -818,23 +772,17 @@ function MainLayoutContent({ onSearchClick }: { onSearchClick: () => void }) {
         <div className="w-full max-w-4xl min-h-dvh bg-[#FAFBFA] dark:bg-[#0A0A0A] relative flex flex-col">
           <MerchantHeader onSearchClick={onSearchClick} />
           <main className="flex-1 w-full relative pb-20">
-            <AnimatePresence mode="wait" initial={false}>
-              <motion.div
-                key={location.pathname}
-                initial={{ opacity: 0, scale: 0.99, y: 4 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 1.01, y: -4 }}
-                transition={{ 
-                  duration: 0.28, 
-                  ease: [0.22, 1, 0.36, 1] 
-                }}
-                className="w-full h-full"
-              >
-                <React.Suspense fallback={<PageFallback />}>
-                  <Outlet />
-                </React.Suspense>
-              </motion.div>
-            </AnimatePresence>
+            <motion.div
+              key={location.pathname}
+              initial={{ opacity: 0, y: 3 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              className="w-full h-full"
+            >
+              <React.Suspense fallback={<PageFallback fullScreen={false} label="Loading page..." />}>
+                <Outlet />
+              </React.Suspense>
+            </motion.div>
           </main>
           <MerchantBottomBar />
         </div>
@@ -887,23 +835,17 @@ function MainLayoutContent({ onSearchClick }: { onSearchClick: () => void }) {
           : "min-h-[calc(100vh-64px)]",
         isSidebarCollapsed ? "ml-0 md:ml-20" : "ml-0 md:ml-64"
       )}>
-        <AnimatePresence mode="wait" initial={false}>
-          <motion.div
-            key={location.pathname}
-            initial={{ opacity: 0, scale: 0.99, y: 4 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 1.01, y: -4 }}
-            transition={{ 
-              duration: 0.35, 
-              ease: [0.22, 1, 0.36, 1] 
-            }}
-            className={cn("w-full", location.pathname === '/arrival-entry' ? "h-full flex-1 flex flex-col min-h-0 overflow-hidden" : "h-full")}
-          >
-            <React.Suspense fallback={<PageFallback />}>
-              <Outlet />
-            </React.Suspense>
-          </motion.div>
-        </AnimatePresence>
+        <motion.div
+          key={location.pathname}
+          initial={{ opacity: 0, y: 3 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+          className={cn("w-full", location.pathname === '/arrival-entry' ? "h-full flex-1 flex flex-col min-h-0 overflow-hidden" : "h-full")}
+        >
+          <React.Suspense fallback={<PageFallback fullScreen={false} label="Loading page..." />}>
+            <Outlet />
+          </React.Suspense>
+        </motion.div>
       </main>
     </div>
   );
