@@ -45,7 +45,8 @@ import {
   PlusCircle,
   RotateCcw,
   Pencil,
-  History
+  History,
+  ArrowUpDown
 } from 'lucide-react';
 import { cn, formatINR, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds, addDeletedPlacedOrderIds, removeDeletedPlacedOrderId, addDeletedProcurementIds, resolveBuyerProfile as resolveActiveBuyerProfile } from '../lib/utils';
 import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, markLedgerEntriesAsArrived, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, removeArrivalEntryForSubOrder, db, runPlacedOrderTransaction, seedCollectionCache, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
@@ -66,7 +67,7 @@ import EmailTrackingModal, { getStatusBadgeConfig } from '../components/EmailTra
 import { dispatchPurchaseOrderEmail } from '../services/poEmailClient';
 import { dispatchOrderPlacedWhatsApp } from '../lib/whatsapp';
 import { retryDurableOrderNotifications } from '../services/durableNotificationClient';
-import { sortOrdersNewestPlacementFirst } from '../utils/orderChronology';
+import { sortOrdersByPlacement, sortOrdersNewestPlacementFirst, type OrderPlacementSortDirection } from '../utils/orderChronology';
 import type { CorrectionPlan } from '../services/placedOrderCorrectionService';
 
 const SupplierPortalSyncModal = lazy(() => import('../components/SupplierPortalSyncModal'));
@@ -407,11 +408,15 @@ function MerchantOrdersView({
   isLoading, 
   onRefresh,
   onLoadMore,
+  sortOrder,
+  onSortOrderChange,
 }: { 
   orders: any[], 
   isLoading: boolean, 
   onRefresh: () => void,
   onLoadMore?: () => void,
+  sortOrder: OrderPlacementSortDirection,
+  onSortOrderChange: (nextSort: OrderPlacementSortDirection) => void,
 }) {
   const [expandedOrderId, setExpandedOrderId] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'CONFIRMED' | 'DISPATCHED' | 'DELIVERED'>('ALL');
@@ -530,16 +535,28 @@ function MerchantOrdersView({
         ))}
       </div>
 
-      {/* Search Bar */}
-      <div className="relative">
-        <Search className="w-4 h-4 text-[#6B7280] absolute left-3.5 top-1/2 -translate-y-1/2" />
-        <input
-          type="text"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search by Order ID, rice variety..."
-          className="w-full pl-9 pr-4 py-2 bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-xl text-xs text-[#111827] dark:text-white outline-none focus:border-[#C22424] shadow-2xs"
-        />
+      {/* Search & Sort Bar */}
+      <div className="flex items-center gap-2">
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-[#6B7280] absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search by Order ID, rice variety..."
+            className="w-full pl-9 pr-4 py-2 bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-xl text-xs text-[#111827] dark:text-white outline-none focus:border-[#C22424] shadow-2xs"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={() => onSortOrderChange(sortOrder === 'newest' ? 'oldest' : 'newest')}
+          aria-label="Toggle order sort direction"
+          className="px-3 py-2 bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-xl text-xs font-bold text-[#111827] dark:text-neutral-200 hover:border-[#C22424] flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-2xs transition-colors"
+          title={sortOrder === 'newest' ? 'Showing Newest to Oldest' : 'Showing Oldest to Newest'}
+        >
+          <ArrowUpDown className="w-3.5 h-3.5 text-[#C22424]" />
+          <span>{sortOrder === 'newest' ? 'Newest First' : 'Oldest First'}</span>
+        </button>
       </div>
 
       {/* Orders List matching Screen 7 Cards */}
@@ -844,6 +861,8 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   const [isLoading, setIsLoading] = useState(false);
   const [supplierFilter, setSupplierFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'arrived' | 'in_transit'>('all');
+  const [sortOrder, setSortOrder] = useState<OrderPlacementSortDirection>('newest');
+  const sortOrderRef = React.useRef<OrderPlacementSortDirection>('newest');
   const [showAutoSentBanner, setShowAutoSentBanner] = useState(false);
 
   // Email Tracking states (Section 7, 10)
@@ -1481,13 +1500,13 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         return false;
       });
     }
-    return list;
-  }, [currentPlacedOrders, statusFilter, emailFilter, supplierFilter, trackingRecordMap]);
+    return sortOrdersByPlacement(list, sortOrder);
+  }, [currentPlacedOrders, statusFilter, emailFilter, supplierFilter, trackingRecordMap, sortOrder]);
 
   const [visibleCardCount, setVisibleCardCount] = useState(30);
   useEffect(() => {
     setVisibleCardCount(30);
-  }, [statusFilter, emailFilter, supplierFilter]);
+  }, [statusFilter, emailFilter, supplierFilter, sortOrder]);
 
   const displayedPlacedOrders = React.useMemo(
     () => filteredPlacedOrders.slice(0, visibleCardCount),
@@ -2082,7 +2101,12 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   const buyerSession = React.useRef('');
   const sessionKey = () => JSON.stringify([auth.currentUser?.uid, localStorage.getItem('userId')]);
 
-  const loadOrders = async (forceRefresh = false, after: string | null = null) => {
+  const loadOrders = async (
+    forceRefresh = false,
+    after: string | null = null,
+    sortOrderOverride?: OrderPlacementSortDirection
+  ) => {
+    const activeSort: OrderPlacementSortDirection = sortOrderOverride ?? sortOrderRef.current;
     const request = ++buyerRequest.current;
     const loadStartedAt = perfStart();
     perfMark('placed_orders:load_start');
@@ -2113,7 +2137,10 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         if (!after) setBuyerAfter(null);
         if (token) {
           try {
-            const url = '/api/buyer/my-orders?limit=50' + (after ? '&after=' + encodeURIComponent(after) : '');
+            const url =
+              '/api/buyer/my-orders?limit=50&sortOrder=' +
+              encodeURIComponent(activeSort) +
+              (after ? '&after=' + encodeURIComponent(after) : '');
             const res = await fetch(url, {
               headers: { Authorization: `Bearer ${token}` },
               cache: 'no-store',
@@ -2150,7 +2177,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         const filteredOwnProcs = (ownProcs || []).filter(
           (p: any) => p && uid && (String(p.buyerId || '') === uid || String(p.userId || '') === uid)
         );
-        if (stillCurrent()) setCurrentPlacedOrders(sortOrdersNewestPlacementFirst(filteredOwnProcs));
+        if (stillCurrent()) setCurrentPlacedOrders(sortOrdersByPlacement(filteredOwnProcs, activeSort));
         return;
       }
 
@@ -3566,6 +3593,13 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           isLoading={isLoading} 
           onRefresh={() => loadOrders(true)}
           onLoadMore={buyerAfter ? () => loadOrders(false, buyerAfter) : undefined}
+          sortOrder={sortOrder}
+          onSortOrderChange={(nextSort) => {
+            sortOrderRef.current = nextSort;
+            setSortOrder(nextSort);
+            setBuyerAfter(null);
+            loadOrders(true, null, nextSort);
+          }}
         />
         {renderToast()}
       </>
@@ -3707,7 +3741,24 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         </div>
 
         {/* Dropdown Selectors */}
-        <div className="flex flex-wrap sm:flex-nowrap items-center gap-3">
+        <div className="flex flex-wrap md:flex-nowrap items-center gap-3">
+          {/* Date Sort Order Dropdown */}
+          <div className="w-full sm:w-44">
+            <select
+              aria-label="Sort placed orders by date"
+              value={sortOrder}
+              onChange={(e) => {
+                const nextSort = e.target.value as OrderPlacementSortDirection;
+                sortOrderRef.current = nextSort;
+                setSortOrder(nextSort);
+              }}
+              className="w-full bg-surface-container text-on-surface text-xs font-bold px-3 py-2.5 rounded-xl border border-outline-variant focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer tracking-wider"
+            >
+              <option value="newest">Newest First</option>
+              <option value="oldest">Oldest First</option>
+            </select>
+          </div>
+
           {/* Status Dropdown Filter */}
           <div className="w-full sm:w-48">
             <select

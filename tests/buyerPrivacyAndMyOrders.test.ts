@@ -477,6 +477,67 @@ async function run() {
     } else {
       console.log("INFO: Set FIRESTORE_EMULATOR_HOST to execute Test #7 (real Firebase Emulator check).");
     }
+
+    await test("8. sortOrder=oldest|newest with nextAfter cursor handles complete history, ties, legacy dates, missing dates & privacy", () => {
+      const orders = [
+        { id: "PO-MISSING", buyerId: "BUY-A", buyer: "BUYER A", qty: 5, rate: 4000 },
+        { id: "PO-LEGACY", buyerId: "BUY-A", buyer: "BUYER A", date: "2026-02-01", qty: 10, rate: 4100 },
+        { id: "PO-TIE-B", buyerId: "BUY-A", buyer: "BUYER A", officialPlacedAt: "2026-05-10T10:00:00Z", qty: 15, rate: 4200 },
+        { id: "PO-TIE-A", buyerId: "BUY-A", buyer: "BUYER A", officialPlacedAt: "2026-05-10T10:00:00Z", qty: 20, rate: 4300 },
+        { id: "PO-NEW", buyerId: "BUY-A", buyer: "BUYER A", officialPlacedAt: "2026-12-20T10:00:00Z", qty: 25, rate: 4400 },
+        { id: "PO-OTHER", buyerId: "BUY-B", buyer: "BUYER B", officialPlacedAt: "2026-12-21T10:00:00Z", qty: 99, rate: 9999 },
+      ];
+
+      // Paginate oldest-first 2 items at a time using nextAfter
+      const oldestCollected: string[] = [];
+      let after: [number, string] | undefined = undefined;
+      for (let i = 0; i < 4; i++) {
+        const res = projectBuyerMyOrders({
+          caller: { uid: "BUY-A" },
+          placedOrders: [],
+          procurementRequests: orders,
+          limit: 2,
+          sortOrder: "oldest",
+          after,
+        });
+        assert.strictEqual(res.sortOrder, "oldest");
+        assert.strictEqual(res.totalCount, 5);
+        oldestCollected.push(...res.orders.map((o) => o.id));
+        if (!res.hasMore) break;
+        assert.ok(res.nextAfter, "nextAfter must be set when hasMore is true");
+        after = JSON.parse(res.nextAfter);
+      }
+      assert.deepStrictEqual(oldestCollected, ["PO-MISSING", "PO-LEGACY", "PO-TIE-A", "PO-TIE-B", "PO-NEW"]);
+
+      // Paginate newest-first 2 items at a time using nextAfter
+      const newestCollected: string[] = [];
+      after = undefined;
+      for (let i = 0; i < 4; i++) {
+        const res = projectBuyerMyOrders({
+          caller: { uid: "BUY-A" },
+          placedOrders: [],
+          procurementRequests: orders,
+          limit: 2,
+          sortOrder: "newest",
+          after,
+        });
+        assert.strictEqual(res.sortOrder, "newest");
+        newestCollected.push(...res.orders.map((o) => o.id));
+        if (!res.hasMore) break;
+        assert.ok(res.nextAfter);
+        after = JSON.parse(res.nextAfter);
+      }
+      assert.deepStrictEqual(newestCollected, ["PO-NEW", "PO-TIE-B", "PO-TIE-A", "PO-LEGACY", "PO-MISSING"]);
+    });
+
+    await test("9. PlacedOrders.tsx preserves remote nextAfter/race guards and exposes Newest/Oldest sorting", () => {
+      const placedSrc = fs.readFileSync(path.join(process.cwd(), "src", "views", "PlacedOrders.tsx"), "utf8");
+      assert.ok(placedSrc.includes("sortOrdersByPlacement(list, sortOrder)"));
+      assert.ok(placedSrc.includes("encodeURIComponent(activeSort)"));
+      assert.ok(placedSrc.includes("payload.nextAfter"));
+      assert.ok(placedSrc.includes("stillCurrent()"));
+      assert.ok(placedSrc.includes("sortOrderRef.current = nextSort"));
+    });
     } finally {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));

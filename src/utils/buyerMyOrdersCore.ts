@@ -7,8 +7,15 @@ import { getOrderPlacementSortKey } from "./orderChronology.js";
  * - Never trusts client-supplied buyer IDs or buyer names.
  * - Authorizes access strictly via verified immutable UIDs or Firebase-verified external emails.
  * - Strips sibling buyers' names, phone numbers, rates, quantities, destinations, and grouped PO batch totals.
- * - Enforces bounded pagination and deterministic newest-first ordering.
+ * - Enforces bounded pagination and deterministic placement-chronology ordering (`newest` or `oldest`).
  */
+
+export type OrderSortDirection = "newest" | "oldest";
+
+export function normalizeSortDirection(val: unknown): OrderSortDirection {
+  const s = String(val || "").trim().toLowerCase();
+  return s === "oldest" || s === "asc" ? "oldest" : "newest";
+}
 
 export interface VerifiedBuyerCaller {
   uid: string;
@@ -54,6 +61,7 @@ export interface BuyerMyOrdersProjectionResult {
   nextAfter: string | null;
   nextCursor: number | null;
   hasMore: boolean;
+  sortOrder: OrderSortDirection;
 }
 
 function normId(val: unknown): string {
@@ -137,10 +145,12 @@ export function projectBuyerMyOrders(params: {
   limit?: number;
   cursor?: number;
   after?: [number, string];
+  sortOrder?: OrderSortDirection;
 }): BuyerMyOrdersProjectionResult {
   const caller = params.caller;
   const limit = Math.min(Math.max(Math.floor(Number(params.limit) || 25), 1), 50);
   const offset = Math.max(Math.floor(Number(params.cursor) || 0), 0);
+  const sortOrder = normalizeSortDirection(params.sortOrder);
 
   const validPlaced = (params.placedOrders || []).filter((o) => !isExcludedOrderRecord(o));
   const validProc = (params.procurementRequests || []).filter((o) => !isExcludedOrderRecord(o));
@@ -370,8 +380,14 @@ export function projectBuyerMyOrders(params: {
   }
 
   const time = (row: BuyerProjectedOrder) => placement.get(row.id) ?? 0;
-  const compare = (row: BuyerProjectedOrder, ms: number, id: string) =>
-    ms - time(row) || (row.id === id ? 0 : row.id > id ? -1 : 1);
+  const dir = sortOrder === "oldest" ? 1 : -1;
+  // Compare row against boundary (ms, id) in the active sort direction without mutating source records.
+  const compare = (row: BuyerProjectedOrder, ms: number, id: string) => {
+    const dt = time(row) - ms;
+    if (dt !== 0) return dt * dir;
+    if (row.id === id) return 0;
+    return (row.id > id ? 1 : -1) * dir;
+  };
   projected.sort((a, b) => compare(a, time(b), b.id));
   // New clients resume by placement and ID even if rows above the boundary change.
   const after = params.after;
@@ -388,5 +404,6 @@ export function projectBuyerMyOrders(params: {
     nextAfter: nextCursor === null ? null : JSON.stringify([time(paged[paged.length - 1]), paged[paged.length - 1].id]),
     nextCursor,
     hasMore: nextCursor !== null,
+    sortOrder,
   };
 }

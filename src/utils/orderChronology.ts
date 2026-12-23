@@ -426,20 +426,34 @@ export function getOrderPlacementSortKey(order: any): number {
   return resolveOrderPlacementMeta(order).sortTimestampMs;
 }
 
+export type OrderPlacementSortDirection = 'newest' | 'oldest';
+
+/**
+ * Sorts Placed Orders permanently by original placement timestamp (`newest` or `oldest`),
+ * with deterministic tie-breaking by ID/PO number. Does not mutate the input array.
+ */
+export function sortOrdersByPlacement<T extends Record<string, any>>(
+  orders: readonly T[],
+  direction: OrderPlacementSortDirection = 'newest'
+): T[] {
+  if (!Array.isArray(orders)) return [];
+  const dir = direction === 'oldest' ? 1 : -1;
+  return [...orders].sort((a, b) => {
+    const timeA = getOrderPlacementSortKey(a);
+    const timeB = getOrderPlacementSortKey(b);
+    if (timeA !== timeB) return (timeA - timeB) * dir;
+    const idA = String(a?.id || a?.poNumber || a?.purchaseOrderNo || '').trim();
+    const idB = String(b?.id || b?.poNumber || b?.purchaseOrderNo || '').trim();
+    return idA.localeCompare(idB) * dir;
+  });
+}
+
 /**
  * Sorts Placed Orders permanently by original placement timestamp (newest first),
  * with deterministic tie-breaking by ID/PO number descending.
  */
 export function sortOrdersNewestPlacementFirst<T extends Record<string, any>>(orders: T[]): T[] {
-  if (!Array.isArray(orders)) return [];
-  return [...orders].sort((a, b) => {
-    const timeA = getOrderPlacementSortKey(a);
-    const timeB = getOrderPlacementSortKey(b);
-    if (timeA !== timeB) return timeB - timeA;
-    const idA = String(a?.id || a?.poNumber || a?.purchaseOrderNo || '').trim();
-    const idB = String(b?.id || b?.poNumber || b?.purchaseOrderNo || '').trim();
-    return idB.localeCompare(idA);
-  });
+  return sortOrdersByPlacement(orders, 'newest');
 }
 
 /**

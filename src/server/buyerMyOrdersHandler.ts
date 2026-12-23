@@ -3,7 +3,9 @@ import { getFirestore as getAdminFirestore, type Query } from "firebase-admin/fi
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
 import { getFirebaseAdminApp } from "../../api/firebaseTokenVerifier.js";
 import {
+  normalizeSortDirection,
   projectBuyerMyOrders,
+  type OrderSortDirection,
   type VerifiedBuyerCaller,
 } from "../utils/buyerMyOrdersCore.js";
 
@@ -352,6 +354,7 @@ export async function handleBuyerMyOrdersRequest(
 
   const limit = Math.min(Math.max(Math.floor(Number(req.query.limit) || 25), 1), 50);
   const cursor = Math.max(Math.floor(Number(req.query.cursor) || 0), 0);
+  const sortOrder: OrderSortDirection = normalizeSortDirection(req.query.sortOrder ?? req.query.sort);
   let after: [number, string] | undefined;
   if (req.query.after !== undefined) {
     try {
@@ -368,7 +371,7 @@ export async function handleBuyerMyOrdersRequest(
 
   try {
     const records = await fetchRecords(caller, 250);
-    const params = { caller, ...records, limit, cursor, after };
+    const params = { caller, ...records, limit, cursor, after, sortOrder };
     let projection = projectBuyerMyOrders(params);
     if (defaults && !deps.fetchBuyerScopedRecords) {
       const refs = new Set<string>();
