@@ -53,6 +53,13 @@ export interface BuyerProjectedOrder {
   createdAt: string;
 }
 
+export interface BuyerOrderPageEntry {
+  id: string;
+  placedMs: number;
+  collection: 'placed_orders' | 'procurement_requests' | 'orders';
+  docId: string;
+}
+
 export interface BuyerMyOrdersProjectionResult {
   orders: BuyerProjectedOrder[];
   totalCount: number;
@@ -146,6 +153,7 @@ export function projectBuyerMyOrders(params: {
   cursor?: number;
   after?: [number, string];
   sortOrder?: OrderSortDirection;
+  collectPageEntries?: (entries: BuyerOrderPageEntry[]) => void;
 }): BuyerMyOrdersProjectionResult {
   const caller = params.caller;
   const limit = Math.min(Math.max(Math.floor(Number(params.limit) || 25), 1), 50);
@@ -196,11 +204,16 @@ export function projectBuyerMyOrders(params: {
   const projected: BuyerProjectedOrder[] = [];
   // Keep original placement metadata server-side, before the privacy projection strips it.
   const placement = new Map<string, number>();
+  const sources = new Map<string, Pick<BuyerOrderPageEntry, 'collection' | 'docId'>>();
+  const rememberSource = (id: string, collection: BuyerOrderPageEntry['collection'], doc: any) => {
+    if (params.collectPageEntries) sources.set(id, { collection, docId: String(doc._buyerSourceDocId || doc.id) });
+  };
   const addedKeys = new Set<string>();
 
   const projectSubOrderEntry = (placed: any, sub: any): BuyerProjectedOrder => {
     const subId = String(sub.id || "").trim();
     placement.set(subId, getOrderPlacementSortKey(placed) || getOrderPlacementSortKey(sub));
+    rememberSource(subId, 'placed_orders', placed);
     const poNumber = String(placed.poNumber || placed.purchaseOrderNo || placed.id || "").trim();
     const subRef = String(sub.supplierSubOrderNo || sub.subOrderNo || sub.orderNo || subId).trim();
     const qty = Number(sub.qty || 0);
@@ -280,6 +293,7 @@ export function projectBuyerMyOrders(params: {
     const isApproved = isApprovedOrderStatus(proc.status);
 
     placement.set(String(proc.id), getOrderPlacementSortKey(proc));
+    rememberSource(String(proc.id), 'procurement_requests', proc);
     projected.push({
       id: String(proc.id),
       subOrderId: String(proc.id),
@@ -322,6 +336,7 @@ export function projectBuyerMyOrders(params: {
     const rate = Number(po.rate || 0);
     const total = Number(po.totalAmount) || Number(String(po.total || "").replace(/[^0-9.]/g, "")) || (qty * rate);
     placement.set(String(po.id), getOrderPlacementSortKey(po));
+    rememberSource(String(po.id), 'placed_orders', po);
     projected.push({
       id: String(po.id),
       poNumber: String(po.poNumber || po.purchaseOrderNo || po.id),
@@ -356,6 +371,7 @@ export function projectBuyerMyOrders(params: {
     const qty = Number(ord.qty || 0);
     const rate = Number(ord.rate || 0);
     placement.set(String(ord.id), getOrderPlacementSortKey(ord));
+    rememberSource(String(ord.id), 'orders', ord);
     projected.push({
       id: String(ord.id),
       buyerRequestNo: String(ord.id),
@@ -389,6 +405,13 @@ export function projectBuyerMyOrders(params: {
     return (row.id > id ? 1 : -1) * dir;
   };
   projected.sort((a, b) => compare(a, time(b), b.id));
+  if (params.collectPageEntries) {
+    params.collectPageEntries(projected.map(row => ({
+      ...sources.get(row.id)!,
+      id: row.id,
+      placedMs: time(row),
+    })));
+  }
   // New clients resume by placement and ID even if rows above the boundary change.
   const after = params.after;
   const start = after ? projected.findIndex(row => compare(row, ...after) > 0) : offset;

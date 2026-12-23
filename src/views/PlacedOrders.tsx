@@ -1,5 +1,7 @@
 import { fetchAdmin } from '../lib/auth';
 import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
+import { getPoEmailStatus, getPoWhatsAppStatus, recordPoDraftOpened } from '../utils/poNotificationStatus';
+import { buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
 import React, { useState, useEffect, useMemo, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
@@ -66,7 +68,7 @@ import {
 import { collection, onSnapshot, query, where } from 'firebase/firestore';
 import { verifyActionWithServer, getVerifiedUserRole, getValidAuthToken } from '../lib/auth';
 import { generateSupplierPOEmailHtml, generateSupplierPOA4PrintHtml, printPoDocument, resolveBuyerProfile, formatPoDate, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
-import EmailTrackingModal, { getStatusBadgeConfig } from '../components/EmailTrackingModal';
+import EmailTrackingModal from '../components/EmailTrackingModal';
 import { dispatchPurchaseOrderEmail } from '../services/poEmailClient';
 import { dispatchOrderPlacedWhatsApp } from '../lib/whatsapp';
 import { retryDurableOrderNotifications } from '../services/durableNotificationClient';
@@ -902,8 +904,9 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
               const updated = placed.map((p: any) => {
                 const trkRec = map[p.id];
                 if (trkRec) {
-                  const emailSent = Boolean(trkRec.status === 'Sent' || trkRec.gmailMessageId);
-                  const emailFailed = Boolean(trkRec.status === 'Failed');
+                  const trackedEmail = getPoEmailStatus({}, trkRec);
+                  const emailSent = ['Sent', 'Delivered', 'Acknowledged', 'Opened', 'Delivery unconfirmed'].includes(trackedEmail);
+                  const emailFailed = trackedEmail === 'Failed';
                   const waSent = Boolean(trkRec.whatsappSent || trkRec.whatsappMessageId || trkRec.whatsappStatus === 'Accepted' || trkRec.whatsappStatus === 'Delivered');
                   const waFailed = Boolean(trkRec.whatsappStatus === 'Failed');
                   const needsEmailUpdate = (emailSent && (!p.purchaseOrderSent || p.poEmailStatus !== 'Sent' || p.poEmailError)) || (emailFailed && p.poEmailStatus !== 'Failed');
@@ -913,7 +916,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                     return {
                       ...p,
                       purchaseOrderSent: emailSent ? true : (emailFailed ? false : p.purchaseOrderSent),
-                      purchaseOrderSentAt: trkRec.sentAt || p.purchaseOrderSentAt || (emailSent ? new Date().toISOString() : undefined),
+                      purchaseOrderSentAt: (emailSent ? trkRec.sentAt : undefined) || p.purchaseOrderSentAt,
                       poEmailStatus: emailSent ? 'Sent' : (emailFailed ? 'Failed' : p.poEmailStatus),
                       poEmailError: emailFailed ? (trkRec.error || p.poEmailError) : (emailSent ? null : p.poEmailError),
                       smtpMessageId: trkRec.gmailMessageId || p.smtpMessageId,
@@ -1108,6 +1111,37 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     }
   };
 
+  const handleConfirmPlacedBuyerNumber = async (order: any, sub: any) => {
+    const entered = window.prompt(`Enter the WhatsApp mobile number for ${sub.buyer}.`, getManualWhatsAppRecipient(sub));
+    if (entered === null) return;
+    const number = normalizeManualWhatsAppPhone(entered);
+    if (!number) {
+      setToastMessage('Enter a valid Indian mobile number.');
+      return;
+    }
+    const buyer = buyerRecipientKey(sub.buyer);
+    const key = getSubOrderStableKey(sub);
+    const contact = { phone: number.slice(2), whatsappRecipientBuyer: buyer };
+    try {
+      const saved = await runPlacedOrderTransaction(order.id, (current) => {
+        if (!current) return { shouldAbort: true };
+        const children = Array.isArray(current.originalOrders) && current.originalOrders.length ? current.originalOrders : null;
+        const previous = children ? children.find((item: any) => getSubOrderStableKey(item) === key) : current;
+        if (!previous || !isManualOrder(previous) || buyerRecipientKey(previous.buyer) !== buyer) return { shouldAbort: true };
+        const fields = children ? { originalOrders: children.map((item: any) => item === previous ? { ...item, ...contact } : item) } : contact;
+        return { updateFields: fields, result: fields };
+      });
+      if (!saved || saved.aborted || !saved.result) {
+        setToastMessage('The order changed. Refresh and confirm the current buyer number.');
+        return;
+      }
+      setCurrentPlacedOrders(prev => prev.map(item => item.id === order.id ? { ...item, ...saved.result } : item));
+      setToastMessage('Buyer WhatsApp number saved.');
+    } catch {
+      setToastMessage('Could not save the buyer number. Check the connection and try again.');
+    }
+  };
+
   const handleRetryWhatsApp = async (order: any, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     if (!order || !order.id) return;
@@ -1117,7 +1151,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     }
 
 
-    setRetryingOrderWhatsApp(order.id);
+    if (retryingOrderWhatsApp === order.id) return;
     try {
       const subs = order.originalOrders && Array.isArray(order.originalOrders) && order.originalOrders.length > 0
         ? order.originalOrders
@@ -1130,6 +1164,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         let targetPhone = '';
         if (rawPhone.length === 10) targetPhone = `91${rawPhone}`;
         else if (rawPhone.length === 12 && rawPhone.startsWith('91')) targetPhone = rawPhone;
+        if (isManualOrder(sub)) targetPhone = getManualWhatsAppRecipient(sub);
 
         const brand = (sub.brand || sub.product || order.brand || order.product || 'Rice').replace(/\(\d+.*$/, '').trim();
         const qty = String(parseFloat(sub.qty || order.qty || 0) || sub.qty || order.qty || '');
@@ -1148,7 +1183,18 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
           buyerRequestNo: sub.buyerRequestNo,
           orderNo: sub.orderNo,
         };
-      });
+      }).filter((request: { to: string }) => Boolean(request.to));
+
+      if (whatsappRetryPayloads.length === 0) {
+        setToastMessage(missingManualWhatsAppRecipient);
+        return;
+      }
+
+      const selectedManual = subs.filter(isManualOrder);
+      if (selectedManual.length && !window.confirm(
+        `Send WhatsApp to these recipients?\n\n${whatsappRetryPayloads.map((recipient: { buyerName: string; to: string }) => `${recipient.buyerName} · +${recipient.to}`).join('\n')}`
+      )) return;
+      setRetryingOrderWhatsApp(order.id);
 
       const durableRes = await retryDurableOrderNotifications({
         orderId: order.id,
@@ -1162,6 +1208,9 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       }
 
       const updatedSubsOutcomes = subs.map((sub: any) => {
+        if (isManualOrder(sub) && !getManualWhatsAppRecipient(sub)) {
+          return { stableKey: getSubOrderStableKey(sub), subId: sub.id || null, whatsappSent: false, whatsappStatus: 'Failed' as const, whatsappError: missingManualWhatsAppRecipient };
+        }
         const stableKey = getSubOrderStableKey(sub);
         const match = durableRes.whatsappResults.find(
           (w) =>
@@ -1441,13 +1490,13 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
 
     ordersInView.forEach(o => {
       const trk = trackingRecordMap[o.id];
-      const status = trk?.status || (o.purchaseOrderSent ? 'Sent' : isOfflinePlacedOrder(o) ? (o.poEmailStatus || 'Not Sent') : 'Queued');
+      const status = getPoEmailStatus(o, trk);
       const acked = Boolean(trk?.acknowledgedAt);
 
       if (status === 'Queued' || status === 'Sending') queued++;
       if (status === 'Sent' || status === 'Delivery unconfirmed') sentUnconfirmed++;
       if (status === 'Delivered') delivered++;
-      if (status === 'Bounced/Failed') bounced++;
+      if (status === 'Failed') bounced++;
       if (!acked && (status === 'Sent' || status === 'Delivery unconfirmed' || status === 'Opened')) awaitingAck++;
       if (status === 'Acknowledged' || acked) acknowledged++;
     });
@@ -1477,7 +1526,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     if (emailFilter !== 'all') {
       list = list.filter(o => {
         const trk = trackingRecordMap[o.id];
-        const status = trk?.status || (o.purchaseOrderSent ? 'Sent' : isOfflinePlacedOrder(o) ? (o.poEmailStatus || 'Not Sent') : 'Queued');
+        const status = getPoEmailStatus(o, trk);
         const acked = Boolean(trk?.acknowledgedAt);
 
         if (emailFilter === 'queued') {
@@ -1490,7 +1539,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
           return status === 'Delivered';
         }
         if (emailFilter === 'bounced') {
-          return status === 'Bounced/Failed';
+          return status === 'Failed';
         }
         if (emailFilter === 'awaiting_ack') {
           return !acked && (status === 'Sent' || status === 'Delivery unconfirmed' || status === 'Opened');
@@ -4000,124 +4049,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                        order.status === 'In Transit' ? <Truck className="w-8 h-8 text-primary" /> : <Package className="w-8 h-8 text-secondary" />}
                     </div>
 
-                    {/* Dispatch Notification Status Icons (Mail & WhatsApp) positioned directly under the icon */}
-                    {(() => {
-                      const trk = trackingRecordMap[order.id];
-
-                      // 1. MAIL NOTIFICATION STATUS:
-                      // Green: Gmail API confirms successful email submission.
-                      // Blue: Email dispatch is currently in progress.
-                      // Red: Email dispatch failed.
-                      // Grey: Email has not been attempted.
-                      const isEmailInProgress = retryingOrderEmail === order.id || order.poEmailStatus === 'Sending' || order.poEmailStatus === 'In Progress';
-                      const isEmailSent = !isEmailInProgress && Boolean(
-                        order.poEmailStatus === 'Sent' || 
-                        trk?.status === 'Sent' || 
-                        trk?.gmailMessageId || 
-                        (order.purchaseOrderSent && order.poEmailStatus !== 'Failed' && trk?.status !== 'Failed')
-                      );
-                      const isEmailFailed = !isEmailInProgress && !isEmailSent && Boolean(
-                        order.poEmailStatus === 'Failed' || 
-                        trk?.status === 'Failed'
-                      );
-                      const emailState: 'green' | 'blue' | 'red' | 'grey' = 
-                        isEmailInProgress ? 'blue' : 
-                        isEmailSent ? 'green' : 
-                        isEmailFailed ? 'red' : 'grey';
-
-                      const emailTooltip = 
-                        emailState === 'green' ? "Gmail API confirmed: Purchase order email submitted successfully" :
-                        emailState === 'blue' ? "PO email dispatch is currently in progress..." :
-                        emailState === 'red' ? (order.poEmailError || trk?.error ? `PO email failed: ${order.poEmailError || trk?.error}` : "PO email dispatch failed") :
-                        "PO email has not been attempted";
-
-                      // 2. WHATSAPP NOTIFICATION STATUS:
-                      // Green: Meta WhatsApp Cloud API successfully accepted the message.
-                      // Blue: WhatsApp dispatch is in progress.
-                      // Red: WhatsApp dispatch failed.
-                      // Grey: WhatsApp dispatch has not been attempted.
-                      // Important: "Accepted" means accepted by Meta Cloud API; "Delivered" requires confirmed delivery webhook.
-                      const isWaInProgress = retryingOrderWhatsApp === order.id || order.whatsappStatus === 'Sending' || order.whatsappStatus === 'In Progress';
-                      const isWaDelivered = Boolean(order.whatsappStatus === 'Delivered' || trk?.whatsappStatus === 'Delivered');
-                      const isWaAccepted = !isWaInProgress && Boolean(
-                        isWaDelivered || 
-                        order.whatsappStatus === 'Accepted' || 
-                        trk?.whatsappStatus === 'Accepted' || 
-                        (order.whatsappSent && order.whatsappStatus !== 'Failed' && trk?.whatsappStatus !== 'Failed')
-                      );
-                      const isWaFailed = !isWaInProgress && !isWaAccepted && Boolean(
-                        order.whatsappStatus === 'Failed' || 
-                        trk?.whatsappStatus === 'Failed' ||
-                        (order.originalOrders && order.originalOrders.some((s: any) => s.whatsappStatus === 'Failed'))
-                      );
-                      const waState: 'green' | 'blue' | 'red' | 'grey' = 
-                        isWaInProgress ? 'blue' : 
-                        isWaAccepted ? 'green' : 
-                        isWaFailed ? 'red' : 'grey';
-
-                      const waTooltip = 
-                        waState === 'green' ? (isWaDelivered ? "Meta WhatsApp: Delivery confirmed to customer device" : "Meta WhatsApp: Message accepted by Cloud API") :
-                        waState === 'blue' ? "WhatsApp dispatch is currently in progress..." :
-                        waState === 'red' ? (order.whatsappError || trk?.whatsappError ? `WhatsApp failed: ${order.whatsappError || trk?.whatsappError}` : "WhatsApp dispatch failed") :
-                        "WhatsApp dispatch has not been attempted";
-
-                      return (
-                        <div className="flex flex-row md:flex-col items-center gap-1.5 w-auto md:w-full">
-                          {/* MAIL STATUS INDICATOR */}
-                          <div 
-                            className={cn(
-                              "w-full inline-flex items-center justify-center gap-1 py-1 px-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider border transition-all select-none cursor-default",
-                              emailState === 'green' && "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30 shadow-2xs",
-                              emailState === 'blue' && "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30 shadow-2xs animate-pulse",
-                              emailState === 'red' && "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30 shadow-2xs",
-                              emailState === 'grey' && "bg-neutral-100 dark:bg-neutral-800/40 text-neutral-400 dark:text-neutral-500 border-neutral-200 dark:border-neutral-800 opacity-60"
-                            )}
-                            title={emailTooltip}
-                          >
-                            <Mail className={cn(
-                              "w-3 h-3 shrink-0",
-                              emailState === 'green' && "text-emerald-600 dark:text-emerald-400",
-                              emailState === 'blue' && "text-blue-600 dark:text-blue-400",
-                              emailState === 'red' && "text-red-600 dark:text-red-400",
-                              emailState === 'grey' && "text-neutral-400 dark:text-neutral-500"
-                            )} />
-                            <span>Mail</span>
-                            {emailState === 'green' && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />}
-                            {emailState === 'blue' && <Loader2 className="w-2.5 h-2.5 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />}
-                            {emailState === 'red' && <span className="w-1.5 h-1.5 rounded-full bg-red-500 shrink-0" />}
-                          </div>
-
-                          {/* WHATSAPP STATUS INDICATOR */}
-                          <div 
-                            className={cn(
-                              "w-full inline-flex items-center justify-center gap-1 py-1 px-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider border transition-all select-none cursor-default",
-                              waState === 'green' && "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30 shadow-2xs",
-                              waState === 'blue' && "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30 shadow-2xs animate-pulse",
-                              waState === 'red' && "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30 shadow-2xs",
-                              waState === 'grey' && "bg-neutral-100 dark:bg-neutral-800/40 text-neutral-400 dark:text-neutral-500 border-neutral-200 dark:border-neutral-800 opacity-60"
-                            )}
-                            title={waTooltip}
-                          >
-                            <svg 
-                              className={cn(
-                                "w-3 h-3 fill-current shrink-0",
-                                waState === 'green' && "text-emerald-600 dark:text-emerald-400",
-                                waState === 'blue' && "text-blue-600 dark:text-blue-400",
-                                waState === 'red' && "text-red-600 dark:text-red-400",
-                                waState === 'grey' && "text-neutral-400 dark:text-neutral-500"
-                              )} 
-                              viewBox="0 0 24 24"
-                            >
-                              <path d="M.057 24l1.687-6.163c-1.041-1.804-1.588-3.849-1.587-5.946.003-6.556 5.338-11.891 11.893-11.891 3.181.001 6.167 1.24 8.413 3.488 2.245 2.248 3.481 5.236 3.48 8.414-.003 6.557-5.338 11.892-11.893 11.892-1.99-.001-3.951-.5-5.688-1.448l-6.305 1.654zm6.597-3.807c1.676.995 3.276 1.591 5.392 1.592 5.448 0 9.886-4.434 9.889-9.885.002-5.462-4.415-9.89-9.881-9.892-5.452 0-9.887 4.434-9.889 9.884-.001 2.225.651 3.891 1.746 5.634l-.999 3.648 3.742-.981zm11.387-5.464c-.074-.124-.272-.198-.57-.347-.297-.149-1.758-.868-2.031-.967-.272-.099-.47-.149-.669.149-.198.297-.768.967-.941 1.165-.173.198-.347.223-.644.074-.297-.149-1.255-.462-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.297-.347.446-.521.151-.172.2-.296.3-.495.099-.198.05-.372-.025-.521-.075-.148-.669-1.611-.916-2.206-.242-.579-.487-.501-.669-.51l-.57-.01c-.198 0-.52.074-.792.372s-1.04 1.016-1.04 2.479 1.065 2.876 1.213 3.074c.149.198 2.095 3.2 5.076 4.487.709.306 1.263.489 1.694.626.712.226 1.36.194 1.872.118.571-.085 1.758-.719 2.006-1.413.248-.695.248-1.29.173-1.414z"/>
-                            </svg>
-                            <span className="truncate">WhatsApp</span>
-                            {waState === 'green' && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />}
-                            {waState === 'blue' && <Loader2 className="w-2.5 h-2.5 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />}
-                            {waState === 'red' && <span className="w-1.5 h-1.5 rounded-full bg-red-500 shrink-0" />}
-                          </div>
-                        </div>
-                      );
-                    })()}
                   </div>
 
                   <div className="flex-1 space-y-4 pr-12">
@@ -4137,36 +4068,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                               {order.supplierSubOrderNo}
                             </span>
                           )}
-                          {(() => {
-                            const trk = trackingRecordMap[order.id];
-                            const status = trk?.status || (isOfflinePlacedOrder(order)
-                              ? (order.poEmailStatus || 'Not Sent')
-                              : (order.purchaseOrderSent || order.poEmailStatus === 'Sent' ? 'Sent' : 'Queued'));
-                            const cfg = getStatusBadgeConfig(status);
-                            const supplierEmail = trk?.recipientEmail || order.sellerEmail || '';
-                            const isQueued = status === 'Queued' || status === 'Ready' || status === 'Pending';
-                            const remarksStr = order.remarks || (order.originalOrders && order.originalOrders[0]?.remarks) || 'Standard dispatch';
-                            const gmailComposeUrl = supplierEmail ? `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(supplierEmail)}&cc=nani@tejasc.in&su=${encodeURIComponent(`Tejas Canvassing: Purchase Order ${order.id} - ${order.supplier || 'Supplier'}`)}&body=${encodeURIComponent(`Official Purchase Order ${order.id}\nSupplier: ${order.supplier || 'Supplier'}\nTotal: ${order.total}\nRemarks: ${remarksStr}\n\nPlease confirm delivery.`)}` : '';
-
-                            return (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setSelectedOrderForTracking(order);
-                                }}
-                                className={cn(
-                                  "text-[10px] px-2.5 py-0.5 rounded-full font-black uppercase tracking-wider flex items-center gap-1.5 border transition-all cursor-pointer hover:opacity-90 shadow-2xs",
-                                  cfg.bg
-                                )}
-                                title="Click to view Email Delivery & Acknowledgement Tracking"
-                              >
-                                <Mail className="w-3 h-3" />
-                                <span>PO Email: {status}</span>
-                                {trk?.acknowledgedAt && <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />}
-                              </button>
-                            );
-                          })()}
                         </h3>
                         {(() => {
                           let qtyDisplay = String(order.items || '').trim();
@@ -4249,38 +4150,13 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                     {(() => {
                       const trk = trackingRecordMap[order.id];
 
-                      // 1. Supplier PO Email: Sent / Simulated / Failed / Pending
-                      const emailStatus: 'Sent' | 'Simulated' | 'Failed' | 'Pending' = (() => {
-                        if (order.poEmailStatus === 'Simulated' || order.poEmailDryRun) {
-                          return 'Simulated';
-                        }
-                        if (order.purchaseOrderSent || order.poEmailStatus === 'Sent' || trk?.status === 'Sent' || trk?.gmailMessageId) {
-                          return 'Sent';
-                        }
-                        if (order.poEmailStatus === 'Failed' || trk?.status === 'Failed') {
-                          return 'Failed';
-                        }
-                        return 'Pending';
-                      })();
-                      const emailError = order.poEmailError || trk?.error || '';
-
-                      // 2. Customer WhatsApp: Accepted / Delivered / Simulated / Failed / Pending
-                      // NOTE: We do NOT claim delivery solely because Meta accepted a message, nor treat Simulated dry-runs as sent.
-                      const waStatus: 'Accepted' | 'Delivered' | 'Simulated' | 'Failed' | 'Pending' = (() => {
-                        if (order.whatsappStatus === 'Simulated' || order.whatsappDryRun) {
-                          return 'Simulated';
-                        }
-                        if (order.whatsappStatus === 'Delivered' || trk?.whatsappStatus === 'Delivered') {
-                          return 'Delivered';
-                        }
-                        if (order.whatsappStatus === 'Accepted' || trk?.whatsappStatus === 'Accepted' || (order.whatsappSent && !order.whatsappStatus)) {
-                          return 'Accepted';
-                        }
-                        if (order.whatsappStatus === 'Failed' || trk?.whatsappStatus === 'Failed') {
-                          return 'Failed';
-                        }
-                        return 'Pending';
-                      })();
+                      const emailStatus = getPoEmailStatus(order, trk, retryingOrderEmail === order.id);
+                      const emailError = order.poEmailError || trk?.failureReason || trk?.error || '';
+                      const recipients = order.originalOrders?.length ? order.originalOrders : [order];
+                      const allMissingManualNumbers = recipients.every((item: any) => isManualOrder(item) && !getManualWhatsAppRecipient(item));
+                      const trackedWhatsAppStatus = getPoWhatsAppStatus(order, trk, retryingOrderWhatsApp === order.id);
+                      const waStatus = allMissingManualNumbers && ['Failed', 'Queued', 'Not attempted'].includes(trackedWhatsAppStatus)
+                        ? 'Unavailable' : trackedWhatsAppStatus;
                       const waError = order.whatsappError || trk?.whatsappError || '';
 
                       const activeEmailError = emailStatus === 'Failed' ? (emailError || 'PO email dispatch failed') : '';
@@ -4303,8 +4179,8 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                         return '';
                       })();
 
-                      const canRetryEmail = emailStatus !== 'Sent';
-                      const canRetryWhatsApp = waStatus !== 'Delivered' && waStatus !== 'Accepted';
+                      const canRetryEmail = ['Queued', 'Failed', 'Not attempted', 'Simulated'].includes(emailStatus);
+                      const canRetryWhatsApp = ['Queued', 'Failed', 'Not attempted', 'Simulated'].includes(waStatus);
 
                       return (
                         <div className="bg-surface-container-low/70 dark:bg-neutral-900/50 p-3.5 rounded-xl border border-outline-variant/30 space-y-2.5">
@@ -4356,6 +4232,10 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                 {waStatus === 'Failed' && <XCircle className="w-2.5 h-2.5 text-red-600 dark:text-red-400" />}
                               </span>
                             </div>
+
+                            {waStatus === 'Unavailable' && (
+                              <p className="text-xs text-secondary">{missingManualWhatsAppRecipient}</p>
+                            )}
 
                             {/* Retry Buttons */}
                             <div className="flex items-center gap-2">
@@ -4850,13 +4730,23 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                        const subBuyer = (sub.buyer || order.buyer || '').trim();
                                        const prof = subBuyer ? resolveBuyerProfile(subBuyer) : null;
                                        const rawPhone = (sub.phone || '').replace(/[^0-9]/g, '');
-                                       const cleanPhone = (rawPhone.length >= 10 && rawPhone !== '9845012345' && rawPhone !== '9845000000')
+                                       const manual = isManualOrder(sub);
+                                       const cleanPhone = manual ? getManualWhatsAppRecipient(sub) : (rawPhone.length >= 10 && rawPhone !== '9845012345' && rawPhone !== '9845000000')
                                          ? (rawPhone.length === 10 ? `91${rawPhone}` : rawPhone)
                                          : (prof?.phone ? (prof.phone.length === 10 ? `91${prof.phone}` : prof.phone) : '');
                                        const subItemBrand = (subBrand || 'Rice').replace(/\(\d+.*$/, '').trim();
                                        const waMsg = encodeURIComponent(
                                          `Hello ${subBuyer},\n\nOrder placed successfully.\n\nBrand: ${subItemBrand}\nQuantity: ${subQty.toFixed(2)} QTL\nRate: ₹${formatINR(subRate)}/QTL\n\nThank you,\nTejas Canvassing`
                                        );
+
+                                       if (manual && !cleanPhone) {
+                                         return (
+                                           <button type="button" onClick={() => handleConfirmPlacedBuyerNumber(order, sub)}
+                                             className="rounded-lg border border-outline-variant px-3 py-2 text-xs font-semibold text-on-surface">
+                                             Add WhatsApp number
+                                           </button>
+                                         );
+                                       }
 
                                        return (
                                          <div className="flex flex-col items-end gap-1 shrink-0">
@@ -4867,6 +4757,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                              rel="noopener noreferrer"
                                              onClick={(e) => {
                                                e.stopPropagation();
+                                               if (manual && cleanPhone && !window.confirm(`Open WhatsApp for ${subBuyer} at +${cleanPhone}?`)) e.preventDefault();
                                                if (!cleanPhone) {
                                                  e.preventDefault();
                                                  alert(`No valid phone number found for buyer "${subBuyer || 'Buyer'}".`);
@@ -5069,7 +4960,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-surface border border-outline-variant w-full max-w-5xl rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
+              className="bg-surface border border-outline-variant w-full max-w-5xl rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[calc(100dvh-2rem)]"
             >
               <div className="p-6 border-b border-outline-variant flex items-center justify-between shrink-0">
                 <div className="flex items-center gap-2.5">
@@ -5107,7 +4998,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                             value={poSender}
                             onChange={(e) => setPoSender(e.target.value)}
                             placeholder="nani@tejasc.in"
-                            className="w-full pl-10 pr-4 py-2.5 bg-surface border border-outline-variant rounded-xl text-xs font-bold outline-none focus:border-primary focus:ring-2 focus:ring-primary/10"
+                            className="w-full pl-10 pr-4 py-2.5 bg-surface text-on-surface border border-outline-variant rounded-xl text-xs font-bold outline-none focus:border-primary focus:ring-2 focus:ring-primary/10"
                           />
                         </div>
                       </div>
@@ -5134,7 +5025,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                             onChange={(e) => setPoRecipient(e.target.value)}
                             placeholder="e.g. saitejapbrm@gmail.com"
                             className={cn(
-                              "w-full pl-10 pr-4 py-2.5 bg-surface border rounded-xl text-xs font-bold outline-none focus:ring-2",
+                              "w-full pl-10 pr-4 py-2.5 bg-surface text-on-surface border rounded-xl text-xs font-bold outline-none focus:ring-2",
                               !isAuthenticSupplierEmail(poRecipient)
                                 ? "border-amber-500/60 focus:border-amber-500 focus:ring-amber-500/10"
                                 : "border-outline-variant focus:border-primary focus:ring-primary/10"
@@ -5157,7 +5048,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                         value={poSubject}
                         onChange={(e) => setPoSubject(e.target.value)}
                         placeholder="Subject"
-                        className="w-full px-4 py-2.5 bg-surface border border-outline-variant rounded-xl text-xs font-bold outline-none focus:border-primary focus:ring-2 focus:ring-primary/10"
+                        className="w-full px-4 py-2.5 bg-surface text-on-surface border border-outline-variant rounded-xl text-xs font-bold outline-none focus:border-primary focus:ring-2 focus:ring-primary/10"
                       />
                     </div>
 
@@ -5433,8 +5324,10 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                 )}
               </div>
 
-              <div className="p-6 bg-surface-container border-t border-outline-variant shrink-0 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="p-3 sm:p-6 bg-surface-container border-t border-outline-variant shrink-0 flex flex-col gap-3">
+                <details className="text-sm text-on-surface">
+                  <summary className="cursor-pointer font-semibold">Other ways to send</summary>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
                   {(() => {
                     const phoneVal = (poOrder?.phone || localStorage.getItem('userPhone') || '').replace(/[^0-9]/g, '');
                     const waDigits = phoneVal.length === 10 ? `91${phoneVal}` : phoneVal;
@@ -5458,12 +5351,13 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                         </a>
                         <a
                           href={gmailUrl}
+                          onClick={() => recordPoDraftOpened(poOrder.id)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="px-3.5 py-2.5 bg-rose-600/10 hover:bg-rose-600/20 text-rose-700 dark:text-rose-300 rounded-xl text-xs font-bold transition-all border border-rose-500/30 flex items-center gap-1.5 no-underline"
                         >
                           <Mail className="w-4 h-4 text-rose-600" />
-                          Open Gmail
+                          Open draft in Gmail
                         </a>
                         <a
                           href={mailtoUrl}
@@ -5475,10 +5369,11 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                       </>
                     );
                   })()}
-                </div>
+                  </div>
+                </details>
 
                 {!sendingSuccess ? (
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={handlePrintPO}
@@ -5496,33 +5391,21 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                     >
                       Cancel
                     </button>
-                    {poRecipient && (
-                      <a
-                        href={`https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(poRecipient)}&cc=nani@tejasc.in&su=${encodeURIComponent(poSubject)}&body=${encodeURIComponent(`Official Purchase Order ${poOrder.id}\nSupplier: ${poOrder.supplier || 'Supplier'}\nTotal: ${poOrder.total || ''}\nRemarks: ${poOrder.remarks || 'Standard dispatch'}\n\nPlease confirm delivery.`)}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md flex items-center gap-1.5 cursor-pointer no-underline"
-                        title="Open prefilled official PO draft in Gmail Web Compose"
-                      >
-                        <Mail className="w-4 h-4" />
-                        Open in Gmail
-                      </a>
-                    )}
                     <button
                       type="button"
                       onClick={handleSendPO}
-                      className="px-5 py-2.5 bg-primary hover:bg-primary/95 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md shadow-primary/15 flex items-center gap-2 cursor-pointer"
+                      className="order-first w-full justify-center sm:order-none sm:w-auto px-5 min-h-11 py-2.5 bg-primary hover:bg-primary/95 text-on-primary rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md shadow-primary/15 flex items-center gap-2 cursor-pointer"
                       disabled={isSendingPO || !poRecipient}
                     >
                       {isSendingPO ? (
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" />
-                          Dispatching (SMTP & Phone)...
+                          Sending PO email…
                         </>
                       ) : (
                         <>
                           <Send className="w-4 h-4" />
-                          Dispatch Official PO
+                          Send PO email
                         </>
                       )}
                     </button>

@@ -1,4 +1,5 @@
-import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
+import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy.js';
+import { buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient } from '../utils/manualOrderWhatsApp.js';
 import crypto from "crypto";
 import { FieldValue, getFirestore } from "firebase-admin/firestore";
 import {
@@ -1472,6 +1473,11 @@ export class NotificationReliabilityService {
 
     const runAllWhatsAppTasks = async () => {
       if (waRequestsFiltered.length === 0) return [];
+      const placedOrder = await this.adapter.runTransaction(tx => tx.getPlacedOrder(cleanOrderId));
+      const persistedSubs = Array.isArray(placedOrder?.originalOrders) && placedOrder.originalOrders.length
+        ? placedOrder.originalOrders
+        : placedOrder ? [placedOrder] : [];
+
 
       return this.runWithConcurrencyLimit(
         waRequestsFiltered,
@@ -1490,10 +1496,19 @@ export class NotificationReliabilityService {
           });
           const waJobId = buildWhatsAppJobId(cleanOrderId, subKey);
 
+          const persistedSub = persistedSubs.find((sub: any) =>
+            getSubOrderStableKey(sub) === subKey || (waReq.subOrderId && sub.id === waReq.subOrderId)
+          );
+          const submittedManual = isManualOrder({ id: waReq.subOrderId, buyerRequestNo: waReq.buyerRequestNo });
+          const manual = isManualOrder(persistedSub) || submittedManual;
+          const approvedNumber = manual && persistedSub ? getManualWhatsAppRecipient(persistedSub) : '';
           const phoneCheck = validateIndianMobileForWhatsApp(waReq.to);
-          if (!phoneCheck.valid || !phoneCheck.digits) {
-            const errCode = "INVALID_PHONE";
-            const errMsg = phoneCheck.error || "Invalid Indian WhatsApp phone number.";
+          const manualRecipientMismatch = manual && (!approvedNumber || approvedNumber !== phoneCheck.digits
+            || buyerRecipientKey(persistedSub?.buyer) !== buyerRecipientKey(waReq.buyerName));
+          if (manualRecipientMismatch || !phoneCheck.valid || !phoneCheck.digits) {
+            const errCode = manualRecipientMismatch ? "UNCONFIRMED_MANUAL_RECIPIENT" : "INVALID_PHONE";
+            const errMsg = manualRecipientMismatch ? missingManualWhatsAppRecipient : phoneCheck.error || "Invalid Indian WhatsApp phone number.";
+            const rejectedRecipient = manualRecipientMismatch ? "" : waReq.to;
             await this.commitWhatsAppSubOrderOutcome({
               orderId: cleanOrderId,
               poNumber,
@@ -1504,7 +1519,7 @@ export class NotificationReliabilityService {
               subOrderNo: waReq.subOrderNo,
               buyerRequestNo: waReq.buyerRequestNo,
               orderNo: waReq.orderNo,
-              recipient: waReq.to || "missing",
+              recipient: rejectedRecipient || "missing",
               recipientName: waReq.buyerName || "Buyer",
               status: "Failed",
               errorCode: errCode,
@@ -1513,13 +1528,13 @@ export class NotificationReliabilityService {
               uncertain: false,
               actor: input.actor,
               correlationId,
-              whatsappPayload: waReq,
+              whatsappPayload: { ...waReq, to: rejectedRecipient },
             });
             return {
               jobId: waJobId,
               subOrderId: waReq.subOrderId,
               supplierSubOrderNo: waReq.supplierSubOrderNo,
-              recipient: waReq.to || "",
+              recipient: rejectedRecipient || "",
               buyerName: waReq.buyerName,
               status: "Failed" as const,
               errorCode: errCode,
@@ -2349,6 +2364,7 @@ export class NotificationReliabilityService {
     options?: { limit?: number; concurrency?: number; maxWallTimeMs?: number }
   ): Promise<{
     scanned: number;
+    oldestScannedAgeSeconds: number;
     recovered: number;
     markedUncertain: number;
     skipped: number;
@@ -2446,6 +2462,10 @@ export class NotificationReliabilityService {
 
     return {
       scanned: candidates.length,
+      oldestScannedAgeSeconds: candidates.reduce((maxAge, job) => {
+        const created = Date.parse(job.createdAt);
+        return Number.isFinite(created) ? Math.max(maxAge, Math.floor((startedAt - created) / 1000)) : maxAge;
+      }, 0),
       recovered,
       markedUncertain,
       skipped,

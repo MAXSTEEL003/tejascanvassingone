@@ -1,5 +1,4 @@
 import { isIsolatedFirebaseProject } from '../lib/firebaseAppletConfig';
-import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
 import { fetchAdmin } from '../lib/auth';
 import React, { useState, useEffect } from 'react';
 import { 
@@ -23,6 +22,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
+import { getPoEmailStatus, recordPoDraftOpened, wasPoDraftOpened } from '../utils/poNotificationStatus';
 
 export type PoEmailStatus = 
   | 'Not Sent'
@@ -34,7 +34,10 @@ export type PoEmailStatus =
   | 'Bounced/Failed'
   | 'Delivery unconfirmed'
   | 'Acknowledged'
-  | 'Opened';
+  | 'Opened'
+  | 'Not attempted'
+  | 'Simulated'
+  | 'Failed';
 
 export interface PoEmailTimelineEvent {
   event: string;
@@ -124,6 +127,7 @@ export const getStatusBadgeConfig = (status: PoEmailStatus | string) => {
       };
     case 'Failed':
     case 'Bounced/Failed':
+    case 'Failed':
       return {
         label: 'Bounced / Failed',
         icon: AlertTriangle,
@@ -146,6 +150,18 @@ export const getStatusBadgeConfig = (status: PoEmailStatus | string) => {
         bg: 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/20',
         dot: 'bg-purple-500',
         desc: 'Open tracking is approximate and may be affected or blocked by email client privacy features (e.g. Apple Mail Privacy).'
+      };
+    case 'Simulated':
+      return {
+        label: 'Simulated', icon: Info,
+        bg: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
+        dot: 'bg-violet-500', desc: 'Delivery was simulated.',
+      };
+    case 'Not attempted':
+      return {
+        label: 'Not attempted', icon: Clock,
+        bg: 'bg-neutral-500/10 text-neutral-600 dark:text-neutral-300 border-neutral-500/20',
+        dot: 'bg-neutral-400', desc: 'There is no recorded send attempt.',
       };
     case 'Queued':
     default:
@@ -199,7 +215,7 @@ export default function EmailTrackingModal({
 
   if (!isOpen) return null;
 
-  const currentStatus: PoEmailStatus = record?.status || (order?.purchaseOrderSent ? 'Sent' : isOfflinePlacedOrder(order) ? (order.poEmailStatus || 'Not Sent') : 'Queued');
+  const currentStatus = getPoEmailStatus(order, record);
   const badgeConfig = getStatusBadgeConfig(currentStatus);
   const StatusIcon = badgeConfig.icon;
 
@@ -281,9 +297,9 @@ export default function EmailTrackingModal({
         {/* Content Body */}
         <div className="p-6 overflow-y-auto space-y-6 flex-1 text-xs">
           
-          {feedbackMessage && (
+          {(feedbackMessage || wasPoDraftOpened(orderId)) && (
             <div className="p-3 bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/50 rounded-xl text-blue-800 dark:text-blue-300 font-medium flex items-center justify-between">
-              <span>{feedbackMessage}</span>
+              <span>{feedbackMessage || 'Draft opened in Gmail during this session.'}</span>
               <button onClick={() => setFeedbackMessage(null)} className="text-xs font-bold underline ml-2">Dismiss</button>
             </div>
           )}
@@ -451,20 +467,24 @@ export default function EmailTrackingModal({
               <span>{checkingBounces ? "Checking Mailbox..." : "Check for Bounces"}</span>
             </button>
 
-            {recipientEmail && (
+            {gmailComposeUrl && (
               <a
                 href={gmailComposeUrl}
                 target="_blank"
                 rel="noreferrer"
+                onClick={() => {
+                  recordPoDraftOpened(orderId);
+                  setFeedbackMessage('Draft opened in Gmail. Sending requires a separate action in Gmail.');
+                }}
                 className="px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl font-bold text-xs transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm"
                 title={`Send PO email to ${recipientEmail} via Gmail Web`}
               >
                 <Send className="w-3.5 h-3.5" />
-                <span>Open Gmail draft</span>
+                <span>Open draft in Gmail</span>
               </a>
             )}
 
-            {(currentStatus === 'Queued' || currentStatus === 'Failed' || currentStatus === 'Bounced/Failed') && (
+            {(['Queued', 'Failed', 'Not attempted'].includes(currentStatus)) && (
               <button
                 type="button"
                 onClick={handleRetrySending}

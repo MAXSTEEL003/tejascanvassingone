@@ -11,6 +11,7 @@ import { ensureOrderHasPermanentSubOrderIds } from '../utils/poLedgerLinkage';
 import { doc, deleteDoc, collection, onSnapshot, query, where } from 'firebase/firestore';
 import ManualOrderForm from '../components/ManualOrderForm';
 import { isIsolatedFirebaseProject } from '../lib/firebaseAppletConfig';
+import { buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
 import {
   invalidateOperationalOrdersCache,
   generateRandomPoNumber,
@@ -605,6 +606,7 @@ export default function OrdersDashboard() {
     setMerchantHistoryLoading(false);
   };
 
+  const [manualOrderReceipt, setManualOrderReceipt] = useState<{ id: string; state: 'syncing' | 'synced' | 'local' } | null>(null);
   const [newOrder, setNewOrder] = useState({
     buyer: '',
     phone: '',
@@ -668,7 +670,7 @@ export default function OrdersDashboard() {
     return [];
   });
   const [availableSuppliers, setAvailableSuppliers] = useState<{ id: string; name: string }[]>(DEFAULT_SUPPLIERS);
-  const [availableBuyers, setAvailableBuyers] = useState<{ id: string; name: string }[]>(DEFAULT_BUYERS);
+  const [availableBuyers, setAvailableBuyers] = useState<{ id: string; name: string; phone?: string }[]>(DEFAULT_BUYERS);
   const [realtimeSyncNotice, setRealtimeSyncNotice] = useState<{ kind: 'auth' | 'blocked'; message: string } | null>(null);
 
   // Load registered stakeholders (Suppliers and Buyers) using SWR cache instead of forceFresh
@@ -687,7 +689,20 @@ export default function OrdersDashboard() {
         const cached = JSON.parse(localStorage.getItem('stakeholders_v2') || 'null');
         const regSuppliers = JSON.parse(localStorage.getItem('registered_suppliers') || '[]');
         const supMap = new Map<string, { id: string; name: string }>();
-        const buyMap = new Map<string, { id: string; name: string }>();
+        const buyMap = new Map<string, { id: string; name: string; phone?: string }>();
+        const registeredBuyerIds = new Map<string, string>();
+        const ambiguousBuyerNames = new Set<string>();
+        const addRegisteredBuyer = (buyer: { id?: string; name: string; phone?: string }) => {
+          const name = buyer.name.trim();
+          const key = name.toUpperCase();
+          if (!key) return;
+          const id = String(buyer.id || '').trim();
+          const previousId = registeredBuyerIds.get(key);
+          if (previousId !== undefined && previousId !== id) ambiguousBuyerNames.add(key);
+          registeredBuyerIds.set(key, id);
+          buyMap.set(key, { id: id || `BUY-${key}`, name,
+            phone: ambiguousBuyerNames.has(key) ? '' : normalizeManualWhatsAppPhone(buyer.phone) });
+        };
 
         // 1. Hydrate immediately from cached local stakeholders + registered suppliers + directory
         if (cached) {
@@ -698,7 +713,7 @@ export default function OrdersDashboard() {
           });
           (cached.buyers || []).forEach((b: any) => {
             if (b && b.name && !deletedSet.has(String(b.id || '').toLowerCase())) {
-              buyMap.set(b.name.trim().toUpperCase(), { id: b.id || `BUY-${Date.now()}`, name: b.name.trim() });
+              addRegisteredBuyer(b);
             }
           });
         }
@@ -743,7 +758,7 @@ export default function OrdersDashboard() {
           if (type === 'suppliers') {
             supMap.set(d.name.trim().toUpperCase(), { id: d.id || `SUP-${Date.now()}`, name: d.name.trim() });
           } else if (type === 'buyers') {
-            buyMap.set(d.name.trim().toUpperCase(), { id: d.id || `BUY-${d.id || d.name}`, name: d.name.trim() });
+            addRegisteredBuyer(d);
           }
         });
 
@@ -1910,6 +1925,21 @@ export default function OrdersDashboard() {
     return { totalSelectedQty: qty, totalSelectedAmt: amt };
   }, [filteredOrders, selectedOrders]);
 
+  const handleManualBuyerNumber = (order: any) => {
+    const entered = window.prompt(`Enter the WhatsApp mobile number for ${order.buyer}.`, getManualWhatsAppRecipient(order) ? `+${getManualWhatsAppRecipient(order)}` : '');
+    if (entered === null) return;
+    const phone = normalizeManualWhatsAppPhone(entered);
+    if (!phone) {
+      alert('Enter a valid Indian mobile number.');
+      return;
+    }
+    const contact = { phone: phone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(order.buyer) };
+    setCurrentOrders(prev => prev.map(item => item.id === order.id ? { ...item, ...contact } : item));
+    const saved = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
+    localStorage.setItem('procurement_requests', JSON.stringify(saved.map((item: any) => item.id === order.id ? { ...item, ...contact } : item)));
+    setCollectionDoc('procurement_requests', order.id, contact).catch(() => {});
+  };
+
   const handleGroupAndPlace = async () => {
     const selectedNormSet = new Set(selectedOrders.map(s => String(s).trim().toLowerCase().replace(/^#/, '')));
     const selected = currentOrders.filter(o => {
@@ -1917,6 +1947,14 @@ export default function OrdersDashboard() {
       return selectedNormSet.has(normId);
     });
     if (selected.length === 0) return;
+
+    const manualRecipients = selected.filter(isManualOrder).flatMap(order => {
+      const phone = getManualWhatsAppRecipient(order);
+      return phone ? [`${order.buyer} · +${phone}`] : [];
+    });
+    if (manualRecipients.length > 0 && !window.confirm(
+      `Place the order and send WhatsApp to these buyers?\n\n${Array.from(new Set(manualRecipients)).join('\n')}`
+    )) return;
 
     // Create the grouped order summary with confidential random Grouped PO reference e.g. TC-K8M492
     const batchId = generateRandomPoNumber();
@@ -1969,6 +2007,9 @@ export default function OrdersDashboard() {
     const buyerProfiles = uniqueBuyers.map(b => {
       const prof = resolveBuyerProfile(b);
       const matchedOrder = selected.find(s => (s.buyer || '').trim().toLowerCase() === b.trim().toLowerCase());
+      if (matchedOrder && isManualOrder(matchedOrder)) {
+        return { name: b, email: prof.email || '', phone: getManualWhatsAppRecipient(matchedOrder) };
+      }
       const orderPhone = (matchedOrder?.phone || '').replace(/[^0-9]/g, '');
       const rawFinalPhone = (orderPhone && orderPhone.length >= 10 && !orderPhone.startsWith('000') && orderPhone !== '9845012345' && orderPhone !== '9845000000')
         ? orderPhone
@@ -2160,6 +2201,8 @@ export default function OrdersDashboard() {
       const itemQty = String(parseFloat(String(subOrder.qty || '')) || subOrder.qty || '');
       const itemRate = String(parseFloat(String(subOrder.rate || '')) || subOrder.rate || '');
 
+      if (isManualOrder(subOrder)) targetPhone = getManualWhatsAppRecipient(subOrder);
+
       return {
         to: targetPhone,
         buyerName: subBuyer,
@@ -2173,7 +2216,7 @@ export default function OrdersDashboard() {
         buyerRequestNo: subOrder.buyerRequestNo,
         orderNo: subOrder.orderNo,
       };
-    });
+    }).filter((request: { to: string }) => Boolean(request.to));
 
     if (!isIsolatedFirebaseProject && adminTargetPhone && enrichedSelected.length > 0) {
       const lead = enrichedSelected[0];
@@ -2218,6 +2261,9 @@ export default function OrdersDashboard() {
       const emailMessageId = emailOutcome?.messageId || undefined;
 
       const updatedSubOrders = enrichedSelected.map((sub: any) => {
+        if (isManualOrder(sub) && !getManualWhatsAppRecipient(sub)) {
+          return { ...sub, whatsappStatus: 'Failed', whatsappSent: false, whatsappError: missingManualWhatsAppRecipient };
+        }
         const subKey = getSubOrderStableKey(sub);
         const waMatch = durableRes.whatsappResults.find(
           (w) =>
@@ -2342,10 +2388,9 @@ export default function OrdersDashboard() {
   };
 
   const handleCreateOrder = () => {
-    if (!newOrder.buyer?.trim() || !newOrder.qty || !newOrder.rate || !newOrder.product?.trim()) {
-      alert("Please enter Buyer, Product Variety, Volume (Qty), and Rate to create an order.");
-      return;
-    }
+    if (!newOrder.buyer.trim() || !newOrder.product.trim()
+      || !Number.isFinite(Number(newOrder.qty)) || Number(newOrder.qty) <= 0
+      || !Number.isFinite(Number(newOrder.rate)) || Number(newOrder.rate) <= 0) return;
 
     const saved = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
 
@@ -2370,9 +2415,7 @@ export default function OrdersDashboard() {
 
     const supplierVal = newOrder.supplier ? sanitizeSupplierName(newOrder.supplier, 'DIRECT MILL') : 'DIRECT MILL';
 
-    const buyerProfile = resolveBuyerProfile(newOrder.buyer.trim());
-    const rawBuyerPhone = ((newOrder as any).phone || buyerProfile?.phone || localStorage.getItem('userPhone') || '9945351166').replace(/[^0-9]/g, '');
-    const cleanBuyerPhone = rawBuyerPhone.length >= 10 ? rawBuyerPhone.slice(-10) : '9945351166';
+    const buyerPhone = normalizeManualWhatsAppPhone(newOrder.phone);
 
     const loadingDaysNum = parseInt(String(newOrder.loadingDays), 10);
     const orderToAdd = normalizeOrder({
@@ -2394,7 +2437,7 @@ export default function OrdersDashboard() {
       urgency: newOrder.urgency || 'Standard',
       status: 'Pending Approval',
       color: newOrder.urgency === 'Critical' ? 'red' : newOrder.urgency === 'High' ? 'orange' : 'zinc',
-      phone: cleanBuyerPhone || undefined,
+      ...(buyerPhone ? { phone: buyerPhone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(newOrder.buyer) } : {}),
       loadingDays: isNaN(loadingDaysNum) ? 0 : loadingDaysNum,
       unloadingPoint: (newOrder.unloadingPoint || 'shop').trim(),
       remarks: (newOrder.remarks || '').trim()
@@ -2412,8 +2455,11 @@ export default function OrdersDashboard() {
     setFilterOrderType('all');
     setSearchQuery('');
 
-    setCollectionDoc('procurement_requests', orderId, orderToAdd).catch(err => {
-      console.warn('Firestore sync notice for manual order (saved locally):', err?.message || err);
+    setManualOrderReceipt({ id: orderId, state: 'syncing' });
+    setCollectionDoc('procurement_requests', orderId, orderToAdd).then(synced => {
+      setManualOrderReceipt(current => current?.id === orderId ? { id: orderId, state: synced ? 'synced' : 'local' } : current);
+    }).catch(() => {
+      setManualOrderReceipt(current => current?.id === orderId ? { id: orderId, state: 'local' } : current);
     });
 
     window.dispatchEvent(new Event('storage'));
@@ -2649,6 +2695,7 @@ export default function OrdersDashboard() {
                                       const target = clean.length === 10 ? `91${clean}` : clean;
                                       const msg = `Hello ${ord.buyer},\n\nOrder placed successfully.\n\nBrand: ${ord.product}\nQuantity: ${ord.qty} QTL\nRate: ₹${ord.rate}/QTL\nPO Ref: ${ord.poId}${ord.subOrderNo ? ` (${ord.subOrderNo})` : ''}\n\nThank you,\nTejas Canvassing`;
                                       if (target) {
+                                        if (ord.isManual && !window.confirm(`Open WhatsApp for ${ord.buyer} at +${target}?`)) return;
                                         window.open(`https://wa.me/${target}?text=${encodeURIComponent(msg)}`, '_blank');
                                       } else {
                                         navigator.clipboard?.writeText(msg);
@@ -2656,7 +2703,8 @@ export default function OrdersDashboard() {
                                       }
                                     }}
                                     className="p-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 transition-all cursor-pointer"
-                                    title="Send WhatsApp confirmation to buyer"
+                                    disabled={ord.isManual && !ord.phone}
+                                    title={ord.isManual && !ord.phone ? missingManualWhatsAppRecipient : 'Send WhatsApp confirmation to buyer'}
                                   >
                                     <MessageSquare className="w-4 h-4" />
                                   </button>
@@ -2746,6 +2794,12 @@ export default function OrdersDashboard() {
         </div>
       </div>
 
+      {manualOrderReceipt && (
+        <p role="status" className="rounded-xl border border-outline-variant bg-surface p-3 text-sm text-on-surface">
+          {manualOrderReceipt.id} · {manualOrderReceipt.state === 'synced' ? 'Saved and synced'
+            : manualOrderReceipt.state === 'syncing' ? 'Saved on this device. Syncing…' : 'Saved on this device. Sync incomplete.'}
+        </p>
+      )}
       {realtimeSyncNotice && (
         <div
           className={cn(
@@ -3582,13 +3636,21 @@ export default function OrdersDashboard() {
                                     Merchant History
                                   </button>
 
+                                  {isManualOrder(order) && (
+                                    <button type="button" onClick={() => handleManualBuyerNumber(order)}
+                                      className="rounded-xl border border-outline-variant px-3 py-2 text-xs font-semibold text-on-surface">
+                                      {getManualWhatsAppRecipient(order) ? 'Edit WhatsApp number' : 'Add WhatsApp number'}
+                                    </button>
+                                  )}
+                                  {(!isManualOrder(order) || getManualWhatsAppRecipient(order)) ? (
                                   <button
                                     type="button"
                                     onClick={() => {
                                       const buyerProf = resolveBuyerProfile(order.buyer);
                                       const phone = buyerProf?.phone || localStorage.getItem('userPhone') || '9945351166';
                                       const cleanPhone = phone.replace(/[^0-9]/g, '');
-                                      const finalPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+                                      const finalPhone = isManualOrder(order) ? getManualWhatsAppRecipient(order) : (cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone);
+                                      if (!finalPhone || (isManualOrder(order) && !window.confirm(`Open WhatsApp for ${order.buyer} at +${finalPhone}?`))) return;
                                       const brand = ((order as any).product || 'keshar kali').replace(/\(\d+.*$/, '').trim();
                                       const qty = order.qty || 40;
                                       const rate = order.rate || 10000;
@@ -3602,6 +3664,7 @@ export default function OrdersDashboard() {
                                     <MessageSquare className="w-3.5 h-3.5" />
                                     WhatsApp Buyer
                                   </button>
+                                  ) : <span className="text-xs text-secondary">{missingManualWhatsAppRecipient}</span>}
 
                                   <button
                                     type="button"
@@ -4124,6 +4187,7 @@ export default function OrdersDashboard() {
           newOrder={newOrder}
           setNewOrder={setNewOrder}
           availableBuyers={availableBuyers}
+          buyerPhone={(name) => availableBuyers.find(buyer => buyerRecipientKey(buyer.name) === buyerRecipientKey(name))?.phone || ''}
           availableSuppliers={availableSuppliers}
           availableBrands={availableBrands}
           inventoryProducts={inventoryProducts}

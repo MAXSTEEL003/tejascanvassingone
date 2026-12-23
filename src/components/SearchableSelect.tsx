@@ -17,6 +17,7 @@ interface SearchableSelectProps {
   disabled?: boolean;
   allowCustom?: boolean;
   commitOnSelection?: boolean;
+  inputProps?: Pick<React.InputHTMLAttributes<HTMLInputElement>, "id" | "aria-required" | "aria-invalid" | "aria-describedby">;
 }
 
 export default function SearchableSelect({
@@ -27,7 +28,8 @@ export default function SearchableSelect({
   className,
   disabled,
   allowCustom = false,
-  commitOnSelection = false
+  commitOnSelection = false,
+  inputProps
 }: SearchableSelectProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -187,6 +189,7 @@ export default function SearchableSelect({
         )}
       >
         <input
+          {...inputProps}
           ref={inputRef}
           type="text"
           value={isOpen ? search : selectedLabel}
@@ -213,7 +216,7 @@ export default function SearchableSelect({
             setIsOpen(false);
           }}
           role="combobox"
-          aria-label={placeholder}
+          aria-label={inputProps?.id ? undefined : placeholder}
           aria-expanded={isOpen}
           aria-controls={isOpen ? menuId : undefined}
           aria-autocomplete="list"
@@ -301,7 +304,7 @@ export default function SearchableSelect({
               })
             )}
           </div>,
-          document.body,
+          containerRef.current?.closest('dialog') || document.body,
       )}
     </div>
   );

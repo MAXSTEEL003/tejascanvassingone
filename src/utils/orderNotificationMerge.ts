@@ -1,3 +1,4 @@
+import { isManualOrder } from './manualOrderWhatsApp.js';
 /**
  * Order Notification Concurrency & Sub-Order Merging Utilities
  * 
@@ -273,7 +274,7 @@ export function mergeSubOrderNotificationOutcomes(
 
     return {
       ...latestSub,
-      phone: match.phone || latestSub.phone,
+      phone: isManualOrder(latestSub) ? latestSub.phone : match.phone || latestSub.phone,
       whatsappSent: isSubAlreadySuccessful ? true : match.whatsappSent,
       whatsappStatus: nextSubStatus,
       whatsappError: isSubAlreadySuccessful ? null : (match.whatsappError || null),

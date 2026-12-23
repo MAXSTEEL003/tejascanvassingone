@@ -962,21 +962,21 @@ export async function getCollectionDocs(collectionName: string, forceFresh = fal
 }
 
 // Helper: Set/Write a specific document by ID with strict role isolation
-export async function setCollectionDoc(collectionName: string, docId: string, data: any): Promise<void> {
+export async function setCollectionDoc(collectionName: string, docId: string, data: any): Promise<boolean> {
   const callerRole = getCurrentCallerRole();
 
   if (callerRole === 'merchant') {
     const forbiddenForMerchant = ['ledgers', 'patti', 'pending_loadings', 'arrival_entries', 'product_inventory', 'users'];
     if (forbiddenForMerchant.includes(collectionName)) {
       console.warn(`[Security Guard] Blocked unauthorized merchant write to collection: ${collectionName}`);
-      return;
+      return false;
     }
     if (collectionName === 'stakeholders') {
       const myUid = auth.currentUser?.uid || localStorage.getItem('userId');
       const cleanId = String(docId).replace(/^#/, '');
       if (myUid && cleanId !== myUid) {
         console.warn(`[Security Guard] Merchant blocked from writing to foreign stakeholder document: ${docId}`);
-        return;
+        return false;
       }
     }
   }
@@ -985,14 +985,14 @@ export async function setCollectionDoc(collectionName: string, docId: string, da
     const forbiddenForEmployee = ['ledgers', 'patti', 'users'];
     if (forbiddenForEmployee.includes(collectionName)) {
       console.warn(`[Security Guard] Blocked unauthorized staff write to collection: ${collectionName}`);
-      return;
+      return false;
     }
   }
 
   try {
     const fbAuth = await waitForAuthenticatedFirebaseUser();
     if (!PUBLIC_READ_COLLECTIONS.has(collectionName) && !fbAuth.authenticated) {
-      return null;
+      return false;
     }
     const rawId = String(docId).trim().replace(/^#/, '');
     const cleanData = JSON.parse(JSON.stringify(safeDocument(collectionName, data)));
@@ -1006,6 +1006,7 @@ export async function setCollectionDoc(collectionName: string, docId: string, da
     // Clean up any legacy duplicate '#rawId' document in Firestore
     deleteDoc(doc(db, collectionName, `#${rawId}`)).catch(() => {});
     invalidateCollectionCache(collectionName);
+    return true;
   } catch (error) {
     console.warn(`Firestore setDoc warning for ${collectionName}/${docId}:`, error);
     throw error;

@@ -1,3 +1,4 @@
+import { normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
 import { summarizeOfflineMessages } from '../utils/offlineWhatsApp';
 import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Loader2, Mail, MessageCircle, Plus, Send, Trash2 } from 'lucide-react';
@@ -293,7 +294,7 @@ export default function OfflineOrderComposer({ supplierOptions, initialOrder, on
           orderType: 'offline',
           isOfflineOrder: true,
           buyer,
-          phone: draft.phone.replace(/[^0-9]/g, '').slice(-10),
+          phone: normalizeManualWhatsAppPhone(draft.phone).slice(2),
           supplier: cleanSupplier,
           supplierCode: code,
           product,
@@ -451,12 +452,13 @@ export default function OfflineOrderComposer({ supplierOptions, initialOrder, on
       setNotice('All buyers have already been contacted. Use an individual resend if needed.');
       return;
     }
-    const recipients = candidates.filter((item: any) => item.phone && item.phone.replace(/\D/g, '').length === 10);
+    const recipients = candidates.filter((item: any) => normalizeManualWhatsAppPhone(item.phone));
     if (recipients.length === 0) {
       setError('Add a 10-digit buyer phone number to at least one sub-order before sending WhatsApp.');
       return;
     }
-    if (!window.confirm(`Send WhatsApp order updates to ${recipients.length} buyer${recipients.length === 1 ? '' : 's'}?`)) return;
+    const contacts = recipients.map((item: any) => `${item.buyer} · +${normalizeManualWhatsAppPhone(item.phone)}`);
+    if (!window.confirm(`Send WhatsApp order updates to these buyers?\n\n${contacts.join('\n')}`)) return;
 
     setSending('whatsapp');
     setError('');
@@ -467,7 +469,7 @@ export default function OfflineOrderComposer({ supplierOptions, initialOrder, on
       let simulatedCount = 0;
       for (const recipient of recipients) {
         const result = await dispatchOrderPlacedWhatsApp({
-          to: recipient.phone,
+          to: normalizeManualWhatsAppPhone(recipient.phone),
           subOrderId: recipient.id,
           previousMessageId: recipient.whatsappMessageId,
           manualOfflineSend: true,
@@ -565,7 +567,7 @@ export default function OfflineOrderComposer({ supplierOptions, initialOrder, on
                   <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-surface-container-low px-2.5 py-2 text-[11px]">
                     <span className="min-w-0 truncate font-bold">{item.buyer}</span>
                     <span>{item.whatsappStatus || 'Not Sent'}</span>
-                    <button type="button" disabled={sending !== null} className="font-bold text-emerald-700 dark:text-emerald-300" onClick={() => sendBuyerWhatsApp(item.id)}>
+                    <button type="button" disabled={sending !== null || !normalizeManualWhatsAppPhone(item.phone)} className="font-bold text-emerald-700 dark:text-emerald-300 disabled:opacity-50" onClick={() => sendBuyerWhatsApp(item.id)}>
                       {item.whatsappSent ? 'Resend' : 'Send'}
                     </button>
                     <input
@@ -578,7 +580,7 @@ export default function OfflineOrderComposer({ supplierOptions, initialOrder, on
                       onChange={(event) => setCreatedOrder((current) => current ? {
                         ...current,
                         originalOrders: (current.originalOrders || []).map((sub: any) => sub.id === item.id
-                          ? { ...sub, phone: event.target.value.replace(/[^0-9]/g, '').slice(-10) }
+                          ? { ...sub, phone: event.target.value }
                           : sub),
                       } : current)}
                     />
@@ -615,7 +617,7 @@ export default function OfflineOrderComposer({ supplierOptions, initialOrder, on
         const buyer = registeredBuyers.find((item) => item.name.toLowerCase() === name.trim().toLowerCase());
         return name === currentDraft.buyer
           ? currentDraft.phone
-          : String(buyer?.phone || buyer?.mobile || buyer?.phoneNumber || '').replace(/\D/g, '').slice(-10);
+          : normalizeManualWhatsAppPhone(buyer?.phone || buyer?.mobile || buyer?.phoneNumber);
       }}
       onClose={close}
       onConfirm={placeOfflineOrder}
