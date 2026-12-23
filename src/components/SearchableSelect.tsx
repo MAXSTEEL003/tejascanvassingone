@@ -16,6 +16,7 @@ interface SearchableSelectProps {
   className?: string;
   disabled?: boolean;
   allowCustom?: boolean;
+  inputProps?: Pick<React.InputHTMLAttributes<HTMLInputElement>, "id" | "aria-required" | "aria-invalid" | "aria-describedby">;
 }
 
 export default function SearchableSelect({
@@ -25,7 +26,8 @@ export default function SearchableSelect({
   placeholder = 'Select option...',
   className,
   disabled,
-  allowCustom = false
+  allowCustom = false,
+  inputProps
 }: SearchableSelectProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -163,6 +165,7 @@ export default function SearchableSelect({
         )}
       >
         <input
+          {...inputProps}
           ref={inputRef}
           type="text"
           value={isOpen ? search : selectedLabel}

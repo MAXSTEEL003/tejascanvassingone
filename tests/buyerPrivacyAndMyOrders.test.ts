@@ -430,6 +430,10 @@ async function run() {
             },
           };
           emuServerApp.get("/api/buyer/my-orders", (req, res) => handleBuyerMyOrdersRequest(req, res, emuDeps));
+          emuServerApp.get("/api/buyer/planned-orders", (req, res) => handleBuyerMyOrdersRequest(req, res, {
+            verifyHmacToken: emuDeps.verifyHmacToken,
+            lookupStakeholderAndAuthStatus: emuDeps.lookupStakeholderAndAuthStatus,
+          }));
           const emuSrv = await new Promise<import("http").Server>((r) => {
             const s = emuServerApp.listen(0, "127.0.0.1", () => r(s));
           });
@@ -466,6 +470,31 @@ async function run() {
             }).then(res => res.json());
             assert.equal(page.totalCount, 252);
             assert.equal(page.orders[0].id, "Z-250");
+
+            const getPlanned = (after?: string) => fetch(
+              `${emuUrl}/api/buyer/planned-orders?limit=1${after ? `&after=${encodeURIComponent(after)}` : ""}`,
+              { headers: { Authorization: `Bearer ${tokA}` } },
+            ).then(res => res.json());
+            const first = await getPlanned();
+            assert.equal(first.orders[0].id, "Z-250");
+            assert.equal(first.totalCount, 252);
+            await assertFails(getDoc(doc(buyerADb, "buyer_order_page_plans", "uid-emu-a_newest")));
+
+            // A new order after the initial scan does not change the short-lived plan.
+            await adminDb.collection("placed_orders").doc("Z-NEW").set({
+              buyerId: "uid-emu-a", placedAt: 1700000000500,
+            });
+            const second = await getPlanned(first.nextAfter);
+            assert.equal(second.orders[0].id, "Z-249");
+            assert.equal(second.totalCount, 252);
+
+            // Re-check ownership against the live document even while the plan is valid.
+            await adminDb.collection("placed_orders").doc("Z-249").update({
+              buyerId: "uid-emu-b", buyerIds: ["uid-emu-b"],
+            });
+            const afterTransfer = await getPlanned(first.nextAfter);
+            assert.equal(afterTransfer.orders[0].id, "Z-248");
+            assert.ok(!JSON.stringify(afterTransfer.orders).includes("Z-249"));
           } finally {
             await new Promise<void>((r) => emuSrv.close(() => r()));
           }

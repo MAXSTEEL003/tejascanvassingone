@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, Suspense } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, Suspense } from 'react';
 import { ShoppingCart, TrendingUp, Activity, ChevronRight, MoreVertical, Package, Truck, AlertCircle, Search, Filter, CheckCircle2, ChevronDown, ChevronUp, Plus, PlusCircle, X, Lock, CreditCard, RefreshCw, Trash2, Loader2, Clock, History, Eye, ArrowUpRight, Archive, Copy, MessageSquare, User, Inbox, Check, Edit3, Calendar } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR, getRegisteredSuppliers, getPrimaryRegisteredSupplier, sanitizeSupplierName, removeDeletedPlacedOrderId } from '../lib/utils';
@@ -10,6 +10,7 @@ import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFail
 import { ensureOrderHasPermanentSubOrderIds } from '../utils/poLedgerLinkage';
 import { doc, deleteDoc, collection, onSnapshot, query, where } from 'firebase/firestore';
 import SearchableSelect from '../components/SearchableSelect';
+import { buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
 import { isPreviewEnvironment } from '../utils/previewIsolation';
 import {
   invalidateOperationalOrdersCache,
@@ -253,6 +254,35 @@ export default function OrdersDashboard() {
   const [selectedOrders, setSelectedOrders] = useState<string[]>([]);
   const [selectionWarning, setSelectionWarning] = useState<string | null>(null);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+  const createOrderDialogRef = useRef<HTMLDialogElement>(null);
+
+  useLayoutEffect(() => {
+    const dialog = createOrderDialogRef.current;
+    if (!isCreateModalOpen || !dialog) return;
+    const trigger = document.activeElement;
+
+    // Mobile keyboards can shrink the visual viewport without resizing the layout viewport.
+    const viewport = window.visualViewport;
+    const fitViewport = () => {
+      if (!viewport) return;
+      dialog.style.top = `${viewport.offsetTop}px`;
+      dialog.style.height = `${viewport.height}px`;
+    };
+
+    fitViewport();
+    dialog.showModal();
+    viewport?.addEventListener('resize', fitViewport);
+    viewport?.addEventListener('scroll', fitViewport);
+    return () => {
+      viewport?.removeEventListener('resize', fitViewport);
+      viewport?.removeEventListener('scroll', fitViewport);
+      dialog.close();
+      if (trigger instanceof HTMLElement && trigger.isConnected) {
+        trigger.focus({ preventScroll: true });
+      }
+    };
+  }, [isCreateModalOpen]);
+
   const [searchQuery, setSearchQuery] = useState('');
   const [filterSupplier, setFilterSupplier] = useState('');
   const [filterProduct, setFilterProduct] = useState('');
@@ -605,6 +635,8 @@ export default function OrdersDashboard() {
     setMerchantHistoryLoading(false);
   };
 
+  const [showManualOrderErrors, setShowManualOrderErrors] = useState(false);
+  const [manualOrderReceipt, setManualOrderReceipt] = useState<{ id: string; state: 'syncing' | 'synced' | 'local' } | null>(null);
   const [newOrder, setNewOrder] = useState({
     buyer: '',
     phone: '',
@@ -616,6 +648,26 @@ export default function OrdersDashboard() {
     loadingDays: 0,
     unloadingPoint: 'shop',
     remarks: ''
+  });
+
+  const isPositive = (value: string) => Number.isFinite(Number(value)) && Number(value) > 0;
+  const manualOrderErrors = {
+    'manual-order-buyer': newOrder.buyer.trim() ? '' : 'Enter a buyer.',
+    'manual-order-product': newOrder.product.trim() ? '' : 'Enter a product variety.',
+    'manual-order-quantity': isPositive(newOrder.qty) ? '' : 'Enter a quantity greater than 0 QTLS.',
+    'manual-order-rate': isPositive(newOrder.rate) ? '' : 'Enter a rate greater than ₹0 per QTL.',
+  };
+
+  const manualFieldError = (id: keyof typeof manualOrderErrors) => {
+    const message = showManualOrderErrors && manualOrderErrors[id];
+    return message ? <p id={`${id}-error`} className="text-xs text-red-700 dark:text-red-300" role="alert">{message}</p> : null;
+  };
+
+  const manualFieldAccessibility = (id: keyof typeof manualOrderErrors) => ({
+    id,
+    'aria-required': true,
+    'aria-invalid': Boolean(showManualOrderErrors && manualOrderErrors[id]),
+    'aria-describedby': showManualOrderErrors && manualOrderErrors[id] ? `${id}-error` : undefined,
   });
 
   const [editingLogisticsId, setEditingLogisticsId] = useState<string | null>(null);
@@ -668,7 +720,7 @@ export default function OrdersDashboard() {
     return [];
   });
   const [availableSuppliers, setAvailableSuppliers] = useState<{ id: string; name: string }[]>(DEFAULT_SUPPLIERS);
-  const [availableBuyers, setAvailableBuyers] = useState<{ id: string; name: string }[]>(DEFAULT_BUYERS);
+  const [availableBuyers, setAvailableBuyers] = useState<{ id: string; name: string; phone?: string }[]>(DEFAULT_BUYERS);
   const [realtimeSyncNotice, setRealtimeSyncNotice] = useState<{ kind: 'auth' | 'blocked'; message: string } | null>(null);
 
   // Load registered stakeholders (Suppliers and Buyers) using SWR cache instead of forceFresh
@@ -687,7 +739,20 @@ export default function OrdersDashboard() {
         const cached = JSON.parse(localStorage.getItem('stakeholders_v2') || 'null');
         const regSuppliers = JSON.parse(localStorage.getItem('registered_suppliers') || '[]');
         const supMap = new Map<string, { id: string; name: string }>();
-        const buyMap = new Map<string, { id: string; name: string }>();
+        const buyMap = new Map<string, { id: string; name: string; phone?: string }>();
+        const registeredBuyerIds = new Map<string, string>();
+        const ambiguousBuyerNames = new Set<string>();
+        const addRegisteredBuyer = (buyer: { id?: string; name: string; phone?: string }) => {
+          const name = buyer.name.trim();
+          const key = name.toUpperCase();
+          if (!key) return;
+          const id = String(buyer.id || '').trim();
+          const previousId = registeredBuyerIds.get(key);
+          if (previousId !== undefined && previousId !== id) ambiguousBuyerNames.add(key);
+          registeredBuyerIds.set(key, id);
+          buyMap.set(key, { id: id || `BUY-${key}`, name,
+            phone: ambiguousBuyerNames.has(key) ? '' : normalizeManualWhatsAppPhone(buyer.phone) });
+        };
 
         // 1. Hydrate immediately from cached local stakeholders + registered suppliers + directory
         if (cached) {
@@ -698,7 +763,7 @@ export default function OrdersDashboard() {
           });
           (cached.buyers || []).forEach((b: any) => {
             if (b && b.name && !deletedSet.has(String(b.id || '').toLowerCase())) {
-              buyMap.set(b.name.trim().toUpperCase(), { id: b.id || `BUY-${Date.now()}`, name: b.name.trim() });
+              addRegisteredBuyer(b);
             }
           });
         }
@@ -743,7 +808,7 @@ export default function OrdersDashboard() {
           if (type === 'suppliers') {
             supMap.set(d.name.trim().toUpperCase(), { id: d.id || `SUP-${Date.now()}`, name: d.name.trim() });
           } else if (type === 'buyers') {
-            buyMap.set(d.name.trim().toUpperCase(), { id: d.id || `BUY-${d.id || d.name}`, name: d.name.trim() });
+            addRegisteredBuyer(d);
           }
         });
 
@@ -1905,6 +1970,21 @@ export default function OrdersDashboard() {
     return { totalSelectedQty: qty, totalSelectedAmt: amt };
   }, [filteredOrders, selectedOrders]);
 
+  const handleManualBuyerNumber = (order: any) => {
+    const entered = window.prompt(`Enter the WhatsApp mobile number for ${order.buyer}.`, getManualWhatsAppRecipient(order) ? `+${getManualWhatsAppRecipient(order)}` : '');
+    if (entered === null) return;
+    const phone = normalizeManualWhatsAppPhone(entered);
+    if (!phone) {
+      alert('Enter a valid Indian mobile number.');
+      return;
+    }
+    const contact = { phone: phone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(order.buyer) };
+    setCurrentOrders(prev => prev.map(item => item.id === order.id ? { ...item, ...contact } : item));
+    const saved = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
+    localStorage.setItem('procurement_requests', JSON.stringify(saved.map((item: any) => item.id === order.id ? { ...item, ...contact } : item)));
+    setCollectionDoc('procurement_requests', order.id, contact).catch(() => {});
+  };
+
   const handleGroupAndPlace = async () => {
     const selectedNormSet = new Set(selectedOrders.map(s => String(s).trim().toLowerCase().replace(/^#/, '')));
     const selected = currentOrders.filter(o => {
@@ -1912,6 +1992,14 @@ export default function OrdersDashboard() {
       return selectedNormSet.has(normId);
     });
     if (selected.length === 0) return;
+
+    const manualRecipients = selected.filter(isManualOrder).flatMap(order => {
+      const phone = getManualWhatsAppRecipient(order);
+      return phone ? [`${order.buyer} · +${phone}`] : [];
+    });
+    if (manualRecipients.length > 0 && !window.confirm(
+      `Place the order and send WhatsApp to these buyers?\n\n${Array.from(new Set(manualRecipients)).join('\n')}`
+    )) return;
 
     // Create the grouped order summary with confidential random Grouped PO reference e.g. TC-K8M492
     const batchId = generateRandomPoNumber();
@@ -1964,6 +2052,9 @@ export default function OrdersDashboard() {
     const buyerProfiles = uniqueBuyers.map(b => {
       const prof = resolveBuyerProfile(b);
       const matchedOrder = selected.find(s => (s.buyer || '').trim().toLowerCase() === b.trim().toLowerCase());
+      if (matchedOrder && isManualOrder(matchedOrder)) {
+        return { name: b, email: prof.email || '', phone: getManualWhatsAppRecipient(matchedOrder) };
+      }
       const orderPhone = (matchedOrder?.phone || '').replace(/[^0-9]/g, '');
       const rawFinalPhone = (orderPhone && orderPhone.length >= 10 && !orderPhone.startsWith('000') && orderPhone !== '9845012345' && orderPhone !== '9845000000')
         ? orderPhone
@@ -2155,6 +2246,8 @@ export default function OrdersDashboard() {
       const itemQty = String(parseFloat(String(subOrder.qty || '')) || subOrder.qty || '');
       const itemRate = String(parseFloat(String(subOrder.rate || '')) || subOrder.rate || '');
 
+      if (isManualOrder(subOrder)) targetPhone = getManualWhatsAppRecipient(subOrder);
+
       return {
         to: targetPhone,
         buyerName: subBuyer,
@@ -2168,7 +2261,7 @@ export default function OrdersDashboard() {
         buyerRequestNo: subOrder.buyerRequestNo,
         orderNo: subOrder.orderNo,
       };
-    });
+    }).filter((request: { to: string }) => Boolean(request.to));
 
     if (!isPreviewEnvironment() && adminTargetPhone && enrichedSelected.length > 0) {
       const lead = enrichedSelected[0];
@@ -2213,6 +2306,9 @@ export default function OrdersDashboard() {
       const emailMessageId = emailOutcome?.messageId || undefined;
 
       const updatedSubOrders = enrichedSelected.map((sub: any) => {
+        if (isManualOrder(sub) && !getManualWhatsAppRecipient(sub)) {
+          return { ...sub, whatsappStatus: 'Failed', whatsappSent: false, whatsappError: missingManualWhatsAppRecipient };
+        }
         const subKey = getSubOrderStableKey(sub);
         const waMatch = durableRes.whatsappResults.find(
           (w) =>
@@ -2337,8 +2433,10 @@ export default function OrdersDashboard() {
   };
 
   const handleCreateOrder = () => {
-    if (!newOrder.buyer?.trim() || !newOrder.qty || !newOrder.rate || !newOrder.product?.trim()) {
-      alert("Please enter Buyer, Product Variety, Volume (Qty), and Rate to create an order.");
+    const firstInvalid = Object.entries(manualOrderErrors).find(([, message]) => message);
+    if (firstInvalid) {
+      setShowManualOrderErrors(true);
+      document.getElementById(firstInvalid[0])?.focus();
       return;
     }
 
@@ -2365,9 +2463,7 @@ export default function OrdersDashboard() {
 
     const supplierVal = newOrder.supplier ? sanitizeSupplierName(newOrder.supplier, 'DIRECT MILL') : 'DIRECT MILL';
 
-    const buyerProfile = resolveBuyerProfile(newOrder.buyer.trim());
-    const rawBuyerPhone = ((newOrder as any).phone || buyerProfile?.phone || localStorage.getItem('userPhone') || '9945351166').replace(/[^0-9]/g, '');
-    const cleanBuyerPhone = rawBuyerPhone.length >= 10 ? rawBuyerPhone.slice(-10) : '9945351166';
+    const buyerPhone = normalizeManualWhatsAppPhone(newOrder.phone);
 
     const loadingDaysNum = parseInt(String(newOrder.loadingDays), 10);
     const orderToAdd = normalizeOrder({
@@ -2389,7 +2485,7 @@ export default function OrdersDashboard() {
       urgency: newOrder.urgency || 'Standard',
       status: 'Pending Approval',
       color: newOrder.urgency === 'Critical' ? 'red' : newOrder.urgency === 'High' ? 'orange' : 'zinc',
-      phone: cleanBuyerPhone || undefined,
+      ...(buyerPhone ? { phone: buyerPhone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(newOrder.buyer) } : {}),
       loadingDays: isNaN(loadingDaysNum) ? 0 : loadingDaysNum,
       unloadingPoint: (newOrder.unloadingPoint || 'shop').trim(),
       remarks: (newOrder.remarks || '').trim()
@@ -2407,14 +2503,18 @@ export default function OrdersDashboard() {
     setFilterOrderType('all');
     setSearchQuery('');
 
-    setCollectionDoc('procurement_requests', orderId, orderToAdd).catch(err => {
-      console.warn('Firestore sync notice for manual order (saved locally):', err?.message || err);
+    setManualOrderReceipt({ id: orderId, state: 'syncing' });
+    setCollectionDoc('procurement_requests', orderId, orderToAdd).then(synced => {
+      setManualOrderReceipt(current => current?.id === orderId ? { id: orderId, state: synced ? 'synced' : 'local' } : current);
+    }).catch(() => {
+      setManualOrderReceipt(current => current?.id === orderId ? { id: orderId, state: 'local' } : current);
     });
 
     window.dispatchEvent(new Event('storage'));
     window.dispatchEvent(new Event('procurement-updated'));
 
     setIsCreateModalOpen(false);
+    setShowManualOrderErrors(false);
     setNewOrder({ buyer: '', phone: '', supplier: '', product: '', qty: '', rate: '', urgency: 'Standard', loadingDays: 0, unloadingPoint: 'shop', remarks: '' });
   };
 
@@ -2644,6 +2744,7 @@ export default function OrdersDashboard() {
                                       const target = clean.length === 10 ? `91${clean}` : clean;
                                       const msg = `Hello ${ord.buyer},\n\nOrder placed successfully.\n\nBrand: ${ord.product}\nQuantity: ${ord.qty} QTL\nRate: ₹${ord.rate}/QTL\nPO Ref: ${ord.poId}${ord.subOrderNo ? ` (${ord.subOrderNo})` : ''}\n\nThank you,\nTejas Canvassing`;
                                       if (target) {
+                                        if (ord.isManual && !window.confirm(`Open WhatsApp for ${ord.buyer} at +${target}?`)) return;
                                         window.open(`https://wa.me/${target}?text=${encodeURIComponent(msg)}`, '_blank');
                                       } else {
                                         navigator.clipboard?.writeText(msg);
@@ -2651,7 +2752,8 @@ export default function OrdersDashboard() {
                                       }
                                     }}
                                     className="p-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 transition-all cursor-pointer"
-                                    title="Send WhatsApp confirmation to buyer"
+                                    disabled={ord.isManual && !ord.phone}
+                                    title={ord.isManual && !ord.phone ? missingManualWhatsAppRecipient : 'Send WhatsApp confirmation to buyer'}
                                   >
                                     <MessageSquare className="w-4 h-4" />
                                   </button>
@@ -2717,7 +2819,7 @@ export default function OrdersDashboard() {
             </button>
           )}
           <button
-            onClick={() => setIsCreateModalOpen(true)}
+            onClick={() => { setShowManualOrderErrors(false); setIsCreateModalOpen(true); }}
             className="bg-primary hover:bg-primary/90 text-on-primary px-6 py-3.5 sm:px-7 sm:py-3.5 rounded-2xl text-xs sm:text-sm font-black uppercase tracking-wider flex items-center gap-2.5 shadow-xl shadow-primary/25 hover:shadow-primary/40 hover:scale-[1.03] active:scale-[0.97] transition-all cursor-pointer ring-2 ring-primary/30 ring-offset-2 ring-offset-background"
             title="Create and book a new manual order instantly"
           >
@@ -2731,6 +2833,12 @@ export default function OrdersDashboard() {
         </div>
       </div>
 
+      {manualOrderReceipt && (
+        <p role="status" className="rounded-xl border border-outline-variant bg-surface p-3 text-sm text-on-surface">
+          {manualOrderReceipt.id} · {manualOrderReceipt.state === 'synced' ? 'Saved and synced'
+            : manualOrderReceipt.state === 'syncing' ? 'Saved on this device. Syncing…' : 'Saved on this device. Sync incomplete.'}
+        </p>
+      )}
       {realtimeSyncNotice && (
         <div
           className={cn(
@@ -3087,7 +3195,7 @@ export default function OrdersDashboard() {
               <div className="flex items-center gap-3 self-end sm:self-auto flex-wrap sm:flex-nowrap">
                 <button
                   type="button"
-                  onClick={() => setIsCreateModalOpen(true)}
+                  onClick={() => { setShowManualOrderErrors(false); setIsCreateModalOpen(true); }}
                   className="bg-primary hover:bg-primary/90 text-on-primary px-4 py-2.5 sm:px-5 sm:py-2.5 rounded-xl text-xs font-black uppercase tracking-wider flex items-center gap-2 shadow-md shadow-primary/25 hover:scale-105 active:scale-95 transition-all cursor-pointer shrink-0 ring-1 ring-primary/30"
                   title="Quickly create a manual order right here"
                 >
@@ -3567,13 +3675,21 @@ export default function OrdersDashboard() {
                                     Merchant History
                                   </button>
 
+                                  {isManualOrder(order) && (
+                                    <button type="button" onClick={() => handleManualBuyerNumber(order)}
+                                      className="rounded-xl border border-outline-variant px-3 py-2 text-xs font-semibold text-on-surface">
+                                      {getManualWhatsAppRecipient(order) ? 'Edit WhatsApp number' : 'Add WhatsApp number'}
+                                    </button>
+                                  )}
+                                  {(!isManualOrder(order) || getManualWhatsAppRecipient(order)) ? (
                                   <button
                                     type="button"
                                     onClick={() => {
                                       const buyerProf = resolveBuyerProfile(order.buyer);
                                       const phone = buyerProf?.phone || localStorage.getItem('userPhone') || '9945351166';
                                       const cleanPhone = phone.replace(/[^0-9]/g, '');
-                                      const finalPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+                                      const finalPhone = isManualOrder(order) ? getManualWhatsAppRecipient(order) : (cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone);
+                                      if (!finalPhone || (isManualOrder(order) && !window.confirm(`Open WhatsApp for ${order.buyer} at +${finalPhone}?`))) return;
                                       const brand = ((order as any).product || 'keshar kali').replace(/\(\d+.*$/, '').trim();
                                       const qty = order.qty || 40;
                                       const rate = order.rate || 10000;
@@ -3587,6 +3703,7 @@ export default function OrdersDashboard() {
                                     <MessageSquare className="w-3.5 h-3.5" />
                                     WhatsApp Buyer
                                   </button>
+                                  ) : <span className="text-xs text-secondary">{missingManualWhatsAppRecipient}</span>}
 
                                   <button
                                     type="button"
@@ -3686,7 +3803,7 @@ export default function OrdersDashboard() {
                           ) : (
                             <button
                               type="button"
-                              onClick={() => setIsCreateModalOpen(true)}
+                              onClick={() => { setShowManualOrderErrors(false); setIsCreateModalOpen(true); }}
                               className="btn-tactile px-4 py-2 bg-primary hover:bg-primary/90 text-on-primary rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-2 shadow-sm cursor-pointer"
                             >
                               <Plus className="w-3.5 h-3.5" />
@@ -4105,38 +4222,38 @@ export default function OrdersDashboard() {
       </AnimatePresence>
 
       {/* Create Order Modal */}
-      <AnimatePresence>
-        {isCreateModalOpen && (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => setIsCreateModalOpen(false)}
-              className="absolute inset-0 bg-black/60 backdrop-blur-sm"
-            />
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95, y: 20 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="relative w-full max-w-3xl bg-white dark:bg-neutral-900 p-8 rounded-3xl shadow-2xl premium-border border border-neutral-200 dark:border-neutral-800 text-on-surface"
-            >
+      {isCreateModalOpen && (
+        <dialog
+          ref={createOrderDialogRef}
+          aria-labelledby="manual-order-title"
+          onCancel={(event) => {
+            event.preventDefault();
+            setIsCreateModalOpen(false);
+          }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setIsCreateModalOpen(false);
+          }}
+          className="fixed inset-x-0 top-0 m-0 h-dvh max-h-none w-full max-w-none items-center justify-center overflow-hidden bg-transparent p-0 open:flex backdrop:bg-black/60 backdrop:backdrop-blur-sm md:p-4"
+        >
+          <form noValidate onSubmit={(event) => { event.preventDefault(); handleCreateOrder(); }} className="flex h-full w-full max-w-3xl flex-col overflow-hidden bg-white text-on-surface dark:bg-neutral-900 md:h-auto md:max-h-full md:rounded-3xl md:border md:border-neutral-200 md:shadow-2xl dark:md:border-neutral-800">
               {/* Modal Header */}
-              <div className="flex justify-between items-start mb-8 pb-4 border-b border-neutral-100 dark:border-neutral-800">
+              <div className="flex shrink-0 items-start justify-between gap-2 border-b border-neutral-100 px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))] dark:border-neutral-800 md:px-8 md:py-5">
                 <div>
-                  <h3 className="text-2xl font-black tracking-tight text-neutral-900 dark:text-white">Manual Procurement Entry</h3>
+                  <h3 id="manual-order-title" className="text-lg font-black tracking-tight text-neutral-900 dark:text-white md:text-2xl">Manual Procurement Entry</h3>
                   <p className="text-xs text-neutral-500 font-bold uppercase tracking-widest mt-1">Authorized Internal Order Booking System</p>
                 </div>
                 <button
+                  type="button"
+                  aria-label="Close manual order"
                   onClick={() => setIsCreateModalOpen(false)}
-                  className="p-2 hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-xl transition-all"
+                  className="shrink-0 p-3 hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-xl transition-all"
                 >
                   <X className="w-5 h-5 text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100" />
                 </button>
               </div>
 
               {/* Form Content in Two Columns */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+              <div className="grid min-h-0 flex-1 grid-cols-1 content-start gap-5 overflow-y-auto overscroll-contain px-4 py-4 md:grid-cols-2 md:gap-8 md:px-8 md:py-6">
 
                 {/* Left Column: Commercial & Priority */}
                 <div className="space-y-6">
@@ -4145,16 +4262,17 @@ export default function OrdersDashboard() {
                   </div>
 
                   <div className="space-y-2">
-                    <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500 ml-1">Buyer Entity</label>
+                    <label htmlFor="manual-order-buyer" className="text-[10px] font-black uppercase tracking-widest text-neutral-500 ml-1">Buyer Entity (required)</label>
                     <SearchableSelect
+                      inputProps={manualFieldAccessibility('manual-order-buyer')}
                       options={availableBuyers.map(b => b.name)}
                       value={newOrder.buyer}
                       onChange={(val) => {
-                        const prof = resolveBuyerProfile(val);
+                        const buyer = availableBuyers.find(b => buyerRecipientKey(b.name) === buyerRecipientKey(val));
                         setNewOrder(prev => ({
                           ...prev,
                           buyer: val,
-                          phone: prof?.phone || prev.phone || ''
+                          phone: buyerRecipientKey(prev.buyer) === buyerRecipientKey(val) ? prev.phone : buyer?.phone || '',
                         }));
                       }}
                       placeholder="Select Buyer or enter merchant name..."
@@ -4162,26 +4280,24 @@ export default function OrdersDashboard() {
                     />
 
 
-                    {/* Small WhatsApp Phone Preview after selecting buyer */}
-                    {newOrder.buyer && (
-                      <div className="flex items-center justify-between px-3 py-1.5 bg-emerald-500/[0.06] dark:bg-emerald-500/[0.04] border border-emerald-500/20 rounded-xl text-xs">
-                        <div className="flex items-center gap-1.5">
-                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
-                          <span className="text-[10px] font-black uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
-                            WhatsApp:
-                          </span>
-                          <input
-                            type="tel"
-                            value={newOrder.phone}
-                            onChange={(e) => setNewOrder({ ...newOrder, phone: e.target.value })}
-                            placeholder="10-digit mobile"
-                            className="bg-transparent font-mono font-bold text-emerald-700 dark:text-emerald-400 text-xs outline-none border-b border-dashed border-emerald-400/40 hover:border-emerald-500 focus:border-emerald-600 w-28 py-0 px-0.5"
-                            title="Click to edit WhatsApp phone"
-                          />
-                        </div>
-                        <span className="text-[9px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full">
-                          Meta Order Notification
-                        </span>
+                    {manualFieldError('manual-order-buyer')}
+                    {newOrder.buyer.trim() && (
+                      <div className="space-y-1.5 rounded-xl border border-neutral-200 px-3 py-2 dark:border-neutral-700">
+                        <label htmlFor="manual-order-whatsapp" className="block text-xs font-semibold">
+                          WhatsApp number for {newOrder.buyer.trim()} (optional)
+                        </label>
+                        <input
+                          id="manual-order-whatsapp"
+                          type="tel"
+                          value={newOrder.phone}
+                          onChange={(e) => setNewOrder({ ...newOrder, phone: e.target.value })}
+                          placeholder="10-digit mobile"
+                          aria-describedby="manual-order-whatsapp-help"
+                          className="w-full rounded-lg border border-neutral-200 bg-surface px-3 py-2 text-sm text-on-surface dark:border-neutral-700"
+                        />
+                        <p id="manual-order-whatsapp-help" className="text-xs text-secondary">
+                          {normalizeManualWhatsAppPhone(newOrder.phone) ? 'Check this number before placing the order.' : 'WhatsApp unavailable until you enter a valid Indian mobile number.'}
+                        </p>
                       </div>
                     )}
                   </div>
@@ -4213,7 +4329,7 @@ export default function OrdersDashboard() {
 
                   <div className="space-y-2">
                     <div className="flex justify-between items-center">
-                      <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500 ml-1">Brand Name / Product</label>
+                      <label htmlFor="manual-order-product" className="text-[10px] font-black uppercase tracking-widest text-neutral-500 ml-1">Brand Name / Product (required)</label>
                       {newOrder.supplier ? (
                         <span className="text-[9px] font-bold text-primary bg-primary/10 px-2 py-0.5 rounded-full font-mono">
                           {availableBrands.length} Brand{availableBrands.length !== 1 ? 's' : ''} Available
@@ -4225,6 +4341,7 @@ export default function OrdersDashboard() {
                       )}
                     </div>
                     <SearchableSelect
+                      inputProps={manualFieldAccessibility('manual-order-product')}
                       options={
                         newOrder.supplier
                           ? availableBrands
@@ -4244,6 +4361,7 @@ export default function OrdersDashboard() {
                       placeholder={newOrder.supplier ? (availableBrands.length > 0 ? `Select Brand for ${newOrder.supplier}...` : `Type custom brand for ${newOrder.supplier}...`) : "Select or type rice variety..."}
                       allowCustom={true}
                     />
+                    {manualFieldError('manual-order-product')}
                     {newOrder.supplier && (
                       <p className="text-[9px] font-medium text-neutral-500 ml-1">
                         {availableBrands.length > 0 ? (
@@ -4257,24 +4375,28 @@ export default function OrdersDashboard() {
 
                   <div className="grid grid-cols-2 gap-4">
                     <div className="space-y-2">
-                      <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500 ml-1">Volume (QTLS)</label>
+                      <label htmlFor="manual-order-quantity" className="text-[10px] font-black uppercase tracking-widest text-neutral-500 ml-1">Volume (QTLS)</label>
                       <input
                         type="number"
+                        {...manualFieldAccessibility('manual-order-quantity')}
                         placeholder="500.00"
                         value={newOrder.qty}
                         onChange={(e) => setNewOrder({ ...newOrder, qty: e.target.value })}
                         className="w-full bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 rounded-2xl px-5 py-3 text-sm font-bold outline-none focus:ring-2 focus:ring-primary/20 transition-all placeholder:text-neutral-400 text-neutral-900 dark:text-white"
                       />
+                      {manualFieldError('manual-order-quantity')}
                     </div>
                     <div className="space-y-2">
-                      <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500 ml-1">Rate (₹/QTLS)</label>
+                      <label htmlFor="manual-order-rate" className="text-[10px] font-black uppercase tracking-widest text-neutral-500 ml-1">Rate (₹/QTLS)</label>
                       <input
                         type="number"
+                        {...manualFieldAccessibility('manual-order-rate')}
                         placeholder="4250"
                         value={newOrder.rate}
                         onChange={(e) => setNewOrder({ ...newOrder, rate: e.target.value })}
                         className="w-full bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 rounded-2xl px-5 py-3 text-sm font-bold outline-none focus:ring-2 focus:ring-primary/20 transition-all placeholder:text-neutral-400 text-neutral-900 dark:text-white"
                       />
+                      {manualFieldError('manual-order-rate')}
                     </div>
                   </div>
 
@@ -4396,27 +4518,25 @@ export default function OrdersDashboard() {
               </div>
 
               {/* Action Buttons */}
-              <div className="mt-8 pt-6 border-t border-neutral-100 dark:border-neutral-800 flex flex-col sm:flex-row sm:items-center sm:justify-end gap-4">
+              <div className="flex shrink-0 justify-end gap-2 border-t border-neutral-100 px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] dark:border-neutral-800 md:gap-4 md:px-8 md:py-5">
                 <button
                   type="button"
                   onClick={() => setIsCreateModalOpen(false)}
-                  className="px-6 py-3.5 rounded-2xl font-black text-xs uppercase tracking-widest text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-all cursor-pointer"
+                  className="px-3 py-3 rounded-2xl font-black text-xs uppercase tracking-widest text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-all cursor-pointer md:px-6"
                 >
                   Cancel
                 </button>
                 <button
-                  onClick={handleCreateOrder}
-                  disabled={!newOrder.buyer || !newOrder.qty || !newOrder.rate || !newOrder.product}
-                  className="bg-primary hover:bg-primary/95 text-on-primary px-8 py-4 rounded-2xl font-black text-sm uppercase tracking-wider shadow-xl shadow-primary/25 hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-50 disabled:grayscale disabled:scale-100 flex items-center gap-2 cursor-pointer"
+                  type="submit"
+                  className="bg-primary hover:bg-primary/95 text-on-primary px-3 py-3 rounded-2xl font-black text-xs uppercase tracking-wider shadow-xl shadow-primary/25 hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-50 disabled:grayscale disabled:scale-100 flex items-center justify-center gap-2 cursor-pointer md:px-8 md:py-4 md:text-sm"
                 >
-                  <CheckCircle2 className="w-4 h-4" />
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
                   <span>Confirm &amp; Book Manual Order</span>
                 </button>
               </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+          </form>
+        </dialog>
+      )}
 
       <AnimatePresence>
         {selectedMerchant && (
@@ -5132,7 +5252,7 @@ export default function OrdersDashboard() {
         animate={{ scale: 1, opacity: 1 }}
         whileHover={{ scale: 1.05 }}
         whileTap={{ scale: 0.95 }}
-        onClick={() => setIsCreateModalOpen(true)}
+        onClick={() => { setShowManualOrderErrors(false); setIsCreateModalOpen(true); }}
         className="fixed bottom-6 right-6 z-40 bg-primary hover:bg-primary/95 text-on-primary pl-4 pr-5 py-3.5 rounded-full shadow-2xl shadow-primary/40 border-2 border-white/20 flex items-center gap-2.5 cursor-pointer backdrop-blur-md group"
         title="Create Manual Order Instantly"
       >

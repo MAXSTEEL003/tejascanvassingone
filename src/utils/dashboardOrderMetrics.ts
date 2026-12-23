@@ -1,3 +1,4 @@
+import { getManualWhatsAppRecipient, isManualOrder } from './manualOrderWhatsApp.js';
 import {
   dateKeyToUtcMidnightMs,
   formatDateKeyIST,
@@ -20,6 +21,7 @@ export interface DailyPlacedIndividualOrder {
   buyer: string;
   buyerInitials?: string;
   phone?: string;
+  isManual?: boolean;
   product: string;
   qty: number;
   rate: number;
@@ -449,7 +451,8 @@ export function computeDashboardOrderMetrics(
         const loadingDays = sub?.loadingDays !== undefined ? sub.loadingDays : (p.loadingDays !== undefined ? p.loadingDays : 0);
         const unloadingPoint = sub?.unloadingPoint || p?.unloadingPoint || 'shop';
         const remarks = sub?.remarks || p?.remarks || '';
-        const phone = sub?.phone || p?.phone || '';
+        const isManual = isManualOrder(sub);
+        const phone = isManual ? getManualWhatsAppRecipient(sub) : sub?.phone || p?.phone || '';
         const initials = sub?.initials || buyerName.slice(0, 2).toUpperCase();
 
         group.totalAmount += sQty * sRate;
@@ -461,6 +464,7 @@ export function computeDashboardOrderMetrics(
           buyer: buyerName,
           buyerInitials: initials,
           phone,
+          isManual,
           product: productName,
           qty: sQty,
           rate: sRate,
@@ -487,7 +491,8 @@ export function computeDashboardOrderMetrics(
         poId: String(p.id),
         buyer: buyerName,
         buyerInitials: initials,
-        phone: p.phone || '',
+        phone: isManualOrder(p) ? getManualWhatsAppRecipient(p) : p.phone || '',
+        isManual: isManualOrder(p),
         product: productName,
         qty: vol,
         rate: pRate,

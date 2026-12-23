@@ -1383,7 +1383,7 @@ app.use(["/api/auth", "/auth"], authRouter);
 app.use(["/api/webhooks/whatsapp", "/webhooks/whatsapp"], whatsappWebhookRouter);
 
 // Health check endpoints for container and Cloud Run readiness/liveness probes
-app.all(["/api/health", "/health", "/healthz", "/_ah/health", "/readyz", "/livez"], (req, res) => {
+app.all(["/api/health", "/health", "/healthz", "/_ah/health", "/livez"], (req, res) => {
   const storageHealth = verifyDurableStorageStatus();
   const previewStatus = getBackendPreviewIsolationStatus();
   res.status(200).json({
@@ -1403,6 +1403,30 @@ app.all(["/api/health", "/health", "/healthz", "/_ah/health", "/readyz", "/livez
       failClosedProtected: storageHealth.failClosedProtected,
     },
   });
+});
+
+app.get(["/readyz", "/api/readyz"], async (_req, res) => {
+  const storage = verifyDurableStorageStatus();
+  const preview = getBackendPreviewIsolationStatus();
+  const adminApp = storage.configured ? getFirebaseAdminApp() : null;
+  if (!preview.valid || !adminApp) {
+    return res.status(503).json({ status: "not_ready", durableNotificationStorage: false });
+  }
+
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      getAdminFirestore(adminApp).collection("notification_jobs").select().limit(1).get(),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("Readiness check timed out")), 2000);
+      }),
+    ]);
+    return res.status(200).json({ status: "ready", durableNotificationStorage: true });
+  } catch {
+    return res.status(503).json({ status: "not_ready", durableNotificationStorage: false });
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
 });
 
 // AI Chat Bot endpoint for business data insights
@@ -2210,18 +2234,9 @@ app.get(["/api/po-tracking/:orderId", "/po-tracking/:orderId"], async (req, res)
   return res.json({ success: true, record });
 });
 
-// MARK PO EMAIL SENT ACTION (e.g. sent via Gmail Web or external client)
-app.post(["/api/po-tracking/:orderId/mark-sent", "/po-tracking/:orderId/mark-sent"], (req, res) => {
-  const { orderId } = req.params;
-  const updated = updateTrackingStatus(orderId, {
-    status: "Sent",
-    sentAt: new Date().toISOString(),
-  }, {
-    event: "PO Email Sent via Direct Gmail Web",
-    details: `Supplier PO for order ${orderId} transmitted directly via pre-filled Gmail Web compose.`,
-    source: "tracker",
-  });
-  return res.json({ success: true, record: updated });
+// Older clients used this endpoint merely after opening an external draft.
+app.post(["/api/po-tracking/:orderId/mark-sent", "/po-tracking/:orderId/mark-sent"], (_req, res) => {
+  return res.status(410).json({ success: false, error: "Email status requires a recorded delivery-provider outcome." });
 });
 
 // 9. MANUAL RETRY ACTION FOR RECOVERY AFTER FAILURE (Section 9, 12)
@@ -4087,10 +4102,18 @@ const handleScheduledCronRecovery = async (req: express.Request, res: express.Re
     }
 
     const summary = await getDefaultNotificationService().recoverStalledJobs(actor, {
-      limit: 10,
+      limit: Math.min(25, Math.max(1, Number.parseInt(process.env.TEJAS_RECOVERY_BATCH_LIMIT || "", 10) || 10)),
       concurrency: 2,
       maxWallTimeMs: 20_000,
     });
+    const lagThresholdSeconds = 15 * 60;
+    if (summary.oldestScannedAgeSeconds >= lagThresholdSeconds || summary.timedOutEarly) {
+      console.warn("[Notification recovery] Backlog needs attention", {
+        oldestScannedAgeSeconds: summary.oldestScannedAgeSeconds,
+        scanned: summary.scanned,
+        timedOutEarly: summary.timedOutEarly,
+      });
+    }
     return res.status(200).json({ success: true, ...summary });
   } catch (err: any) {
     return handleNotificationRouteError(res, err, "Scheduled notification recovery failed.");
