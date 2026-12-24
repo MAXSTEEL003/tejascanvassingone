@@ -296,16 +296,18 @@ export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
           {!isCollapsed && <span className="text-xs font-bold whitespace-nowrap">Download App</span>}
         </button>
 
-        <button 
-          title={isCollapsed ? "Support" : undefined}
+        <a
+          href="tel:+919916416995"
+          aria-label="Call the Broker Desk"
+          title={isCollapsed ? "Call the Broker Desk" : undefined}
           className={cn(
             "btn-tactile w-full flex items-center text-secondary hover:bg-surface-container rounded-lg transition-all cursor-pointer",
             isCollapsed ? "justify-center px-0 py-3" : "gap-3 px-4 py-3"
           )}
         >
           <HelpCircle className="w-5 h-5 shrink-0" />
-          {!isCollapsed && <span className="text-sm font-medium whitespace-nowrap">Support</span>}
-        </button>
+          {!isCollapsed && <span className="text-sm font-medium whitespace-nowrap">Broker Desk</span>}
+        </a>
         <button 
           onClick={handleLogout}
           title={isCollapsed ? "Logout" : undefined}

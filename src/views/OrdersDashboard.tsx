@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, Suspense } from 'react';
 import { ShoppingCart, TrendingUp, Activity, ChevronRight, MoreVertical, Package, Truck, AlertCircle, Search, Filter, CheckCircle2, ChevronDown, ChevronUp, Plus, PlusCircle, X, Lock, CreditCard, RefreshCw, Trash2, Loader2, Clock, History, Eye, ArrowUpRight, Archive, Copy, MessageSquare, User, Inbox, Check, Edit3, Calendar } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR, getRegisteredSuppliers, getPrimaryRegisteredSupplier, sanitizeSupplierName, removeDeletedPlacedOrderId } from '../lib/utils';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
 import { auth, getCollectionDocs, seedCollectionCache, setCollectionDoc, deleteCollectionDoc, createLedgerEntriesForOrder, db, runPlacedOrderTransaction, waitForAuthenticatedFirebaseUser, classifyFirestoreError } from '../lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
@@ -1042,7 +1042,7 @@ export default function OrdersDashboard() {
   }, [placedOrdersList, currentOrders, ledgersList, chartRange]);
 
   // Dynamic statistics calculations (memoized to prevent full scans on unrelated UI state changes)
-  const { approvalPendingCount, totalPendingPayments } = useMemo(() => {
+  const { approvalPendingCount, pendingApprovalValue } = useMemo(() => {
     let pendingCount = 0;
     let pendingValue = 0;
     for (const o of currentOrders) {
@@ -1051,7 +1051,7 @@ export default function OrdersDashboard() {
         pendingValue += (Number(o?.qty) || 0) * (Number(o?.rate) || 0);
       }
     }
-    return { approvalPendingCount: pendingCount, totalPendingPayments: pendingValue };
+    return { approvalPendingCount: pendingCount, pendingApprovalValue: pendingValue };
   }, [currentOrders]);
 
   const offlineOrdersCount = useMemo(
@@ -1082,13 +1082,13 @@ export default function OrdersDashboard() {
       color: 'text-emerald-500'
     },
     {
-      label: 'Pending Payments',
-      value: `₹ ${formatINR(totalPendingPayments)}`,
-      sub: 'Outstanding cycle value',
+      label: 'Pending approval value',
+      value: `₹ ${formatINR(pendingApprovalValue)}`,
+      sub: 'Value of requests awaiting approval',
       icon: CreditCard,
       color: 'text-blue-500'
     },
-  ], [totalApprovedQtls, totalApprovedCount, approvalPendingCount, todayPlacedQtls, todayPlacedOrders.length, totalPendingPayments]);
+  ], [totalApprovedQtls, totalApprovedCount, approvalPendingCount, todayPlacedQtls, todayPlacedOrders.length, pendingApprovalValue]);
 
   // Helper to extract all constituent placed order IDs from placed_orders docs
   const extractPlacedOrderIds = (placedList: any[]): Set<string> => {
@@ -2787,10 +2787,6 @@ export default function OrdersDashboard() {
             <PlusCircle className="w-5 h-5 text-on-primary animate-pulse" />
             <span>Create Manual Order</span>
           </button>
-          <div className="bg-red-500/10 dark:bg-primary/10 px-4 py-2.5 rounded-xl border border-red-500/20 dark:border-primary/20 flex items-center gap-2.5 shadow-sm">
-            <div className="w-2 h-2 bg-primary rounded-full animate-pulse" />
-            <span className="text-[10px] font-black text-red-700 dark:text-primary uppercase tracking-widest font-mono">Live Node Sync</span>
-          </div>
         </div>
       </div>
 
@@ -2802,6 +2798,7 @@ export default function OrdersDashboard() {
       )}
       {realtimeSyncNotice && (
         <div
+          role="status"
           className={cn(
             "p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3",
             realtimeSyncNotice.kind === 'auth'
@@ -2811,7 +2808,7 @@ export default function OrdersDashboard() {
         >
           <div className="flex items-center gap-2.5 text-xs font-semibold">
             <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>{realtimeSyncNotice.message}</span>
+            <span>{realtimeSyncNotice.message} Dashboard figures may be incomplete until live data is available.</span>
           </div>
           {realtimeSyncNotice.kind === 'auth' && (
             <button
@@ -2838,9 +2835,9 @@ export default function OrdersDashboard() {
           const glowColor = i === 0 ? "hover:shadow-red-500/10 hover:border-red-500/40" :
             i === 1 ? "hover:shadow-slate-500/10 hover:border-slate-500/40" :
               i === 2 ? "hover:shadow-emerald-500/10 hover:border-emerald-500/40" :
-                "hover:shadow-blue-500/10 hover:border-blue-500/40 cursor-pointer";
+                "hover:shadow-blue-500/10 hover:border-blue-500/40";
 
-          const isPaymentCard = i === 3;
+          const showPaymentsLink = i === 3;
           const isTodayHistoryCard = i === 2;
 
           if (isTodayHistoryCard) {
@@ -2929,17 +2926,10 @@ export default function OrdersDashboard() {
                 delay: i * 0.07,
                 ease: [0.16, 1, 0.3, 1]
               }}
-              onClick={() => {
-                if (isPaymentCard) {
-                  navigate('/payments');
-                }
-              }}
               className={cn(
                 "floating-card liquid-glass p-6 rounded-3xl premium-border space-y-4 group interactive-card relative overflow-hidden transition-all duration-300",
-                glowColor,
-                isPaymentCard && "cursor-pointer hover:shadow-lg active:scale-95"
+                glowColor
               )}
-              title={isPaymentCard ? "Click to navigate to Payment Tracking" : undefined}
             >
               {/* Ambient radial accent glow */}
               <div className={cn(
@@ -2953,9 +2943,6 @@ export default function OrdersDashboard() {
                   <stat.icon className="w-5 h-5" />
                 </div>
                 <div className="flex items-center gap-1">
-                  {isPaymentCard && (
-                    <ArrowUpRight className="w-4 h-4 text-blue-600 dark:text-blue-500 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
-                  )}
                   <span className="text-[9px] font-bold text-slate-400 dark:text-secondary/30 uppercase tracking-widest font-mono">0{i + 1}</span>
                 </div>
               </div>
@@ -2964,8 +2951,12 @@ export default function OrdersDashboard() {
                 <h3 className="text-2xl font-black font-mono tracking-tight text-slate-900 dark:text-on-surface mt-1 group-hover:text-primary transition-colors">{stat.value}</h3>
                 <p className="text-[11px] font-medium text-slate-500 dark:text-secondary/50 flex items-center justify-between">
                   <span>{stat.sub}</span>
-                  {isPaymentCard && <span className="text-blue-600 dark:text-blue-500 font-bold group-hover:underline text-[9.5px]">Track Payments →</span>}
                 </p>
+                {showPaymentsLink && (
+                  <Link to="/payments" className="inline-flex min-h-11 items-center gap-1 rounded text-sm font-semibold text-blue-700 underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 dark:text-blue-300">
+                    Track payments <ArrowUpRight className="size-4" aria-hidden="true" />
+                  </Link>
+                )}
               </div>
             </motion.div>
           );

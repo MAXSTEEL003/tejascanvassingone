@@ -527,7 +527,7 @@ export default function PaymentTracking() {
   });
 
   const [placedOrders, setPlacedOrders] = useState<any[]>([]);
-  const [cloudStatus, setCloudStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const [recordsStatus, setRecordsStatus] = useState<'idle' | 'syncing' | 'ready' | 'error'>('idle');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'cleared' | 'discrepancy' | 'lifted'>('all');
   const [warningAlert, setWarningAlert] = useState<string | null>(null);
@@ -689,7 +689,7 @@ export default function PaymentTracking() {
   }, []);
 
   const loadData = useCallback(async () => {
-    setCloudStatus('syncing');
+    setRecordsStatus('syncing');
     try {
       // 1. Fetch live and local placed orders
       const localPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
@@ -753,10 +753,10 @@ export default function PaymentTracking() {
         localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(sheetsList));
       } catch { }
 
-      setCloudStatus('synced');
+      setRecordsStatus('ready');
     } catch (err) {
       console.error("Failed to load pipeline records:", err);
-      setCloudStatus('error');
+      setRecordsStatus('error');
     }
   }, []);
 
@@ -1314,7 +1314,7 @@ export default function PaymentTracking() {
     e.preventDefault();
     if (!selectedTxn) return;
 
-    setCloudStatus('syncing');
+    setRecordsStatus('syncing');
 
     try {
       const shortageVal = parseFloat(paymentData.shortage) || 0;
@@ -1546,16 +1546,16 @@ export default function PaymentTracking() {
       window.dispatchEvent(new Event('storage'));
       setShowPaymentModal(false);
       setSelectedTxn(null);
-      setCloudStatus('synced');
+      setRecordsStatus('ready');
     } catch (err) {
       console.error("Error confirming payment:", err);
-      setCloudStatus('error');
+      setRecordsStatus('error');
     }
   };
 
   const handleReversePayment = useCallback(async (txn: any) => {
     if (!txn) return;
-    setCloudStatus('syncing');
+    setRecordsStatus('syncing');
 
     try {
       if (txn.isArrival) {
@@ -1690,10 +1690,10 @@ export default function PaymentTracking() {
 
       window.dispatchEvent(new Event('storage'));
       setSelectedTxn(null);
-      setCloudStatus('synced');
+      setRecordsStatus('ready');
     } catch (err) {
       console.error("Error reversing payment status:", err);
-      setCloudStatus('error');
+      setRecordsStatus('error');
     }
   }, [allSheets, placedOrders, calculatePendingDays]);
 
@@ -1853,12 +1853,12 @@ export default function PaymentTracking() {
             </span>
             <span className={cn(
               "px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wider flex items-center gap-1.5",
-              cloudStatus === 'synced' ? "bg-emerald-50 text-emerald-600 border border-emerald-100" :
-                cloudStatus === 'syncing' ? "bg-primary/5 text-primary border border-primary/10 animate-pulse" :
+              recordsStatus === 'ready' ? "bg-surface-container text-on-surface border border-outline-variant" :
+                recordsStatus === 'syncing' ? "bg-primary/5 text-primary border border-primary/10 animate-pulse" :
                   "bg-rose-50 text-rose-500 border border-rose-100"
             )}>
-              <RefreshCw className={cn("w-3 h-3", cloudStatus === 'syncing' && "animate-spin")} />
-              {cloudStatus === 'synced' ? 'Live Cloud Synced' : cloudStatus === 'syncing' ? 'Syncing...' : 'Disconnected/Local'}
+              <RefreshCw className={cn("w-3 h-3", recordsStatus === 'syncing' && "animate-spin")} />
+              {recordsStatus === 'ready' ? 'Records loaded' : recordsStatus === 'syncing' ? 'Updating records…' : 'Records may be incomplete'}
             </span>
           </div>
           <h1 className="text-3xl font-black tracking-tight text-on-surface">Payment Hub & Ledger</h1>
@@ -2074,11 +2074,11 @@ export default function PaymentTracking() {
                 <h3 className="text-xs font-black text-emerald-800 dark:text-emerald-400 uppercase tracking-wider flex items-center gap-1.5">
                   Overdue Payments Tracker
                   <span className="bg-emerald-600 text-white text-[8px] uppercase font-black px-1.5 py-0.5 rounded-full">
-                    0 Overdue Payments
+                    0 in loaded records
                   </span>
                 </h3>
                 <p className="text-emerald-700/80 dark:text-emerald-300/80 text-[10px] font-semibold">
-                  Excellent health. No arrived transactions are aging beyond the standard 60-day cycle.
+                  No arrived transactions in the loaded records exceed the 60-day cycle.
                 </p>
               </div>
             </div>

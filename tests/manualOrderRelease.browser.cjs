@@ -9,6 +9,56 @@ async function expectInViewport(locator, width, height) {
     `Expected element within ${width} × ${height}, found ${JSON.stringify(box)}`);
 }
 
+async function checkWorkspaceHeader(page, width, height) {
+  await expectInViewport(page.getByRole('link', { name: 'Account settings', exact: true }), width, height);
+  const updates = page.getByRole('button', { name: 'Order updates', exact: true });
+  await updates.click();
+  const updatesPanel = page.getByRole('region', { name: 'Order updates' });
+  await expectInViewport(updatesPanel, width, height);
+  assert.equal(await updatesPanel.getByRole('link', { name: 'PO notification history' }).getAttribute('href'), '/settings');
+  assert.equal(await updatesPanel.getByText('Payment Record Updated', { exact: true }).count(), 0);
+  await page.keyboard.press('Escape');
+  await updatesPanel.waitFor({ state: 'hidden' });
+
+  await updates.click();
+  await updatesPanel.getByRole('link', { name: 'PO notification history' }).click();
+  await page.waitForURL('**/settings');
+  await page.getByRole('alert').filter({ hasText: 'Sign in again to see notification history.' }).waitFor();
+  assert.equal(await page.getByText('No dispatch records were returned.', { exact: true }).count(), 0);
+  await page.goto(origin + '/admin');
+
+  const searchTrigger = page.getByRole('button', { name: 'Search workspace', exact: true });
+  await searchTrigger.focus();
+  await page.keyboard.press('Enter');
+  const searchDialog = page.getByRole('dialog', { name: 'Search workspace' });
+  const input = searchDialog.getByRole('combobox', { name: 'Search records and pages' });
+  await input.waitFor();
+  assert.equal(await input.evaluate(element => element === document.activeElement), true);
+  await input.fill('fixture-does-not-exist');
+  await searchDialog.getByText(/No matches found/).waitFor();
+  await input.press('ArrowDown');
+  await input.fill('Aging & Overdue Payments');
+  await searchDialog.getByRole('option', { name: /Aging & Overdue Payments/ }).waitFor();
+  await input.press('ArrowDown');
+  await input.press('Enter');
+  await page.waitForURL('**/payments');
+  await searchDialog.waitFor({ state: 'hidden' });
+  await page.getByText('0 in loaded records', { exact: true }).waitFor();
+  await page.goto(origin + '/admin');
+  await searchTrigger.waitFor();
+  await searchTrigger.focus();
+  await page.keyboard.press('Control+k');
+  await input.waitFor();
+  await page.keyboard.press('Shift+Tab');
+  const closeSearch = searchDialog.getByRole('button', { name: 'Close search' });
+  assert.equal(await closeSearch.evaluate(element => element === document.activeElement), true);
+  await page.keyboard.press('Tab');
+  assert.equal(await input.evaluate(element => element === document.activeElement), true);
+  await page.keyboard.press('Escape');
+  await searchDialog.waitFor({ state: 'hidden' });
+  assert.equal(await searchTrigger.evaluate(element => element === document.activeElement), true);
+}
+
 async function check(browser, mobile, theme) {
   const width = mobile ? 390 : 1440;
   const height = mobile ? 844 : 900;
@@ -43,6 +93,7 @@ async function check(browser, mobile, theme) {
     const errors = [];
     page.on('pageerror', err => errors.push(err.message));
     await page.goto(origin + '/admin');
+    await checkWorkspaceHeader(page, width, height);
     const launch = page.getByRole('button', { name: 'Create Manual Order', exact: true }).filter({ visible: true }).first();
     await launch.click();
     const dialog = page.getByRole('dialog', { name: 'Manual Procurement Entry' });

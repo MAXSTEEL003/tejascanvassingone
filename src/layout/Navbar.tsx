@@ -2,16 +2,12 @@ import {
   Search, 
   Bell, 
   Settings, 
-  X, 
   ArrowRight, 
   Moon, 
   Sun, 
   Menu,
-  CheckCircle2,
-  Clock,
   ExternalLink,
   ShieldCheck,
-  Send,
   User,
   Sliders,
   Download,
@@ -20,7 +16,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
-import { useNavigate, useLocation } from 'react-router-dom';
+import { Link, useNavigate, useLocation } from 'react-router-dom';
 import React, { useEffect, useState, useRef } from 'react';
 import { getVerifiedUserRole, performSecureLogout } from '../lib/auth';
 import { useTheme } from '../hooks/useTheme';
@@ -43,6 +39,7 @@ export default function Navbar({
   const [isSettingsMenuOpen, setIsSettingsMenuOpen] = useState(false);
   const notifRef = useRef<HTMLDivElement>(null);
   const settingsRef = useRef<HTMLDivElement>(null);
+  const updatesTrigger = useRef<HTMLButtonElement>(null);
 
   // Close dropdowns on outside click
   useEffect(() => {
@@ -97,6 +94,7 @@ export default function Navbar({
     };
   }, []);
 
+  const initials = userName.trim().split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase() || 'TC';
   const roleLabel = role === 'admin' ? 'Global Procurement' : role === 'employee' ? 'Warehouse Staff' : 'Merchant Buyer';
   const showSearch = role === 'admin';
   const isAdminSide = role === 'admin' || role === 'employee' || [
@@ -107,48 +105,6 @@ export default function Navbar({
 
   const isMac = typeof window !== 'undefined' && /Mac|iPod|iPhone|iPad/.test(navigator.userAgent);
 
-  // State-driven notifications with interactive mark-as-read and clear
-  const [notificationsList, setNotificationsList] = useState([
-    {
-      id: '1',
-      title: 'WhatsApp PO Dispatched',
-      description: 'Order notification prepared for Trade Buyer.',
-      time: 'Just now',
-      unread: true,
-      type: 'dispatch',
-      path: '/settings'
-    },
-    {
-      id: '2',
-      title: 'Shipment Arrival Logged',
-      description: '24 QTLS KESHAR KALI arrival entry confirmed in ledger.',
-      time: '18m ago',
-      unread: true,
-      type: 'arrival',
-      path: '/arrival-entry'
-    },
-    {
-      id: '3',
-      title: 'Payment Record Updated',
-      description: '₹3,40,000 NEFT entry recorded for Trade Buyer.',
-      time: '1h ago',
-      unread: false,
-      type: 'payment',
-      path: '/payments'
-    }
-  ]);
-
-  const unreadCount = notificationsList.filter(n => n.unread).length;
-
-  const handleMarkAllRead = () => {
-    setNotificationsList(prev => prev.map(n => ({ ...n, unread: false })));
-  };
-
-  const handleNotificationClick = (notif: typeof notificationsList[0]) => {
-    setNotificationsList(prev => prev.map(n => n.id === notif.id ? { ...n, unread: false } : n));
-    setIsNotifOpen(false);
-    navigate(notif.path);
-  };
 
   return (
     <>
@@ -157,8 +113,8 @@ export default function Navbar({
         "pt-[env(safe-area-inset-top,0px)]",
         isSidebarCollapsed ? "md:left-20" : "md:left-64"
       )}>
-        <div className="h-16 px-4 md:px-6 flex justify-between items-center w-full">
-          <div className="flex items-center gap-2 flex-1 max-w-sm mr-2">
+        <div className="flex h-16 w-full items-center justify-between px-3 md:px-6">
+          <div className="mr-2 flex min-w-0 max-w-sm flex-1 items-center gap-2">
           {/* Mobile hamburger navigation bar toggle */}
           <button
             onClick={onToggleSidebar}
@@ -168,30 +124,23 @@ export default function Navbar({
             <Menu className="w-5 h-5 text-slate-800 dark:text-on-surface" />
           </button>
 
-          {showSearch ? (
-            <div 
+          {showSearch && (
+            <button
+              type="button"
               onClick={onSearchClick}
-              className="flex-1 relative cursor-pointer group"
+              aria-haspopup="dialog"
+              aria-keyshortcuts="Control+K Meta+K"
+              className="flex min-h-11 min-w-0 flex-1 items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-100 px-3 text-left text-sm font-medium text-slate-700 hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:bg-white/10 dark:focus-visible:outline-red-400"
             >
-              <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400 group-hover:text-primary transition-colors" />
-              <input 
-                type="text" 
-                readOnly
-                placeholder="Search orders, buyers, suppliers..." 
-                value=""
-                onChange={() => {}}
-                className="w-full bg-slate-100/80 dark:bg-white/[0.05] hover:bg-white dark:hover:bg-white/[0.08] hover:shadow-xs border border-slate-200/80 dark:border-white/10 rounded-xl py-2 pl-10 pr-4 md:pr-16 text-xs sm:text-sm outline-none transition-all cursor-pointer text-slate-900 dark:text-white placeholder:text-slate-500"
-              />
-              <div className="hidden md:flex absolute right-3 top-1/2 -translate-y-1/2 items-center gap-0.5 bg-white/90 dark:bg-surface-container-high border border-slate-200 dark:border-outline-variant px-1.5 py-0.5 rounded-md text-[9px] text-slate-500 dark:text-secondary font-mono pointer-events-none select-none shadow-2xs">
-                <span>{isMac ? '⌘' : 'Ctrl'}</span><span>K</span>
-              </div>
-            </div>
-          ) : (
-            <div className="flex-1" />
+              <Search className="size-4 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 flex-1 truncate">Search workspace</span>
+              <kbd className="hidden shrink-0 rounded border border-outline-variant px-1.5 py-0.5 text-xs font-normal text-secondary lg:block" aria-hidden="true">{isMac ? '⌘' : 'Ctrl'} K</kbd>
+            </button>
           )}
+
         </div>
 
-        <div className="flex items-center gap-2 sm:gap-3">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-3">
           {/* Grain Journey Scroll Link - Hidden for Admin Side */}
           {!isAdminSide && (
             <button
@@ -216,7 +165,7 @@ export default function Navbar({
           {/* PWA Download / Add to Home Screen Button */}
           <button
             onClick={() => window.dispatchEvent(new Event('open-pwa-install-modal'))}
-            className="btn-tactile px-2.5 py-1.5 text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/20 rounded-xl transition-all cursor-pointer flex items-center gap-1.5 text-xs font-bold shadow-2xs"
+            className="btn-tactile hidden items-center gap-1.5 rounded-xl border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-bold text-emerald-700 hover:bg-emerald-500/20 sm:flex dark:text-emerald-400"
             title="Download App / Add to Home Screen"
           >
             <Download className="w-4 h-4" />
@@ -234,107 +183,46 @@ export default function Navbar({
             {isDark ? <Sun className="w-5 h-5 text-primary" /> : <Moon className="w-5 h-5" />}
           </button>
 
-          {/* Notifications Dropdown Button */}
-          <div className="relative" ref={notifRef}>
-            <button 
-              onClick={() => {
-                setIsNotifOpen(!isNotifOpen);
-                setIsSettingsMenuOpen(false);
-              }}
-              className={cn(
-                "btn-tactile p-2 rounded-lg transition-all relative cursor-pointer",
-                isNotifOpen 
-                  ? "bg-primary/10 text-primary ring-2 ring-primary/20" 
-                  : "text-secondary hover:bg-surface-container hover:text-on-surface"
-              )}
-              title="Notifications & Alerts"
-            >
-              <Bell className="w-5 h-5" />
-              {unreadCount > 0 && (
-                <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 bg-emerald-500 rounded-full ring-2 ring-surface animate-pulse" />
-              )}
-            </button>
-
-            {/* Notification Popover */}
-            <AnimatePresence>
-              {isNotifOpen && (
-                <motion.div
-                  initial={{ opacity: 0, y: 8, scale: 0.96 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: 8, scale: 0.96 }}
-                  transition={{ duration: 0.15 }}
-                  className="absolute right-0 mt-2 w-80 sm:w-96 bg-surface-container-high border border-outline-variant rounded-2xl shadow-2xl z-50 overflow-hidden text-on-surface font-sans"
-                >
-                  <div className="p-4 border-b border-outline-variant/50 flex items-center justify-between bg-surface-container">
-                    <div className="flex items-center gap-2">
-                      <div className="p-1.5 bg-primary/10 text-primary rounded-lg">
-                        <Bell className="w-4 h-4" />
-                      </div>
-                      <div>
-                        <h4 className="text-xs font-black uppercase tracking-wider text-on-surface">Notifications</h4>
-                        <p className="text-[10px] text-secondary">{unreadCount} unread procurement updates</p>
-                      </div>
-                    </div>
-                    {unreadCount > 0 && (
-                      <button
-                        onClick={handleMarkAllRead}
-                        className="text-[10px] font-bold text-primary hover:underline flex items-center gap-1 cursor-pointer"
-                      >
-                        Mark read
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="divide-y divide-outline-variant/30 max-h-80 overflow-y-auto">
-                    {notificationsList.map((notif) => (
-                      <div
-                        key={notif.id}
-                        onClick={() => handleNotificationClick(notif)}
-                        className={cn(
-                          "p-3.5 hover:bg-surface-container transition-colors cursor-pointer flex gap-3 items-start",
-                          notif.unread ? "bg-primary/[0.04]" : ""
-                        )}
-                      >
-                        <div className={cn(
-                          "p-2 rounded-xl shrink-0 mt-0.5",
-                          notif.type === 'dispatch' ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400" :
-                          notif.type === 'arrival' ? "bg-blue-500/10 text-blue-600 dark:text-blue-400" :
-                          "bg-amber-500/10 text-amber-600 dark:text-amber-400"
-                        )}>
-                          {notif.type === 'dispatch' ? <Send className="w-3.5 h-3.5" /> :
-                           notif.type === 'arrival' ? <CheckCircle2 className="w-3.5 h-3.5" /> :
-                           <Clock className="w-3.5 h-3.5" />}
-                        </div>
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center justify-between gap-1">
-                            <p className="text-xs font-bold text-on-surface truncate">{notif.title}</p>
-                            <span className="text-[9px] text-secondary whitespace-nowrap">{notif.time}</span>
-                          </div>
-                          <p className="text-[11px] text-secondary mt-0.5 leading-snug">{notif.description}</p>
-                        </div>
-                        {notif.unread && (
-                          <span className="w-2 h-2 rounded-full bg-primary mt-2 shrink-0" />
-                        )}
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="p-3 bg-surface-container border-t border-outline-variant/50 flex gap-2">
-                    <button
-                      onClick={() => {
-                        setIsNotifOpen(false);
-                        navigate('/settings');
-                      }}
-                      className="flex-1 py-2 bg-primary/10 hover:bg-primary/15 text-primary text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Sliders className="w-3.5 h-3.5" />
-                      PO & WhatsApp Dispatcher
-                    </button>
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
+          {role === 'admin' && (
+            <div className="relative" ref={notifRef} onKeyDown={event => {
+              if (event.key === 'Escape' && isNotifOpen) {
+                event.stopPropagation();
+                setIsNotifOpen(false);
+                updatesTrigger.current?.focus();
+              }
+            }}>
+              <button
+                ref={updatesTrigger}
+                type="button"
+                aria-label="Order updates"
+                aria-expanded={isNotifOpen}
+                aria-controls="admin-order-updates"
+                onClick={() => {
+                  setIsNotifOpen(!isNotifOpen);
+                  setIsSettingsMenuOpen(false);
+                }}
+                className="grid size-11 place-items-center rounded-lg text-secondary hover:bg-surface-container focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 dark:focus-visible:outline-red-400"
+              >
+                <Bell className="size-5" aria-hidden="true" />
+              </button>
+              <section
+                id="admin-order-updates"
+                aria-labelledby="admin-order-updates-title"
+                hidden={!isNotifOpen}
+                className="fixed inset-x-3 top-[calc(4rem+env(safe-area-inset-top,0px))] z-50 rounded-2xl border border-outline-variant bg-surface-container-high p-4 text-on-surface shadow-xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80"
+              >
+                <h2 id="admin-order-updates-title" className="text-sm font-bold">Order updates</h2>
+                <div className="mt-2 space-y-1">
+                  <Link to="/miller-updates" onClick={() => setIsNotifOpen(false)} className="flex min-h-11 items-center justify-between gap-2 rounded-lg px-2 text-sm font-semibold hover:bg-surface-container focus-visible:outline-2 focus-visible:outline-red-600">
+                    Miller updates <ArrowRight className="size-4" aria-hidden="true" />
+                  </Link>
+                  <Link to="/settings" onClick={() => setIsNotifOpen(false)} className="flex min-h-11 items-center justify-between gap-2 rounded-lg px-2 text-sm font-semibold hover:bg-surface-container focus-visible:outline-2 focus-visible:outline-red-600">
+                    PO notification history <ArrowRight className="size-4" aria-hidden="true" />
+                  </Link>
+                </div>
+              </section>
+            </div>
+          )}
 
           {/* Settings Button & Quick Menu */}
           <div className="relative" ref={settingsRef}>
@@ -484,28 +372,19 @@ export default function Navbar({
             </AnimatePresence>
           </div>
 
-          <div className="h-8 w-px bg-outline-variant mx-1" />
+          <div className="mx-1 hidden h-8 w-px bg-outline-variant sm:block" />
 
-          {/* User Profile Info */}
-          <div 
-            onClick={() => {
-              if (role === 'employee') navigate('/employee/profile');
-              else if (role === 'merchant') navigate('/profile');
-              else navigate('/settings');
-            }}
-            className="flex items-center gap-3 cursor-pointer p-1 rounded-xl hover:bg-surface-container transition-colors"
-            title="Account & Profile Settings"
+          <Link
+            to={role === 'employee' ? '/employee/profile' : role === 'merchant' ? '/profile' : '/settings'}
+            aria-label="Account settings"
+            className="flex min-h-11 min-w-11 items-center justify-center gap-3 rounded-xl p-1 hover:bg-surface-container focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 dark:focus-visible:outline-red-400"
           >
-            <div className="text-right hidden sm:block">
+            <div className="hidden text-right sm:block">
               <p className="text-sm font-bold text-on-surface">{userName}</p>
-              <p className="text-[10px] text-secondary uppercase font-semibold">{roleLabel}</p>
+              <p className="text-[10px] font-semibold uppercase text-secondary">{roleLabel}</p>
             </div>
-            <img 
-              src="https://lh3.googleusercontent.com/aida-public/AB6AXuDIq0tLEZQFll3PlxDAWYU5NZDulRQuTkou4IdyJPF7J7ToGRePTsWb-9HGpBfjMIJATQi_xfNihKS4ndbgoB5Fk4zubHFLRrCOxO9SZEqlcu6xM8C_GKwTvQPEuvmE0nRolDYLqEp2zlX9WC-HYM7KopOezQrtNToQ8Bh_kCq2NKayN3rcIugwabuwGzZnpRvkp0Jn2jFpFZV5_AgNEmi-h5jFnKxOYKmj8K7Ot-o329rSj-5TbhG1xm6HNoZaADmIqKv9Q8o4Dipd" 
-              alt="Avatar" 
-              className="w-8 h-8 rounded-full border border-outline-variant"
-            />
-          </div>
+            <span aria-hidden="true" className="grid size-8 shrink-0 place-items-center rounded-full border border-outline-variant bg-surface-container text-xs font-bold text-on-surface">{initials}</span>
+          </Link>
         </div>
         </div>
       </header>
