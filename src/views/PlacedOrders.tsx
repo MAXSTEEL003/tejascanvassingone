@@ -1,4 +1,10 @@
 import { fetchAdmin } from '../lib/auth';
+import {
+  isOrderArrived, isOrderDelivered, isOrderDispatched, isOrderConfirmed,
+  matchesBuyerOrder, normalizeBuyerOrderSearch, type BuyerOrderStatus,
+} from '../utils/buyerOrderFilters';
+
+export { isOrderArrived, isOrderDelivered, isOrderDispatched, isOrderConfirmed } from '../utils/buyerOrderFilters';
 import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
 import { getPoEmailStatus, getPoWhatsAppStatus, recordPoDraftOpened } from '../utils/poNotificationStatus';
 import { buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
@@ -280,65 +286,11 @@ export const getOrderBagImage = (order: any): string => {
   return '/images/keshar_kali.png';
 };
 
-export const isOrderArrived = (order: any): boolean => {
-  if (!order) return false;
-  const statusStr = String(order.status || '').toLowerCase().trim();
-  const progress = Number(order.progress) || 0;
-  if (statusStr === 'arrived' || statusStr === 'delivered' || progress >= 100) {
-    return true;
-  }
-  if (order.arrivalHistory && Array.isArray(order.arrivalHistory) && order.arrivalHistory.length > 0) {
-    const totalArrived = order.arrivalHistory.reduce((sum: number, h: any) => sum + (Number(h.qty) || 0), 0);
-    const ordered = Number(order.totalQty || order.qty) || 0;
-    if (ordered > 0 && totalArrived >= ordered) return true;
-  }
-  return false;
-};
-
-export const isOrderDelivered = (order: any): boolean => {
-  if (!order) return false;
-  const s = String(order.status || '').toLowerCase().trim();
-  const p = Number(order.progress) || 0;
-  return isOrderArrived(order) || s === 'arrived' || s === 'delivered' || s === 'unloaded' || s === 'completed' || p >= 100;
-};
-
-export const isOrderDispatched = (order: any): boolean => {
-  if (!order) return false;
-  if (isOrderDelivered(order)) return true;
-  const s = String(order.status || '').toLowerCase().trim();
-  const p = Number(order.progress) || 0;
-  const hasTruck = Boolean(order.truckNo || order.vehicleNo || order.lorryNo);
-  return s === 'in transit' || s === 'dispatched' || s === 'loaded' || s === 'partial arrival' || (p >= 50 && p < 100) || hasTruck;
-};
-
 export const isOrderApproaching = (order: any): boolean => {
   if (!order) return false;
   const s = String(order.status || '').toLowerCase().trim();
   const p = Number(order.progress) || 0;
   return s === 'out for delivery' || s === 'approaching' || (s === 'in transit' && p >= 75);
-};
-
-export const isOrderConfirmed = (order: any): boolean => {
-  if (!order) return false;
-  if (isOrderDispatched(order)) return true;
-  const s = String(order.status || '').toLowerCase().trim();
-  const p = Number(order.progress) || 0;
-  return (
-    s === 'confirmed' ||
-    s === 'accepted' ||
-    s === 'approved' ||
-    s === 'awaiting grouping' ||
-    s === 'awaiting settlement' ||
-    s === 'pending loading' ||
-    s === 'po sent' ||
-    s === 'po generated' ||
-    s === 'po dispatched' ||
-    Boolean(order.parentBatchId) ||
-    Boolean(order.isGroupedBatch) ||
-    Boolean(order.poAcknowledged) ||
-    Boolean(order.acknowledgedAt) ||
-    p >= 25
-  );
 };
 
 export const buildOrderTimelineSteps = (order: any) => {
@@ -410,47 +362,34 @@ export const buildOrderTimelineSteps = (order: any) => {
   ];
 };
 
-function MerchantOrdersView({ 
-  orders, 
-  isLoading, 
+type BuyerOrderFilters = { search: string; status: BuyerOrderStatus };
+type BuyerOrderIssue = 'session' | 'access' | 'unavailable' | 'load-more';
+const emptyBuyerOrderFilters: BuyerOrderFilters = { search: '', status: 'ALL' };
+
+function MerchantOrdersView({
+  orders,
+  isLoading,
+  issue,
+  filters,
+  onFilterChange,
   onRefresh,
   onLoadMore,
   sortOrder,
   onSortOrderChange,
-}: { 
-  orders: any[], 
-  isLoading: boolean, 
-  onRefresh: () => void,
-  onLoadMore?: () => void,
-  sortOrder: OrderPlacementSortDirection,
-  onSortOrderChange: (nextSort: OrderPlacementSortDirection) => void,
+}: {
+  orders: any[];
+  isLoading: boolean;
+  issue: BuyerOrderIssue | null;
+  filters: BuyerOrderFilters;
+  onFilterChange: (filters: BuyerOrderFilters, debounce?: boolean) => void;
+  onRefresh: () => void;
+  onLoadMore?: () => void;
+  sortOrder: OrderPlacementSortDirection;
+  onSortOrderChange: (nextSort: OrderPlacementSortDirection) => void;
 }) {
   const [expandedOrderId, setExpandedOrderId] = useState<string | null>(null);
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'CONFIRMED' | 'DISPATCHED' | 'DELIVERED'>('ALL');
-  const [searchQuery, setSearchQuery] = useState('');
   const navigate = useNavigate();
-
-  // Filtered orders list using comprehensive status checking
-  const filteredOrders = orders.filter(order => {
-    const isDelivered = isOrderDelivered(order);
-    const isDispatched = isOrderDispatched(order);
-    const isConfirmed = isOrderConfirmed(order);
-    const isPending = !isDelivered && !isDispatched && !isConfirmed;
-
-    if (statusFilter === 'PENDING' && !isPending) return false;
-    if (statusFilter === 'CONFIRMED' && !isConfirmed) return false;
-    if (statusFilter === 'DISPATCHED' && !isDispatched) return false;
-    if (statusFilter === 'DELIVERED' && !isDelivered) return false;
-
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      const matchBill = String(order.billNo ?? order.id ?? '').toLowerCase().includes(q);
-      const matchItems = String(order.items ?? order.product ?? '').toLowerCase().includes(q);
-      const matchSupplier = String(order.supplier ?? '').toLowerCase().includes(q);
-      if (!matchBill && !matchItems && !matchSupplier) return false;
-    }
-    return true;
-  });
+  const hasFilters = filters.search.trim() !== '' || filters.status !== 'ALL';
 
   const getOrderStatusPill = (statusStr: string, progress: number = 0, order?: any) => {
     if (order) {
@@ -519,20 +458,21 @@ function MerchantOrdersView({
 
       {/* Filter Pills matching Screen 7 */}
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-        {[
-          { id: 'ALL', label: `All (${orders.length})` },
+        {([
+          { id: 'ALL', label: 'All' },
           { id: 'PENDING', label: 'Pending' },
           { id: 'CONFIRMED', label: 'Confirmed' },
           { id: 'DISPATCHED', label: 'Dispatched' },
           { id: 'DELIVERED', label: 'Delivered' },
-        ].map((f) => (
+        ] as const).map((f) => (
           <button
             key={f.id}
             type="button"
-            onClick={() => setStatusFilter(f.id as any)}
+            onClick={() => onFilterChange({ ...filters, status: f.id })}
+            aria-pressed={filters.status === f.id}
             className={cn(
               "px-3 py-1.5 rounded-full text-xs font-bold transition-all whitespace-nowrap cursor-pointer",
-              statusFilter === f.id
+              filters.status === f.id
                 ? "bg-[#C22424] text-white shadow-xs"
                 : "bg-white dark:bg-[#141414] text-[#111827] dark:text-neutral-300 border border-[#E5E7EB] dark:border-[#262626] hover:bg-neutral-50"
             )}
@@ -547,9 +487,11 @@ function MerchantOrdersView({
         <div className="relative flex-1">
           <Search className="w-4 h-4 text-[#6B7280] absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            type="search"
+            aria-label="Search your orders"
+            maxLength={160}
+            value={filters.search}
+            onChange={event => onFilterChange({ ...filters, search: event.target.value }, true)}
             placeholder="Search by Order ID, rice variety..."
             className="w-full pl-9 pr-4 py-2 bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-xl text-xs text-[#111827] dark:text-white outline-none focus:border-[#C22424] shadow-2xs"
           />
@@ -566,24 +508,50 @@ function MerchantOrdersView({
         </button>
       </div>
 
-      {/* Orders List matching Screen 7 Cards */}
+      {issue && (
+        <div className="space-y-3 rounded-2xl border border-outline-variant bg-surface p-5 text-on-surface">
+          <div role="alert">
+            <h2 className="text-sm font-bold">
+              {issue === 'session' ? 'Your session has expired' : issue === 'access' ? 'Order access unavailable' : issue === 'load-more' ? 'Couldn’t load more orders' : 'Couldn’t load your order history'}
+            </h2>
+            <p className="mt-1 text-sm text-secondary">
+              {issue === 'session' ? 'Sign in again to view your orders.' : issue === 'access' ? 'This account doesn’t have access to buyer orders. Contact the Broker Desk for help.' : issue === 'unavailable' && orders.length > 0 ? 'Showing your available requests. Your full order history is temporarily unavailable.' : 'Check your connection and try again.'}
+            </p>
+          </div>
+          {issue === 'access' ? (
+            <a href="tel:+919916416995" className="inline-flex min-h-11 items-center text-sm font-semibold text-primary underline underline-offset-4">Call the Broker Desk</a>
+          ) : (
+            <button
+              type="button"
+              disabled={isLoading}
+              onClick={issue === 'session' ? () => navigate('/login?portal=merchant&redirect=%2Fmy-orders') : issue === 'load-more' ? onLoadMore : onRefresh}
+              className="min-h-11 rounded-lg bg-[#C22424] px-4 text-sm font-semibold text-white disabled:opacity-60"
+            >
+              {issue === 'session' ? 'Sign in again' : 'Retry'}
+            </button>
+          )}
+        </div>
+      )}
+
       {isLoading && orders.length === 0 ? (
         <PageFallback fullScreen={false} label="Loading orders..." />
-      ) : filteredOrders.length === 0 ? (
-        <div className="bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-2xl p-8 text-center space-y-3 shadow-xs">
-          <Package className="w-8 h-8 mx-auto text-neutral-300" />
-          <p className="text-xs font-bold text-[#6B7280]">No orders found matching this filter.</p>
-          <button
-            type="button"
-            onClick={() => navigate('/store')}
-            className="text-xs font-bold text-[#C22424] hover:underline cursor-pointer"
-          >
-            Explore Rice Catalog
-          </button>
-        </div>
+      ) : orders.length === 0 ? (
+        !issue && (
+          <div className="space-y-3 rounded-2xl border border-outline-variant bg-surface p-8 text-center text-on-surface">
+            <Package aria-hidden="true" className="mx-auto size-8 text-secondary" />
+            <p role="status" className="text-sm font-semibold">{hasFilters ? 'No orders match these filters.' : 'You haven’t placed any orders yet.'}</p>
+            <button
+              type="button"
+              onClick={() => hasFilters ? onFilterChange(emptyBuyerOrderFilters) : navigate('/store')}
+              className="min-h-11 rounded-lg px-3 text-sm font-semibold text-primary underline underline-offset-4"
+            >
+              {hasFilters ? 'Clear filters' : 'Explore Rice Catalog'}
+            </button>
+          </div>
+        )
       ) : (
         <div className="space-y-3">
-          {filteredOrders.map((order) => {
+          {orders.map((order) => {
             const parseNum = (val: any): number => {
               if (typeof val === 'number') return isNaN(val) ? 0 : val;
               if (!val) return 0;
@@ -831,7 +799,7 @@ function MerchantOrdersView({
           })}
         </div>
       )}
-      {onLoadMore && (
+      {onLoadMore && issue !== 'load-more' && (
         <button type="button" disabled={isLoading} onClick={onLoadMore}
           className="mx-auto block rounded-xl bg-[#C22424] px-5 py-3 text-sm font-semibold text-white disabled:opacity-60">
           {isLoading ? 'Loading…' : 'Load More Orders'}
@@ -863,7 +831,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
   );
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [currentPlacedOrders, setCurrentPlacedOrders] = useState<any[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(isMerchant);
   const [supplierFilter, setSupplierFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'arrived' | 'in_transit'>('all');
   const [sortOrder, setSortOrder] = useState<OrderPlacementSortDirection>('newest');
@@ -2174,6 +2142,10 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
   };
 
   const [buyerAfter, setBuyerAfter] = useState<string | null>(null);
+  const [buyerIssue, setBuyerIssue] = useState<BuyerOrderIssue | null>(null);
+  const [buyerFilters, setBuyerFilters] = useState(emptyBuyerOrderFilters);
+  const buyerFiltersRef = React.useRef(emptyBuyerOrderFilters);
+  const buyerSearchTimer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const buyerRequest = React.useRef(0);
   const buyerSession = React.useRef('');
   const sessionKey = () => JSON.stringify([auth.currentUser?.uid, localStorage.getItem('userId')]);
@@ -2191,7 +2163,11 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       // Verified Buyers use the server-side buyer projection (/api/buyer/my-orders) exclusively
       // so grouped PO documents never cross the Firestore wire with sibling buyers' private fields.
       if (isMerchant) {
+        clearTimeout(buyerSearchTimer.current);
+        const { search, status } = buyerFiltersRef.current;
+        const normalizedSearch = normalizeBuyerOrderSearch(search);
         setIsLoading(true);
+        setBuyerIssue(null);
         let token: string | null = null;
         try {
           if (typeof auth.authStateReady === 'function') {
@@ -2212,39 +2188,43 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
           after = null;
         }
         if (!after) setBuyerAfter(null);
-        if (token) {
-          try {
-            const url =
-              '/api/buyer/my-orders?limit=50&sortOrder=' +
-              encodeURIComponent(activeSort) +
-              (after ? '&after=' + encodeURIComponent(after) : '');
-            const res = await fetch(url, {
-              headers: { Authorization: `Bearer ${token}` },
-              cache: 'no-store',
-            });
+        if (!token) {
+          setCurrentPlacedOrders([]);
+          setBuyerAfter(null);
+          setBuyerIssue('session');
+          return;
+        }
+        try {
+          const query = new URLSearchParams({ limit: '50', sortOrder: activeSort });
+          if (normalizedSearch) query.set('q', normalizedSearch);
+          if (status !== 'ALL') query.set('status', status);
+          if (after) query.set('after', after);
+          const res = await fetch(`/api/buyer/my-orders?${query}`, {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
+          });
+          if (!stillCurrent()) return;
+          if (res.ok) {
+            const payload = await res.json();
             if (!stillCurrent()) return;
-            if (res.ok) {
-              const payload = await res.json();
-              if (!stillCurrent()) return;
-              if (payload?.success && Array.isArray(payload.orders)) {
-                setCurrentPlacedOrders(prev => after ? [...prev, ...payload.orders] : payload.orders);
-                setBuyerAfter(payload.nextAfter ?? null);
-                return;
-              }
-            }
-            if (res.status === 401 || res.status === 403) {
-              setBuyerAfter(null);
-              setCurrentPlacedOrders([]);
+            if (payload?.success && Array.isArray(payload.orders)) {
+              setCurrentPlacedOrders(prev => after ? [...prev, ...payload.orders] : payload.orders);
+              setBuyerAfter(payload.nextAfter ?? null);
               return;
             }
-          } catch (apiErr) {
-            console.warn('Buyer My Orders projection endpoint unavailable:', apiErr);
           }
+          if (res.status === 401 || res.status === 403) {
+            setBuyerAfter(null);
+            setCurrentPlacedOrders([]);
+            setBuyerIssue(res.status === 401 ? 'session' : 'access');
+            return;
+          }
+        } catch (apiErr) {
+          console.warn('Buyer My Orders projection endpoint unavailable:', apiErr);
         }
         if (!stillCurrent()) return;
         if (after) {
-          setToastMessage('Could not load more orders. Please try again.');
-          setTimeout(() => setToastMessage(null), 4000);
+          setBuyerIssue('load-more');
           return;
         }
 
@@ -2253,8 +2233,12 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         const ownProcs = await getCollectionDocs('procurement_requests', false).catch(() => []);
         const filteredOwnProcs = (ownProcs || []).filter(
           (p: any) => p && uid && (String(p.buyerId || '') === uid || String(p.userId || '') === uid)
+            && matchesBuyerOrder(p, normalizedSearch, status)
         );
-        if (stillCurrent()) setCurrentPlacedOrders(sortOrdersByPlacement(filteredOwnProcs, activeSort));
+        if (stillCurrent()) {
+          setCurrentPlacedOrders(sortOrdersByPlacement(filteredOwnProcs, activeSort));
+          setBuyerIssue('unavailable');
+        }
         return;
       }
 
@@ -2391,10 +2375,30 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     }
   };
 
+  const updateBuyerFilters = (filters: BuyerOrderFilters, debounce = false) => {
+    const previous = buyerFiltersRef.current;
+    buyerFiltersRef.current = filters;
+    setBuyerFilters(filters);
+    if (previous.status === filters.status &&
+        normalizeBuyerOrderSearch(previous.search) === normalizeBuyerOrderSearch(filters.search)) return;
+
+    clearTimeout(buyerSearchTimer.current);
+    buyerRequest.current++;
+    setCurrentPlacedOrders([]);
+    setBuyerAfter(null);
+    setBuyerIssue(null);
+    setIsLoading(true);
+    if (debounce) buyerSearchTimer.current = setTimeout(() => { void loadOrders(); }, 300);
+    else void loadOrders();
+  };
+
   useEffect(() => {
     perfMark('placed_orders:mounted');
     loadOrders();
-    return () => { buyerRequest.current++; };
+    return () => {
+      clearTimeout(buyerSearchTimer.current);
+      buyerRequest.current++;
+    };
   }, [isMerchant]);
 
   // Real-time Firestore listeners for immediate cross-device sync (debounced & seeded without redundant forceFresh downloads)
@@ -3669,12 +3673,16 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         <MerchantOrdersView 
           orders={currentPlacedOrders} 
           isLoading={isLoading} 
+          issue={buyerIssue}
+          filters={buyerFilters}
+          onFilterChange={updateBuyerFilters}
           onRefresh={() => loadOrders(true)}
           onLoadMore={buyerAfter ? () => loadOrders(false, buyerAfter) : undefined}
           sortOrder={sortOrder}
           onSortOrderChange={(nextSort) => {
             sortOrderRef.current = nextSort;
             setSortOrder(nextSort);
+            setCurrentPlacedOrders([]);
             setBuyerAfter(null);
             loadOrders(true, null, nextSort);
           }}

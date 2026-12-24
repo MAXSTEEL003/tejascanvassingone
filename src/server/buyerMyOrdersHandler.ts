@@ -2,6 +2,7 @@ import type express from "express";
 import { getFirestore as getAdminFirestore, type Query } from "firebase-admin/firestore";
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
 import { getFirebaseAdminApp } from "../../api/firebaseTokenVerifier.js";
+import { normalizeBuyerOrderSearch, normalizeBuyerOrderStatus } from "../utils/buyerOrderFilters.js";
 import {
   normalizeSortDirection,
   projectBuyerMyOrders,
@@ -419,6 +420,9 @@ export async function handleBuyerMyOrdersRequest(
   const limit = Math.min(Math.max(Math.floor(Number(req.query.limit) || 25), 1), 50);
   const cursor = Math.max(Math.floor(Number(req.query.cursor) || 0), 0);
   const sortOrder: OrderSortDirection = normalizeSortDirection(req.query.sortOrder ?? req.query.sort);
+  const search = normalizeBuyerOrderSearch(req.query.q);
+  const status = normalizeBuyerOrderStatus(req.query.status);
+  const isFiltered = search !== '' || status !== 'ALL';
   let after: [number, string] | undefined;
   if (req.query.after !== undefined) {
     try {
@@ -434,7 +438,8 @@ export async function handleBuyerMyOrdersRequest(
   }
 
   try {
-    const usePagePlan = defaults && !deps.fetchBuyerScopedRecords;
+    const useLiveArrivals = defaults && !deps.fetchBuyerScopedRecords;
+    const usePagePlan = useLiveArrivals && !isFiltered;
     if (usePagePlan && after) {
       const fastPage = await defaults.fetchPlannedPage(caller, sortOrder, after, limit).catch(() => null);
       if (fastPage) return res.json({ success: true, ...fastPage });
@@ -442,18 +447,22 @@ export async function handleBuyerMyOrdersRequest(
 
     let entries: BuyerOrderPageEntry[] = [];
     const records = await fetchRecords(caller, 250);
-    const params = { caller, ...records, limit, cursor, after, sortOrder };
+    const params = { caller, ...records, limit, cursor, after, sortOrder, search, status };
+    let arrivalCandidates: string[] = [];
     let projection = projectBuyerMyOrders({
       ...params,
       collectPageEntries: usePagePlan ? rows => { entries = rows; } : undefined,
+      collectArrivalCandidates: useLiveArrivals && isFiltered
+        ? rows => { arrivalCandidates = pageArrivalRefs(rows); }
+        : undefined,
     });
-    if (usePagePlan) {
-      const refs = pageArrivalRefs(projection.orders);
+    if (useLiveArrivals) {
+      const refs = isFiltered ? arrivalCandidates : pageArrivalRefs(projection.orders);
       if (refs.length) {
         const arrivals = await defaults.fetchPageArrivals(refs);
         if (arrivals.length) projection = projectBuyerMyOrders({ ...params, arrivals });
       }
-      if (projection.hasMore) await defaults.savePagePlan(caller, sortOrder, entries).catch(() => {});
+      if (usePagePlan && projection.hasMore) await defaults.savePagePlan(caller, sortOrder, entries).catch(() => {});
     }
     return res.json({ success: true, ...projection });
   } catch {

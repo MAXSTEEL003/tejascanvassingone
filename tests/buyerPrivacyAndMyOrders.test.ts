@@ -320,6 +320,43 @@ async function run() {
       assert.equal(res.status, 400);
     });
 
+    await test("Buyer search and status apply before pagination, including arrival-only delivery status", () => {
+      const records = {
+        caller: { uid: "BUY-A" },
+        procurementRequests: [],
+        placedOrders: [
+          ...Array.from({ length: 52 }, (_, i) => ({
+            id: `pending-${i}`, buyerId: "BUY-A", product: "Test Basmati",
+            status: "Pending Approval", progress: 15, placedAt: "2026-06-01T00:00:00Z",
+          })),
+          {
+            id: "older-batch", placedAt: "2026-01-01T00:00:00Z",
+            originalOrders: [
+              { id: "mine", buyerId: "BUY-A", product: "Test Basmati" },
+              { id: "sibling", buyerId: "BUY-B", product: "Test Basmati", status: "Delivered" },
+            ],
+          },
+          {
+            id: "oldest", buyerId: "BUY-A", product: "Test Basmati",
+            status: "Delivered", placedAt: "2025-01-01T00:00:00Z",
+          },
+        ],
+        arrivals: [{ purchaseOrderNo: "mine", dateOfArrival: "2026-02-01", billNo: "TEST-BILL" }],
+      };
+
+      assert.equal(projectBuyerMyOrders({ ...records, limit: 50 }).orders.some(row => row.id === "mine"), false);
+      const filters = { search: "test basmati", status: "DELIVERED", limit: 1 } as const;
+      const first = projectBuyerMyOrders({ ...records, ...filters });
+      assert.equal(first.totalCount, 2);
+      assert.deepEqual(first.orders.map(row => row.id), ["mine"]);
+      assert.ok(first.nextAfter);
+      const second = projectBuyerMyOrders({ ...records, ...filters, after: JSON.parse(first.nextAfter) });
+      assert.deepEqual(second.orders.map(row => row.id), ["oldest"]);
+      assert.equal(second.nextAfter, null);
+      const byBill = projectBuyerMyOrders({ ...records, search: "test-bill" });
+      assert.deepEqual(byBill.orders.map(row => row.id), ["mine"]);
+    });
+
     await test("5. Bounded pagination limits page size to max 50 and iterates cursor deterministically", () => {
       const manyProcs = Array.from({ length: 65 }, (_, i) => ({
         id: `PR-${i + 1}`,
@@ -562,7 +599,7 @@ async function run() {
     await test("9. PlacedOrders.tsx preserves remote nextAfter/race guards and exposes Newest/Oldest sorting", () => {
       const placedSrc = fs.readFileSync(path.join(process.cwd(), "src", "views", "PlacedOrders.tsx"), "utf8");
       assert.ok(placedSrc.includes("sortOrdersByPlacement(list, sortOrder)"));
-      assert.ok(placedSrc.includes("encodeURIComponent(activeSort)"));
+      assert.ok(placedSrc.includes("sortOrder: activeSort"));
       assert.ok(placedSrc.includes("payload.nextAfter"));
       assert.ok(placedSrc.includes("stillCurrent()"));
       assert.ok(placedSrc.includes("sortOrderRef.current = nextSort"));

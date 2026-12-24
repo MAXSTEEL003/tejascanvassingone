@@ -27,7 +27,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR, resolveBuyerProfile, syncCurrentMerchantProfile } from '../lib/utils';
-import { auth, getCollectionDocs, getCurrentCallerRole, setCollectionDoc, addCollectionDoc } from '../lib/firebase';
+import { auth, getCollectionDocs, getCurrentCallerRole, getLiveCatalogProducts, setCollectionDoc, addCollectionDoc } from '../lib/firebase';
 import PageFallback from '../components/PageFallback';
 import { useCart } from '../context/CartContext';
 import RicePouchGraphic from '../components/RicePouchGraphic';
@@ -348,7 +348,8 @@ export default function StoreManagement() {
   const [sortBy, setSortBy] = useState<'featured' | 'price-asc' | 'price-desc' | 'name'>('featured');
   const [dbOrders, setDbOrders] = useState<any[]>([]);
   const [dbProcurements, setDbProcurements] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [catalogStatus, setCatalogStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading');
+  const [catalogRetry, setCatalogRetry] = useState(0);
   const [productsList, setProductsList] = useState<any[]>(() => {
     try {
       const raw = localStorage.getItem('product_inventory');
@@ -726,8 +727,12 @@ export default function StoreManagement() {
 
   // Load products from inventory on mount and sync on updates
   useEffect(() => {
+    let currentRequest = 0;
     const listProducts = async () => {
+      const request = ++currentRequest;
+      setCatalogStatus('loading');
       try {
+        const callerRole = getCurrentCallerRole();
         let deletedSet = new Set<string>();
         try {
           const rawDel = localStorage.getItem('deleted_product_inventory_ids');
@@ -750,8 +755,12 @@ export default function StoreManagement() {
           return pid ? deletedSet.has(pid) : false;
         };
 
-        const live = await getCollectionDocs('product_inventory').catch(() => []);
-        const rawLocal = localStorage.getItem('product_inventory');
+        // Admin edits are optimistic while the Firestore write is still in flight.
+        const rawLocal = callerRole === 'admin' || callerRole === 'employee'
+          ? localStorage.getItem('product_inventory')
+          : null;
+        const live = await getLiveCatalogProducts();
+        if (request !== currentRequest) return;
         let local: any[] = [];
         if (rawLocal) {
           try {
@@ -808,10 +817,10 @@ export default function StoreManagement() {
             }
           } catch (e) {}
         }
-        const callerRole = getCurrentCallerRole();
         const cloudStakeholders = (callerRole === 'admin' || callerRole === 'employee')
           ? await getCollectionDocs('stakeholders').catch(() => [])
           : [];
+        if (request !== currentRequest) return;
         (cloudStakeholders || []).forEach((cs: any) => {
           if (cs && (cs.type === 'suppliers' || String(cs.id || '').startsWith('SUP')) && cs.name) {
             const exists = loadedSuppliers.find(s => s.id === cs.id);
@@ -870,10 +879,13 @@ export default function StoreManagement() {
           });
         } else {
           setProductsList([]);
+          localStorage.setItem('product_inventory', '[]');
         }
+        setCatalogStatus('ready');
       } catch (err) {
+        if (request !== currentRequest) return;
         console.error("Failed to load products from database:", err);
-        setProductsList([]);
+        setCatalogStatus('unavailable');
       }
     };
     listProducts();
@@ -881,16 +893,21 @@ export default function StoreManagement() {
     const handleInventoryChange = () => {
       listProducts();
     };
+    const handleStorageChange = (event: StorageEvent) => {
+      if (event.key === null || event.key === 'product_inventory' || event.key === 'deleted_product_inventory_ids' ||
+          event.key === 'stakeholders_v2' || event.key === 'registered_suppliers') listProducts();
+    };
 
-    window.addEventListener('storage', handleInventoryChange);
+    window.addEventListener('storage', handleStorageChange);
     window.addEventListener('inventory-updated', handleInventoryChange);
     window.addEventListener('stakeholders-updated', handleInventoryChange);
     return () => {
-      window.removeEventListener('storage', handleInventoryChange);
+      currentRequest++;
+      window.removeEventListener('storage', handleStorageChange);
       window.removeEventListener('inventory-updated', handleInventoryChange);
       window.removeEventListener('stakeholders-updated', handleInventoryChange);
     };
-  }, []);
+  }, [catalogRetry]);
 
   // Stagger animation variables
   const containerVariants = {
@@ -930,10 +947,6 @@ export default function StoreManagement() {
         }
       } catch (err) {
         console.error('Failed to load store metadata:', err);
-      } finally {
-        if (isMounted) {
-          setLoading(false);
-        }
       }
     }
     loadData();
@@ -1177,10 +1190,6 @@ export default function StoreManagement() {
 
   // If non-merchant visits the store, allow full browsing with an unobtrusive preview banner
   const isAdminOrStaff = userRole === 'admin' || userRole === 'employee' || userRole === 'officer';
-
-  if (loading && productsList.length === 0) {
-    return <PageFallback fullScreen={false} label="Loading products..." />;
-  }
 
   const activeDeliveryLocation = deliveryLocations.find(l => l.id === selectedLocationId) || deliveryLocations[0];
 
@@ -1433,27 +1442,51 @@ export default function StoreManagement() {
             <div id="rice-collection" />
 
             {/* --- RESPONSIVE PRODUCT CARDS (2-Col Mobile, 3-Col Tablet, 4-Col Desktop) --- */}
-            {filteredProducts.length === 0 ? (
+            {catalogStatus === 'unavailable' && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-outline-variant bg-surface p-4 text-on-surface">
+                <div role="alert">
+                  <p className="text-sm font-semibold">Catalog unavailable</p>
+                  <p className="mt-1 text-sm text-secondary">
+                    {productsList.length > 0 ? 'Showing the last loaded catalog. Prices and availability may have changed.' : 'We couldn’t load the rice catalog. Check your connection and try again.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCatalogRetry(attempt => attempt + 1)}
+                  className="min-h-11 rounded-lg bg-[#C22424] px-4 text-sm font-semibold text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {filteredProducts.length === 0 && catalogStatus === 'loading' && (
+              <PageFallback fullScreen={false} label="Loading products..." />
+            )}
+            {filteredProducts.length === 0 && catalogStatus === 'ready' && (
               <div className="flex flex-col items-center justify-center py-12 text-center space-y-3 bg-white dark:bg-[#141414] rounded-2xl border border-dashed border-[#E5E7EB] dark:border-[#262626] p-6 shadow-xs">
                 <div className="w-10 h-10 bg-red-50 dark:bg-red-950/40 text-[#C22424] rounded-xl flex items-center justify-center border border-red-200 shadow-xs">
                   <Store className="w-5 h-5" />
                 </div>
-                <div className="space-y-0.5 max-w-sm">
-                  <p className="text-xs font-bold text-neutral-900 dark:text-white tracking-tight">No Products Available</p>
-                  <p className="text-neutral-500 dark:text-neutral-400 text-[11px] leading-relaxed">
-                    Currently, there are no grain products matching your selection.
+                <div role="status" className="space-y-1 max-w-sm">
+                  <p className="text-sm font-bold text-neutral-900 dark:text-white">
+                    {productsList.length ? 'No products match your filters' : 'No products are listed yet'}
+                  </p>
+                  <p className="text-neutral-600 dark:text-neutral-300 text-sm leading-relaxed">
+                    {productsList.length ? 'Clear your search or select another variety.' : 'Check back later for available rice varieties.'}
                   </p>
                 </div>
-                {selectedCategory !== 'All' || searchQuery.trim() !== '' ? (
+                {productsList.length > 0 && (
                   <button
+                    type="button"
                     onClick={() => { setSearchQuery(''); setSelectedCategory('All'); setSearchParams({}); }}
-                    className="mt-1 px-3.5 py-1.5 bg-[#C22424] hover:bg-[#A81C1C] text-white rounded-lg text-xs font-bold cursor-pointer transition-all active:scale-95 shadow-2xs"
+                    className="mt-1 min-h-11 px-4 bg-[#C22424] hover:bg-[#A81C1C] text-white rounded-lg text-sm font-semibold"
                   >
-                    Reset Filters
+                    Clear filters
                   </button>
-                ) : null}
+                )}
               </div>
-            ) : (
+            )}
+            {filteredProducts.length > 0 && (
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 sm:gap-2.5">
                 {filteredProducts.map((product) => {
                   const unitPrice = product.price || 3850;

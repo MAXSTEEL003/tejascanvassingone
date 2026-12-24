@@ -239,17 +239,23 @@ export function getFirebaseAdminApp(): App | null {
     }
   }
 
-  // 4. Local Firebase Auth / Firestore Emulator mode (strictly opt-in via FIREBASE_AUTH_EMULATOR_HOST in non-Vercel local dev/test)
+  // The isolated local preview uses a demo project and two loopback emulators.
+  // Hosted previews still require credentials for their configured staging project.
+  const loopbackEmulator = /^(127\.0\.0\.1|localhost):\d+$/;
+  const isLocalDemoPreview = projectId.startsWith("demo-") &&
+    process.env.NOTIFICATION_DRY_RUN === "true" &&
+    loopbackEmulator.test(process.env.FIREBASE_AUTH_EMULATOR_HOST || "") &&
+    loopbackEmulator.test(process.env.FIRESTORE_EMULATOR_HOST || "");
   const isLocalAuthEmulator = Boolean(
     process.env.FIREBASE_AUTH_EMULATOR_HOST &&
-    !isPreview &&
+    (!isPreview || isLocalDemoPreview) &&
     process.env.VERCEL !== "1" &&
     process.env.VERCEL_ENV !== "production" &&
     process.env.NODE_ENV !== "production"
   );
   if (isLocalAuthEmulator) {
     try {
-      const emulatorProjectId =
+      const emulatorProjectId = isPreview ? projectId :
         String(process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || "").trim() ||
         projectId ||
         "demo-tejas-localhost";

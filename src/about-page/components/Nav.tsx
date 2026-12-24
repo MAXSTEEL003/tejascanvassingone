@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { 
   Building2, 
@@ -27,6 +27,21 @@ export default function Nav() {
   const [solid, setSolid] = useState(false)
   const [open, setOpen] = useState(false)
   const [showSignIn, setShowSignIn] = useState(false)
+  const signInTrigger = useRef<HTMLButtonElement>(null)
+  const signInDialog = useRef<HTMLDialogElement>(null)
+  const closeSignIn = useRef<HTMLButtonElement>(null)
+
+  useLayoutEffect(() => {
+    if (!showSignIn || !signInDialog.current) return
+    const dialog = signInDialog.current
+    const trigger = signInTrigger.current
+    dialog.showModal()
+    closeSignIn.current?.focus()
+    return () => {
+      dialog.close()
+      trigger?.focus()
+    }
+  }, [showSignIn])
 
   useEffect(() => {
     const f = () => setSolid(window.scrollY > 40)
@@ -43,7 +58,6 @@ export default function Nav() {
     const k = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setOpen(false)
-        setShowSignIn(false)
       }
     }
     addEventListener("keydown", k)
@@ -121,6 +135,7 @@ export default function Nav() {
 
             {/* Sign In / Portals Trigger Button */}
             <button
+              ref={signInTrigger}
               type="button"
               onClick={() => setShowSignIn(true)}
               className="eyebrow inline-flex items-center gap-1.5 rounded-full border border-gold/40 bg-gold/15 hover:bg-gold/25 hover:border-gold px-3 sm:px-4 min-h-[44px] py-2 text-gold-light hover:text-white transition-all duration-300 active:scale-95 whitespace-nowrap cursor-pointer shadow-[0_2px_12px_rgba(217,164,65,0.18)]"
@@ -291,19 +306,36 @@ export default function Nav() {
 
       {/* Luxury Trade Portal & Sign In Dialog */}
       {showSignIn && (
-        <div
-          role="dialog"
-          aria-modal="true"
+        <dialog
+          ref={signInDialog}
           aria-labelledby="signin-title"
-          className="fixed inset-0 z-[100] flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-md animate-fadeIn"
-          onClick={() => setShowSignIn(false)}
+          className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none items-center justify-center border-0 bg-transparent p-3 backdrop:bg-black/85 backdrop:backdrop-blur-md open:flex sm:p-5"
+          onCancel={(event) => {
+            event.preventDefault()
+            setShowSignIn(false)
+          }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setShowSignIn(false)
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "Tab") return
+            const controls = event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")
+            const first = controls[0]
+            const last = controls[controls.length - 1]
+            const active = document.activeElement
+            if (event.shiftKey ? active === first : active === last) {
+              event.preventDefault()
+              const target = event.shiftKey ? last : first
+              target?.focus()
+            }
+          }}
         >
           <div
             className="relative w-full max-w-2xl max-h-[90dvh] overflow-y-auto rounded-3xl border border-gold/30 bg-[#12100c]/98 p-5 sm:p-8 text-ivory shadow-[0_24px_80px_rgba(0,0,0,0.85)] pb-[calc(1.5rem+env(safe-area-inset-bottom))]"
-            onClick={(e) => e.stopPropagation()}
           >
             {/* Close Button */}
             <button
+              ref={closeSignIn}
               type="button"
               onClick={() => setShowSignIn(false)}
               className="absolute right-4 top-4 sm:right-6 sm:top-6 grid h-10 w-10 min-h-[40px] min-w-[40px] place-items-center rounded-full border border-white/15 bg-white/5 text-sand hover:text-ivory hover:border-gold/40 active:scale-95 transition-all cursor-pointer"
@@ -471,7 +503,7 @@ export default function Nav() {
               </button>
             </div>
           </div>
-        </div>
+        </dialog>
       )}
     </>
   )

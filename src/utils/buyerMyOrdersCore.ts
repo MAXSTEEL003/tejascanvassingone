@@ -1,4 +1,5 @@
 import { getOrderPlacementSortKey } from "./orderChronology.js";
+import { matchesBuyerOrder, type BuyerOrderStatus } from "./buyerOrderFilters.js";
 
 /**
  * Pure server-side Buyer "My Orders" filtering and field projection.
@@ -153,6 +154,9 @@ export function projectBuyerMyOrders(params: {
   cursor?: number;
   after?: [number, string];
   sortOrder?: OrderSortDirection;
+  search?: string;
+  status?: BuyerOrderStatus;
+  collectArrivalCandidates?: (rows: BuyerProjectedOrder[]) => void;
   collectPageEntries?: (entries: BuyerOrderPageEntry[]) => void;
 }): BuyerMyOrdersProjectionResult {
   const caller = params.caller;
@@ -201,7 +205,7 @@ export function projectBuyerMyOrders(params: {
     }
   }
 
-  const projected: BuyerProjectedOrder[] = [];
+  let projected: BuyerProjectedOrder[] = [];
   // Keep original placement metadata server-side, before the privacy projection strips it.
   const placement = new Map<string, number>();
   const sources = new Map<string, Pick<BuyerOrderPageEntry, 'collection' | 'docId'>>();
@@ -393,6 +397,12 @@ export function projectBuyerMyOrders(params: {
       createdAt: String(ord.createdAt || ""),
     });
     addedKeys.add(key);
+  }
+
+  // Arrivals can supply both delivery status and a supplier bill number.
+  params.collectArrivalCandidates?.(projected);
+  if (params.search || (params.status && params.status !== 'ALL')) {
+    projected = projected.filter(row => matchesBuyerOrder(row, params.search ?? '', params.status ?? 'ALL'));
   }
 
   const time = (row: BuyerProjectedOrder) => placement.get(row.id) ?? 0;

@@ -10,6 +10,7 @@ import {
   connectFirestoreEmulator,
   collection,
   getDocs,
+  getDocsFromServer,
   query,
   where,
   setDoc,
@@ -656,7 +657,7 @@ async function waitForFirebaseAuthIfSessionPresent(): Promise<void> {
 }
 
 // Fetch collection docs scoped by caller ownership for Buyers/Merchants so Firestore Rules never reject unscoped scans
-async function getScopedCollectionSnapshots(collectionName: string): Promise<any[]> {
+async function getScopedCollectionSnapshots(collectionName: string, fromServer = false): Promise<any[]> {
   const callerRole = getCurrentCallerRole();
   const uid = auth.currentUser?.uid || (typeof window !== 'undefined' ? localStorage.getItem('userId') : null);
   // Buyers must NEVER query placed_orders directly (grouped POs contain sibling buyer data);
@@ -693,13 +694,15 @@ async function getScopedCollectionSnapshots(collectionName: string): Promise<any
     return snap && snap.exists() ? [snap] : [];
   }
 
-  const querySnapshot = await getDocs(collection(db, collectionName));
+  const read = fromServer ? getDocsFromServer : getDocs;
+  const querySnapshot = await read(collection(db, collectionName));
   return querySnapshot.docs;
 }
 
 // Background fresh fetch & sync worker
-async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[]> {
-  const inFlight = inFlightQueries.get(collectionName);
+async function fetchAndSyncFreshCollection(collectionName: string, fromServer = false): Promise<any[]> {
+  const queryKey = fromServer ? `${collectionName}:server` : collectionName;
+  const inFlight = inFlightQueries.get(queryKey);
   if (inFlight) {
     perfRecordFirestoreOp({
       collection: collectionName,
@@ -727,7 +730,7 @@ async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[
         });
         return [];
       }
-      const rawDocs = await getScopedCollectionSnapshots(collectionName);
+      const rawDocs = await getScopedCollectionSnapshots(collectionName, fromServer);
       const itemsMap = new Map<string, any>();
 
       rawDocs.forEach((docSnap) => {
@@ -800,8 +803,8 @@ async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[
         forceFresh: false,
       });
 
-      // Save to localStorage for instant cold start on next refresh/launch without duplicating huge canonical collections
-      if (typeof window !== 'undefined') {
+      // The catalog view persists its formatted snapshot after a server-confirmed read.
+      if (typeof window !== 'undefined' && !fromServer) {
         ensureSessionCacheOwner();
         try {
           if (collectionName === 'placed_orders') {
@@ -864,6 +867,7 @@ async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[
       return items;
     } catch (error: any) {
       console.warn(`Firestore getCollectionDocs notice for ${collectionName}:`, error?.message || error);
+      if (fromServer) throw error;
       if (typeof window !== 'undefined') {
         const localData = getLocalBackup(collectionName);
         if (localData) {
@@ -873,12 +877,17 @@ async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[
       }
       return [];
     } finally {
-      inFlightQueries.delete(collectionName);
+      inFlightQueries.delete(queryKey);
     }
   })();
 
-  inFlightQueries.set(collectionName, queryPromise);
+  inFlightQueries.set(queryKey, queryPromise);
   return queryPromise;
+}
+
+// A server-confirmed result lets the catalog distinguish an outage from an empty inventory.
+export function getLiveCatalogProducts(): Promise<any[]> {
+  return fetchAndSyncFreshCollection('product_inventory', true);
 }
 
 // Helper: Get all documents from a collection with SWR (Stale-While-Revalidate) instant rendering & strict role boundary
