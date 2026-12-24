@@ -1112,7 +1112,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                         value={identifier}
                         onChange={(e) => setIdentifier(e.target.value)}
                         placeholder="e.g. 9945351166 or Firm Name"
-                        className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                        className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                       />
                       <div className="absolute left-3 text-gold/70 pointer-events-none">
                         {/^[0-9+\s-]{8,15}$/.test(identifier) ? (
@@ -1148,7 +1148,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="••••••••"
-                        className="w-full pl-3.5 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                        className="w-full pl-3.5 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                       />
                       <button
                         type="button"
@@ -1195,7 +1195,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                         value={signupName}
                         onChange={(e) => setSignupName(e.target.value)}
                         placeholder="e.g. BALAJI RICE TRADERS"
-                        className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 font-medium placeholder:text-sand/40"
+                        className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 font-medium placeholder:text-sand"
                       />
                     </div>
                   </div>
@@ -1212,7 +1212,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                         value={signupPhone}
                         onChange={(e) => setSignupPhone(e.target.value)}
                         placeholder="10-digit mobile number"
-                        className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 font-medium placeholder:text-sand/40"
+                        className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 font-medium placeholder:text-sand"
                       />
                     </div>
                   </div>
@@ -1227,7 +1227,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                         value={signupEmail}
                         onChange={(e) => setSignupEmail(e.target.value)}
                         placeholder="firm@trade.com"
-                        className="w-full px-3 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand/40"
+                        className="w-full px-3 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand"
                       />
                     </div>
                     <div className="space-y-1">
@@ -1239,7 +1239,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                         value={signupGstin}
                         onChange={(e) => setSignupGstin(e.target.value.toUpperCase())}
                         placeholder="29AAAAA0000A1Z5"
-                        className="w-full px-3 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 uppercase placeholder:text-sand/40"
+                        className="w-full px-3 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 uppercase placeholder:text-sand"
                       />
                     </div>
                   </div>
@@ -1255,7 +1255,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="••••••••"
-                        className="w-full pl-3.5 pr-9 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand/40"
+                        className="w-full pl-3.5 pr-9 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand"
                       />
                       <button
                         type="button"
@@ -1331,7 +1331,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                       value={staffUsername}
                       onChange={(e) => setStaffUsername(e.target.value)}
                       placeholder="e.g. employee"
-                      className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                      className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                     />
                   </div>
                 </div>
@@ -1348,7 +1348,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                       value={staffPassword}
                       onChange={(e) => setStaffPassword(e.target.value)}
                       placeholder="••••••••"
-                      className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                      className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                     />
                     <button
                       type="button"
@@ -1436,7 +1436,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                       value={staffUsername}
                       onChange={(e) => setStaffUsername(e.target.value)}
                       placeholder="Username"
-                      className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                      className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                     />
                   </div>
                 </div>
@@ -1453,7 +1453,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                       value={staffPassword}
                       onChange={(e) => setStaffPassword(e.target.value)}
                       placeholder="••••••••"
-                      className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                      className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                     />
                     <button
                       type="button"
@@ -1509,7 +1509,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                       value={millerInput}
                       onChange={(e) => setMillerInput(e.target.value)}
                       placeholder="Username assigned by Admin"
-                      className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-semibold"
+                      className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-semibold"
                     />
                   </div>
                 </div>
@@ -1527,7 +1527,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                       value={millerPassword}
                       onChange={(e) => setMillerPassword(e.target.value)}
                       placeholder="••••••••"
-                      className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                      className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                     />
                     <button
                       type="button"
@@ -1643,7 +1643,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                     value={empRequestName}
                     onChange={(e) => setEmpRequestName(e.target.value)}
                     placeholder="e.g. Ramesh Kumar"
-                    className="w-full px-3.5 py-2.5 bg-[#16120d] border border-white/15 rounded-xl text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand/40 font-medium"
+                    className="w-full px-3.5 py-2.5 bg-[#16120d] border border-white/15 rounded-xl text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand font-medium"
                   />
                 </div>
 
@@ -1657,7 +1657,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                     value={empRequestPhone}
                     onChange={(e) => setEmpRequestPhone(e.target.value)}
                     placeholder="e.g. 9945351166"
-                    className="w-full px-3.5 py-2.5 bg-[#16120d] border border-white/15 rounded-xl text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand/40 font-medium"
+                    className="w-full px-3.5 py-2.5 bg-[#16120d] border border-white/15 rounded-xl text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand font-medium"
                   />
                 </div>
 

@@ -41,34 +41,3 @@ export default function Reveal({
     </div>
   )
 }
-
-export function CountUp({
-  to,
-  decimals = 0,
-  suffix = "",
-}: {
-  to: number
-  decimals?: number
-  suffix?: string
-}) {
-  const [ref, seen] = useInView<HTMLSpanElement>(0.4)
-  const [v, setV] = useState(0)
-  useEffect(() => {
-    if (!seen) return
-    let raf = 0
-    const t0 = performance.now()
-    const tick = (t: number) => {
-      const p = Math.min((t - t0) / 1800, 1)
-      setV(to * (1 - Math.pow(1 - p, 4)))
-      if (p < 1) raf = requestAnimationFrame(tick)
-    }
-    raf = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(raf)
-  }, [seen, to])
-  return (
-    <span ref={ref} style={{ fontVariantNumeric: "tabular-nums lining-nums" }}>
-      {v.toFixed(decimals)}
-      {suffix}
-    </span>
-  )
-}

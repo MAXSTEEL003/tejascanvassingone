@@ -390,117 +390,43 @@ function MerchantBottomBar() {
   const { items } = useCart();
   const totalCount = items.reduce((sum, item) => sum + item.qty, 0);
 
-  const isTabActive = (tab: string) => {
-    if (tab === 'home') {
-      return location.pathname === '/store' || location.pathname === '/shop' || location.pathname === '/';
-    }
-    if (tab === 'brokerage') {
-      return location.pathname === '/brokerage';
-    }
-    if (tab === 'cart') {
-      return location.pathname === '/bag' || location.pathname === '/cart';
-    }
-    if (tab === 'orders') {
-      return location.pathname === '/my-orders' || location.pathname === '/placed-orders' || location.pathname === '/orders';
-    }
-    if (tab === 'profile') {
-      return location.pathname === '/profile';
-    }
-    return false;
-  };
+  const tabs = [
+    { id: 'home', label: 'Home', icon: Home, paths: ['/store', '/shop', '/'] },
+    { id: 'brokerage', label: 'Brokerage', icon: Calculator, paths: ['/brokerage'] },
+    { id: 'cart', label: 'Cart', icon: ShoppingBag, paths: ['/bag', '/cart'] },
+    { id: 'orders', label: 'Orders', icon: Package, paths: ['/my-orders', '/placed-orders', '/orders'] },
+    { id: 'profile', label: 'Profile', icon: User, paths: ['/profile'] },
+  ];
 
   return (
-    <div className="fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-[#0A0A0A]/95 backdrop-blur-xl border-t border-[#E5E7EB] dark:border-[#262626] pb-[env(safe-area-inset-bottom,0px)] md:hidden shadow-[0_-4px_20px_rgba(0,0,0,0.04)]">
-      <nav 
-        id="floating-bottom-nav"
-        className="w-full max-w-md mx-auto px-2 py-1.5 flex items-center justify-around font-sans"
-      >
-        {/* Home */}
-        <button
-          id="floating-nav-home"
-          type="button"
-          onClick={() => navigate('/store')}
-          className={cn(
-            "flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-colors cursor-pointer border-0 outline-none select-none",
-            isTabActive('home')
-              ? "text-[#C22424] font-bold" 
-              : "text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white font-medium"
-          )}
-        >
-          <Home className={cn("w-5 h-5", isTabActive('home') && "stroke-[2.5]")} />
-          <span className="text-[10px] tracking-tight leading-none">Home</span>
-        </button>
-
-        {/* Brokerage */}
-        <button
-          id="floating-nav-brokerage"
-          type="button"
-          onClick={() => navigate('/brokerage')}
-          className={cn(
-            "flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-colors cursor-pointer border-0 outline-none select-none",
-            isTabActive('brokerage')
-              ? "text-[#C22424] font-bold" 
-              : "text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white font-medium"
-          )}
-        >
-          <Calculator className={cn("w-5 h-5", isTabActive('brokerage') && "stroke-[2.5]")} />
-          <span className="text-[10px] tracking-tight leading-none">Brokerage</span>
-        </button>
-
-        {/* Cart */}
-        <button
-          id="floating-nav-cart"
-          type="button"
-          onClick={() => navigate('/bag')}
-          className={cn(
-            "flex flex-col items-center gap-1 py-1 px-3 relative transition-colors cursor-pointer border-0 outline-none select-none",
-            isTabActive('cart')
-              ? "text-[#C22424] font-bold" 
-              : "text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white font-medium"
-          )}
-        >
-          <div className="relative">
-            <ShoppingBag className={cn("w-5 h-5", isTabActive('cart') && "stroke-[2.5]")} />
-            {totalCount > 0 && (
-              <span className="absolute -top-1.5 -right-2.5 bg-[#C22424] text-white text-[9px] font-black min-w-4 h-4 px-1 rounded-full flex items-center justify-center shadow-xs">
-                {totalCount}
+    <div className="fixed bottom-0 inset-x-0 z-40 border-t border-neutral-200 bg-white/95 pb-[env(safe-area-inset-bottom,0px)] backdrop-blur-xl md:hidden dark:border-neutral-800 dark:bg-[#0A0A0A]/95">
+      <nav id="floating-bottom-nav" aria-label="Merchant navigation" className="mx-auto grid w-full max-w-md grid-cols-5 px-1 py-1 font-sans">
+        {tabs.map(({ id, label, icon: Icon, paths }) => {
+          const active = paths.includes(location.pathname);
+          return (
+            <button
+              key={id}
+              id={`floating-nav-${id}`}
+              type="button"
+              aria-current={active ? 'page' : undefined}
+              onClick={() => navigate(paths[0])}
+              className={cn(
+                'flex min-h-11 min-w-0 flex-col items-center justify-center gap-1 rounded-lg py-1 text-xs leading-none transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-red-600 dark:focus-visible:outline-red-400',
+                active ? 'font-bold text-[#C22424] dark:text-red-400' : 'font-medium text-neutral-600 hover:text-neutral-900 dark:text-neutral-300 dark:hover:text-white'
+              )}
+            >
+              <span className="relative">
+                <Icon aria-hidden="true" className={cn('size-5', active && 'stroke-[2.5]')} />
+                {id === 'cart' && totalCount > 0 && (
+                  <span className="absolute -right-2.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#C22424] px-1 text-[9px] font-black text-white">
+                    {totalCount}
+                  </span>
+                )}
               </span>
-            )}
-          </div>
-          <span className="text-[10px] tracking-tight leading-none">Cart</span>
-        </button>
-
-        {/* Orders */}
-        <button
-          id="floating-nav-orders"
-          type="button"
-          onClick={() => navigate('/my-orders')}
-          className={cn(
-            "flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-colors cursor-pointer border-0 outline-none select-none",
-            isTabActive('orders')
-              ? "text-[#C22424] font-bold" 
-              : "text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white font-medium"
-          )}
-        >
-          <Package className={cn("w-5 h-5", isTabActive('orders') && "stroke-[2.5]")} />
-          <span className="text-[10px] tracking-tight leading-none">Orders</span>
-        </button>
-
-        {/* Profile */}
-        <button
-          id="floating-nav-profile"
-          type="button"
-          onClick={() => navigate('/profile')}
-          className={cn(
-            "flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-colors cursor-pointer border-0 outline-none select-none",
-            isTabActive('profile')
-              ? "text-[#C22424] font-bold" 
-              : "text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white font-medium"
-          )}
-        >
-          <User className={cn("w-5 h-5", isTabActive('profile') && "stroke-[2.5]")} />
-          <span className="text-[10px] tracking-tight leading-none">Profile</span>
-        </button>
+              {label}
+            </button>
+          );
+        })}
       </nav>
     </div>
   );

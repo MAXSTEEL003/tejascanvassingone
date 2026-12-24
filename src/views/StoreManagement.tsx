@@ -1220,67 +1220,59 @@ export default function StoreManagement() {
       {/* --- PHONE APP MAIN CONTENT CONTAINER --- */}
       <div className="w-full px-3 py-3 space-y-3.5">
 
-        {/* --- COMPACT USER GREETING & STATUS ROW --- */}
-        <div className="space-y-2">
-          {/* Greeting: "Hi, Company Name", Selected Location & Compact View Rates Button */}
-          <div className="flex items-center justify-between gap-1.5 px-0.5">
-            <div className="flex items-center gap-1.5 min-w-0 flex-1">
-              <h1 className="text-xs sm:text-sm font-extrabold tracking-tight text-neutral-900 dark:text-white flex items-center gap-1 min-w-0 truncate shrink-0">
-                <span className="text-neutral-500 dark:text-neutral-400 font-medium">Hi,</span>
-                <span className="text-[#C22424] dark:text-[#E03131] truncate max-w-[110px] xs:max-w-[150px] sm:max-w-[200px]">
-                  {cleanMerchantDisplayName(buyerName)}
-                </span>
-              </h1>
-
-              {/* Location selected badge directly next to merchant name */}
-              <button
-                type="button"
-                onClick={() => window.dispatchEvent(new CustomEvent('open-location-picker'))}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-neutral-100 dark:bg-neutral-800/90 hover:bg-red-50 dark:hover:bg-red-950/40 border border-neutral-200 dark:border-neutral-700/80 text-[10px] sm:text-[11px] font-bold text-neutral-700 dark:text-neutral-300 hover:text-[#C22424] dark:hover:text-red-400 truncate max-w-[130px] xs:max-w-[180px] sm:max-w-[240px] cursor-pointer transition-all active:scale-95 shrink-0"
-                title={`Selected Delivery Destination: ${activeDeliveryLocation?.name || 'Main Shop'}. Click to switch.`}
-              >
-                <MapPin className="w-2.5 h-2.5 text-[#C22424] shrink-0" />
-                <span className="truncate">{activeDeliveryLocation?.name || 'Main Shop'}</span>
-              </button>
-            </div>
-
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <h1 className="text-xl font-bold tracking-tight text-neutral-900 sm:text-2xl dark:text-white">Rice catalog</h1>
             <button
               type="button"
               onClick={() => setShowRateChartModal(true)}
-              className="px-2.5 py-1 rounded-full bg-[#C22424] hover:bg-[#A81F1F] text-white text-[10.5px] font-bold flex items-center gap-1 shadow-2xs cursor-pointer active:scale-95 transition-all shrink-0"
-              title="View Daily Market Rates"
+              className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl bg-[#C22424] px-3.5 text-sm font-bold text-white transition-colors hover:bg-[#A81F1F] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 dark:focus-visible:outline-red-400"
             >
-              <Eye className="w-3 h-3" />
-              <span>View Rates</span>
+              <Eye className="size-4" aria-hidden="true" />
+              View Rates
             </button>
           </div>
 
-          {/* Integrated Clean Full-Width Search Bar */}
-          <div className="relative w-full flex items-center">
-            <Search className="absolute left-3 w-3.5 h-3.5 text-neutral-400 shrink-0" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search rice varieties..."
-              className="w-full pl-8 pr-8 py-1.5 bg-neutral-100 dark:bg-neutral-800/80 border-0 rounded-full text-[11px] font-medium text-neutral-900 dark:text-white outline-none focus:ring-2 focus:ring-[#C22424]/30 shadow-2xs transition-all placeholder:text-[11px] placeholder:text-neutral-400"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-2.5 text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200 cursor-pointer"
-                title="Clear search"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
+          <div className="flex items-center justify-between gap-3">
+            <p className="min-w-0 truncate text-sm text-neutral-600 dark:text-neutral-300">
+              Hi, <span className="font-semibold">{cleanMerchantDisplayName(buyerName)}</span>
+            </p>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('open-location-picker'))}
+              className="inline-flex min-h-11 max-w-[55%] items-center gap-1.5 rounded-lg px-2 text-xs font-semibold text-neutral-700 hover:bg-neutral-100 focus-visible:outline-2 focus-visible:outline-red-600 dark:text-neutral-300 dark:hover:bg-neutral-800 dark:focus-visible:outline-red-400"
+              aria-label={`Change delivery location, currently ${activeDeliveryLocation?.name || 'Main Shop'}`}
+            >
+              <MapPin className="size-4 shrink-0 text-[#C22424] dark:text-red-400" aria-hidden="true" />
+              <span className="truncate">{activeDeliveryLocation?.name || 'Main Shop'}</span>
+            </button>
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="catalog-search" className="block text-sm font-semibold text-neutral-800 dark:text-neutral-100">Search rice varieties</label>
+            <div className="relative flex items-center">
+              <Search className="pointer-events-none absolute left-3 size-4 text-neutral-600 dark:text-neutral-300" aria-hidden="true" />
+              <input
+                id="catalog-search"
+                type="text"
+                value={searchQuery}
+                onChange={event => setSearchQuery(event.target.value)}
+                placeholder="Try Basmati or Sona Masoori"
+                className="min-h-11 w-full rounded-xl border border-neutral-200 bg-neutral-100 py-2 pl-9 pr-11 text-base text-neutral-900 placeholder:text-neutral-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 dark:border-neutral-700 dark:bg-neutral-800 dark:text-white dark:placeholder:text-neutral-300 dark:focus-visible:outline-red-400"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-0 grid size-11 place-items-center rounded-xl text-neutral-600 hover:text-neutral-900 focus-visible:outline-2 focus-visible:outline-red-600 dark:text-neutral-300 dark:hover:text-white dark:focus-visible:outline-red-400"
+                  aria-label="Clear search"
+                >
+                  <X className="size-4" aria-hidden="true" />
+                </button>
+              )}
+            </div>
           </div>
         </div>
-
-
-
-
 
         {/* --- VIEW SWITCHER: SCREEN 2 (CATEGORIES) VS SCREEN 1 & 10 (HOME & PRODUCTS) --- */}
         {activeTabParam === 'categories' ? (
@@ -1290,9 +1282,9 @@ export default function StoreManagement() {
           <div className="space-y-3 pt-1">
             <div className="flex items-center justify-between">
               <div>
-                <h1 className="text-base sm:text-lg font-black tracking-tight text-neutral-900 dark:text-white">
+                <h2 className="text-base sm:text-lg font-black tracking-tight text-neutral-900 dark:text-white">
                   Categories
-                </h1>
+                </h2>
                 <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
                   Select a category to view wholesale varieties
                 </p>

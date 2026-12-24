@@ -20,6 +20,7 @@ import {
   BookOpen, 
   BookOpenCheck,
   Clock, 
+  ChevronDown,
   ChevronLeft, 
   ChevronRight, 
   Download,
@@ -28,25 +29,34 @@ import {
 } from 'lucide-react';
 import { cn } from '../lib/utils';
 
+const navGroups = [
+  { id: 'orders', label: 'Orders & logistics' },
+  { id: 'accounts', label: 'Accounts' },
+  { id: 'management', label: 'Management' },
+] as const;
+
 const navItems = [
-  { icon: ShoppingCart, label: 'Dashboard', path: '/admin', roles: ['admin', 'officer'] },
-  { icon: Package, label: 'Placed Orders', path: '/placed-orders', roles: ['admin', 'officer'] },
-  { icon: ClipboardList, label: 'Offline Orders', path: '/offline-orders', roles: ['admin', 'officer'] },
-  { icon: MessageSquare, label: 'Miller Updates', path: '/miller-updates', roles: ['admin', 'officer'] },
-  { icon: Building2, label: 'Miller Portal', path: '/miller', roles: ['miller'] },
-  { icon: Warehouse, label: 'Inventory', path: '/inventory', roles: ['admin', 'officer', 'employee'] },
-  { icon: FileSpreadsheet, label: 'Arrival Entry', path: '/arrival-entry', roles: ['admin', 'officer'] },
-  { icon: CreditCard, label: 'Payments', path: '/payments', roles: ['admin', 'officer'] },
-  { icon: BookOpen, label: 'Ledger', path: '/ledger', roles: ['admin', 'officer'] },
-  { icon: Clock, label: 'Pending Loadings', path: '/pending-loadings', roles: ['admin', 'officer'] },
-  { icon: Calculator, label: 'Patti Ledger', path: '/patti', roles: ['admin', 'officer'] },
-  { icon: BookOpenCheck, label: 'Patti Book', path: '/patti-book', roles: ['admin', 'officer'] },
-  { icon: Users, label: 'Users', path: '/users', roles: ['admin', 'officer'] },
-  { icon: BarChart3, label: 'Analytics', path: '/analytics', roles: ['admin', 'officer'] },
-  { icon: Calendar, label: 'Schedule', path: '/schedule', roles: ['admin', 'officer', 'employee'] },
-  { icon: User, label: 'Profile', path: '/employee/profile', roles: ['employee'] },
-  { icon: Bell, label: 'Settings', path: '/settings', roles: ['admin', 'officer'] },
+  { icon: ShoppingCart, label: 'Dashboard', path: '/admin', group: null, roles: ['admin', 'officer'] },
+  { icon: Package, label: 'Placed Orders', path: '/placed-orders', group: 'orders', roles: ['admin', 'officer'] },
+  { icon: ClipboardList, label: 'Offline Orders', path: '/offline-orders', group: 'orders', roles: ['admin', 'officer'] },
+  { icon: Clock, label: 'Pending Loadings', path: '/pending-loadings', group: 'orders', roles: ['admin', 'officer'] },
+  { icon: FileSpreadsheet, label: 'Arrival Entry', path: '/arrival-entry', group: 'orders', roles: ['admin', 'officer'] },
+  { icon: MessageSquare, label: 'Miller Updates', path: '/miller-updates', group: 'orders', roles: ['admin', 'officer'] },
+  { icon: CreditCard, label: 'Payments', path: '/payments', group: 'accounts', roles: ['admin', 'officer'] },
+  { icon: BookOpen, label: 'Ledger', path: '/ledger', group: 'accounts', roles: ['admin', 'officer'] },
+  { icon: Calculator, label: 'Patti Ledger', path: '/patti', group: 'accounts', roles: ['admin', 'officer'] },
+  { icon: BookOpenCheck, label: 'Patti Book', path: '/patti-book', group: 'accounts', roles: ['admin', 'officer'] },
+  { icon: Warehouse, label: 'Inventory', path: '/inventory', group: 'management', roles: ['admin', 'officer', 'employee'] },
+  { icon: Calendar, label: 'Schedule', path: '/schedule', group: 'management', roles: ['admin', 'officer', 'employee'] },
+  { icon: BarChart3, label: 'Analytics', path: '/analytics', group: 'management', roles: ['admin', 'officer'] },
+  { icon: Users, label: 'Users', path: '/users', group: 'management', roles: ['admin', 'officer'] },
+  { icon: Bell, label: 'Settings', path: '/settings', group: 'management', roles: ['admin', 'officer'] },
+  { icon: Building2, label: 'Miller Portal', path: '/miller', group: null, roles: ['miller'] },
+  { icon: User, label: 'Profile', path: '/employee/profile', group: null, roles: ['employee'] },
 ];
+
+type NavItem = typeof navItems[number];
+type NavGroupId = typeof navGroups[number]['id'];
 
 interface SidebarProps {
   isCollapsed: boolean;
@@ -56,6 +66,7 @@ interface SidebarProps {
 export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
   const navigate = useNavigate();
   const location = useLocation();
+  const [expandedGroup, setExpandedGroup] = useState<{ id: NavGroupId; path: string } | null>(null);
   const [role, setRole] = useState(() => {
     try {
       return getVerifiedUserRole() || 'merchant';
@@ -154,6 +165,42 @@ export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
     return item;
   });
 
+  const currentPath = location.pathname.replace(/\/+$/, '');
+  const activePath = currentPath === '/dashboard' || currentPath === '/admintejas1679'
+    ? '/admin'
+    : currentPath.startsWith('/order/') ? '/placed-orders' : currentPath;
+  const showGroups = role === 'admin';
+  const activeGroup = filteredNavItems.find(item => item.path === activePath)?.group;
+  const additionalGroup = expandedGroup?.path === currentPath ? expandedGroup.id : null;
+
+  const renderNavItem = (item: NavItem) => (
+    <NavLink
+      key={item.path}
+      to={item.path}
+      title={isCollapsed ? item.label : undefined}
+      aria-label={isCollapsed ? item.label : undefined}
+      className={({ isActive }) => cn(
+        'btn-tactile relative flex items-center gap-3 rounded-xl border text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-red-600 dark:focus-visible:outline-red-400',
+        isCollapsed ? 'justify-center px-0 py-3' : 'px-3.5 py-2',
+        isActive || item.path === activePath
+          ? 'border-red-500/25 bg-red-500/10 text-red-700 dark:text-red-400'
+          : 'border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-secondary dark:hover:bg-white/5 dark:hover:text-on-surface'
+      )}
+    >
+      <item.icon className="size-5 shrink-0" aria-hidden="true" />
+      {!isCollapsed && <span>{item.label}</span>}
+      {item.path === '/miller-updates' && unreadUpdates > 0 && (
+        isCollapsed ? (
+          <span className="absolute right-2 top-2 size-2.5 rounded-full bg-red-600 ring-2 ring-white dark:ring-neutral-900" />
+        ) : (
+          <span className="ml-auto rounded-full bg-red-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+            {unreadUpdates > 99 ? '99+' : unreadUpdates}
+          </span>
+        )
+      )}
+    </NavLink>
+  );
+
   const handleLogout = async () => {
     try {
       await performSecureLogout();
@@ -168,7 +215,7 @@ export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
       "border-r border-slate-200/80 dark:border-white/10 bg-white/75 dark:bg-[#0c0d0e]/90 backdrop-blur-2xl shadow-[4px_0_24px_rgba(0,0,0,0.02)] flex flex-col h-full py-4 fixed left-0 top-0 bottom-0 transition-all duration-300 admin-font font-sf",
       "z-50 md:translate-x-0",
       "max-md:z-[60] max-md:w-64",
-      isCollapsed ? "max-md:-translate-x-full w-20" : "max-md:translate-x-0 w-64"
+      isCollapsed ? "max-md:invisible max-md:-translate-x-full w-20" : "max-md:translate-x-0 w-64"
     )}>
       {/* Floating Collapse Toggle */}
       <button
@@ -202,42 +249,36 @@ export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
         )}
       </div>
 
-      <nav className="flex-1 space-y-1 px-3 overflow-y-auto">
-        {filteredNavItems.map((item) => {
-          const isItemActive = (path: string, active: boolean) => {
-            if (active) return true;
-            if (path === '/admin' && (location.pathname === '/dashboard' || location.pathname === '/admintejas1679')) return true;
-            return false;
-          };
-
+      <nav aria-label="Workspace navigation" className="flex-1 space-y-2 overflow-y-auto px-3">
+        {filteredNavItems.filter(item => !showGroups || item.group === null).map(renderNavItem)}
+        {showGroups && navGroups.map(group => {
+          const isCurrent = activeGroup === group.id;
+          const isOpen = isCollapsed || isCurrent || additionalGroup === group.id;
+          const groupId = 'sidebar-' + group.id;
           return (
-            <NavLink
-              key={item.path}
-              to={item.path}
-              title={isCollapsed ? item.label : undefined}
-              className={({ isActive }) => cn(
-                "btn-tactile flex items-center rounded-xl transition-all duration-200 relative group overflow-hidden text-xs font-semibold cursor-pointer",
-                isCollapsed ? "justify-center px-0 py-3" : "gap-3 px-3.5 py-2.5",
-                isItemActive(item.path, isActive)
-                  ? "bg-red-500/10 text-red-700 dark:text-red-400 font-bold border border-red-500/25 shadow-sm nav-active-glow" 
-                  : "text-slate-600 dark:text-secondary hover:bg-slate-100/80 dark:hover:bg-white/[0.05] hover:text-slate-900 dark:hover:text-on-surface"
+            <div key={group.id} className="space-y-1 border-t border-slate-200 pt-2 dark:border-white/10">
+              {!isCollapsed && (
+                <button
+                  type="button"
+                  aria-expanded={isOpen}
+                  aria-controls={groupId}
+                  aria-disabled={isCurrent || undefined}
+                  onClick={() => {
+                    if (!isCurrent) setExpandedGroup(isOpen ? null : { id: group.id, path: currentPath });
+                  }}
+                  className={cn(
+                    'flex min-h-10 w-full items-center justify-between gap-2 rounded-lg px-3 text-left text-sm font-semibold focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-red-600 dark:focus-visible:outline-red-400',
+                    isCurrent ? 'text-slate-950 dark:text-white' : 'text-slate-600 hover:bg-slate-100 dark:text-secondary dark:hover:bg-white/5'
+                  )}
+                >
+                  {group.label}
+                  <ChevronDown className={cn('size-4 transition-transform motion-reduce:transition-none', isOpen && 'rotate-180')} aria-hidden="true" />
+                </button>
               )}
-            >
-              <item.icon className={cn(
-                "w-5 h-5 transition-transform duration-300 shrink-0",
-                "group-hover:scale-110 group-active:scale-95"
-              )} />
-              {!isCollapsed && <span className="text-sm tracking-tight whitespace-nowrap">{item.label}</span>}
-              {item.path === '/miller-updates' && unreadUpdates > 0 && (
-                isCollapsed ? (
-                  <span className="absolute top-2 right-2 w-2.5 h-2.5 rounded-full bg-red-600 ring-2 ring-white dark:ring-neutral-900 animate-pulse" />
-                ) : (
-                  <span className="ml-auto px-1.5 py-0.5 text-[10px] font-black rounded-full bg-red-600 text-white shadow-sm animate-pulse">
-                    {unreadUpdates > 99 ? '99+' : unreadUpdates}
-                  </span>
-                )
-              )}
-            </NavLink>
+              <div id={groupId} hidden={!isOpen} className="space-y-1">
+                {filteredNavItems.filter(item => item.group === group.id).map(renderNavItem)}
+              </div>
+            </div>
           );
         })}
       </nav>
