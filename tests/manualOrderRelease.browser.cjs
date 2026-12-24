@@ -59,6 +59,75 @@ async function checkWorkspaceHeader(page, width, height) {
   assert.equal(await searchTrigger.evaluate(element => element === document.activeElement), true);
 }
 
+async function checkAdminThemeAndSidebar(page, mobile, initialTheme) {
+  await page.goto(origin + '/placed-orders');
+  const portal = page.locator('[data-admin-portal="true"]');
+  const modeButton = theme => page.getByRole('button', { name: `Switch to ${theme} mode`, exact: true });
+  const nextTheme = initialTheme === 'dark' ? 'light' : 'dark';
+  await modeButton(nextTheme).waitFor();
+  await portal.evaluate(element => {
+    // Capture computed colors at the end of the click, before a transition could finish.
+    const sidebar = element.querySelector('aside');
+    const sidebarBefore = getComputedStyle(sidebar).backgroundColor;
+    document.addEventListener('click', () => {
+      const root = document.documentElement;
+      window.themeSwitchSample = {
+        mode: root.style.colorScheme,
+        shell: getComputedStyle(element).backgroundColor,
+        sidebar: getComputedStyle(sidebar).backgroundColor,
+        sidebarBefore,
+        colorTransition: sidebar.getAnimations().some(animation => animation.transitionProperty === 'background-color'),
+        saved: localStorage.getItem('theme'),
+      };
+    }, { once: true });
+  });
+  await modeButton(nextTheme).click();
+  const sample = await page.evaluate(() => window.themeSwitchSample);
+  assert.equal(sample.mode, nextTheme);
+  assert.equal(sample.saved, nextTheme);
+  assert.equal(sample.shell, nextTheme === 'dark' ? 'rgb(9, 9, 11)' : 'rgb(248, 250, 252)');
+  assert.notEqual(sample.sidebar, sample.sidebarBefore);
+  assert.equal(sample.colorTransition, false);
+
+  await page.reload();
+  await modeButton(initialTheme).waitFor();
+  const toggleMenu = page.getByTitle('Toggle Menu');
+  if (mobile) await toggleMenu.click();
+  const navigation = page.getByRole('navigation', { name: 'Workspace navigation' });
+  const orders = navigation.getByRole('button', { name: 'Orders & logistics' });
+  const accounts = navigation.getByRole('button', { name: 'Accounts' });
+  const management = navigation.getByRole('button', { name: 'Management' });
+  for (const group of [orders, accounts, management]) {
+    assert.equal(await group.getAttribute('aria-expanded'), 'true');
+  }
+  await accounts.click();
+  await management.click();
+  assert.equal(await accounts.getAttribute('aria-expanded'), 'false');
+  assert.equal(await management.getAttribute('aria-expanded'), 'false');
+  await accounts.click();
+  assert.equal(await management.getAttribute('aria-expanded'), 'false');
+  await navigation.getByRole('link', { name: 'Payments', exact: true }).click();
+  await page.waitForURL('**/payments');
+  await modeButton(initialTheme).waitFor();
+  if (mobile && await navigation.isVisible()) {
+    const { width, height } = page.viewportSize();
+    await page.mouse.click(width - 10, height / 2);
+    await navigation.waitFor({ state: 'hidden' });
+  }
+  await modeButton(initialTheme).click();
+
+  if (!mobile) {
+    // The public landing page loads a second Tailwind stylesheet that stays in the document.
+    await page.goto(origin + '/about');
+    await page.getByRole('button', { name: 'Open sign in options' }).click();
+    await page.getByRole('button', { name: 'Admin Console', exact: true }).click();
+    await page.waitForURL('**/admin');
+    await modeButton(nextTheme).click();
+    assert.equal(await portal.evaluate(element => getComputedStyle(element).backgroundColor), sample.shell);
+    await modeButton(initialTheme).click();
+  }
+}
+
 async function check(browser, mobile, theme) {
   const width = mobile ? 390 : 1440;
   const height = mobile ? 844 : 900;
@@ -74,7 +143,7 @@ async function check(browser, mobile, theme) {
     });
     await context.addInitScript(({ origin, theme }) => {
       if (location.origin !== origin) return;
-      localStorage.setItem('theme', theme);
+      if (!localStorage.getItem('theme')) localStorage.setItem('theme', theme);
       localStorage.setItem('tejas_auth_user_v1', JSON.stringify({ role: 'admin', username: 'admin', name: 'Review Fixture', email: 'review@example.invalid' }));
       localStorage.setItem('userPhone', '7000000009');
       localStorage.setItem('stakeholders_v2', JSON.stringify({ buyers: [
@@ -92,6 +161,7 @@ async function check(browser, mobile, theme) {
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', err => errors.push(err.message));
+    await checkAdminThemeAndSidebar(page, mobile, theme);
     await page.goto(origin + '/admin');
     await checkWorkspaceHeader(page, width, height);
     const launch = page.getByRole('button', { name: 'Create Manual Order', exact: true }).filter({ visible: true }).first();
