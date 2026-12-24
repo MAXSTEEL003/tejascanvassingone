@@ -10,7 +10,7 @@ export default function Hero() {
     <section
       id="home"
       aria-labelledby="hero-title"
-      className="relative flex min-h-[100dvh] items-center overflow-hidden bg-ink"
+      className="relative flex min-h-[100svh] items-center overflow-hidden bg-ink"
     >
       <div className="absolute inset-0 bg-[radial-gradient(ellipse_70%_60%_at_72%_38%,rgba(217,164,65,.2),transparent_70%),radial-gradient(ellipse_50%_50%_at_8%_95%,rgba(236,138,42,.12),transparent_70%)]" />
       <GrainField />
@@ -20,7 +20,7 @@ export default function Hero() {
         className="wrap relative grid-12 w-full items-end pb-14 md:pb-28"
       >
         <div className="col-span-12 lg:col-span-9">
-          <p className="reveal in eyebrow text-gold" style={d(1500)}>
+          <p className="reveal in eyebrow text-gold" style={d(0)}>
             Gadchiroli · Miryalaguda · Est. two decades of grain
           </p>
           <Parallax speed={0.04}>
@@ -28,19 +28,19 @@ export default function Hero() {
               id="hero-title"
               as="h1"
               text={"The _grain_\nof people."}
-              delay={1500}
-              step={90}
+              delay={50}
+              step={45}
               immediate
               className="display-xl mt-4 sm:mt-7"
             />
           </Parallax>
-          <p className="reveal in lede mt-5 sm:mt-10 text-sand max-w-xl" style={d(2000)}>
+          <p className="reveal in lede mt-5 sm:mt-10 text-sand max-w-xl" style={d(120)}>
             Multiple varieties, aged up to twenty-four months in silence, graded by
             eye and by machine. Rice worth the wait.
           </p>
           <div
             className="reveal in mt-6 sm:mt-10 flex items-center"
-            style={d(2200)}
+            style={d(180)}
           >
             <Button
               href="#top"
