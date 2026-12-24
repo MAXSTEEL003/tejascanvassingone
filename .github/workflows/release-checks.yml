@@ -11,7 +11,8 @@ permissions:
 
 jobs:
   release-checks:
-    runs-on: ubuntu-latest
+    # Keep the runner on a release supported by the pinned Playwright version.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       FORCE_PREVIEW_ISOLATION: 'true'
