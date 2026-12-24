@@ -14,7 +14,6 @@
     "test:webhooks": "tsx tests/whatsappWebhook.test.ts"
   },
   "dependencies": {
-    "@google/genai": "^1.29.0",
     "clsx": "^2.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
