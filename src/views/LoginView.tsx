@@ -553,6 +553,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
     }
   };
 
+  const localAuth = Boolean(auth.emulatorConfig);
   // Dedicated Google Sign-In for Admin
   const handleAdminGoogleSignIn = async () => {
     setLoading(true);
@@ -565,15 +566,6 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       googleProvider.addScope('https://www.googleapis.com/auth/gmail.readonly');
       googleProvider.setCustomParameters({ prompt: 'select_account' });
       const result = await signInWithPopup(auth, googleProvider);
-      try {
-        const credential = GoogleAuthProvider.credentialFromResult(result);
-        if (credential?.accessToken) {
-          localStorage.setItem('google_access_token', credential.accessToken);
-          sessionStorage.setItem('google_access_token', credential.accessToken);
-        }
-      } catch (e) {
-        console.warn('Could not extract Google OAuth credential:', e);
-      }
       const user = result.user;
       const userEmail = (user.email || '').toLowerCase().trim();
 
@@ -603,6 +595,16 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
         return;
       }
 
+      try {
+        const credential = GoogleAuthProvider.credentialFromResult(result);
+        if (credential?.accessToken) {
+          localStorage.setItem('google_access_token', credential.accessToken);
+          sessionStorage.setItem('google_access_token', credential.accessToken);
+        }
+      } catch (e) {
+        console.warn('Could not extract Google OAuth credential:', e);
+      }
+
       localStorage.setItem('userRole', 'admin');
       localStorage.setItem('userEmail', userEmail);
       localStorage.setItem('userName', userName);
@@ -626,11 +628,18 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       setLoading(false);
       navigate(target, { replace: true });
     } catch (err: any) {
-      console.error("Admin Google Sign-in error:", err);
+      console.error('Admin Google sign-in failed', err?.code || 'unknown');
       if (err?.code === 'auth/popup-closed-by-user') {
         setErrorMsg('Sign-in popup was closed. Please try again.');
       } else {
-        setErrorMsg(err?.message || 'Google Sign-In failed. Please try again.');
+        const messages: Record<string, string> = {
+          'auth/popup-blocked': 'Allow pop-ups for this site, then try Google sign-in again.',
+          'auth/unauthorized-domain': 'This site is not authorized for Google sign-in. Ask the administrator to check Firebase authorized domains.',
+          'auth/operation-not-allowed': 'The administrator needs to enable Google sign-in in Firebase Authentication.',
+          'auth/network-request-failed': 'Check your connection and access to Google services, then retry.',
+          'auth/internal-error': 'Google sign-in could not start. Check whether your browser or network blocks apis.google.com, or use your admin password.',
+        };
+        setErrorMsg(messages[err?.code] || 'Google sign-in failed. Retry or use your admin password.');
       }
       setLoading(false);
     }
@@ -1156,7 +1165,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                   Employee Login
                 </h2>
                 <p className="text-xs text-sand/80 mt-0.5">
-                  Sign in to view your schedule and benchmark rates.
+                  Use your employee username and password. Google sign-in is for administrators only.
                 </p>
               </div>
 
@@ -1238,31 +1247,37 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                   Admin Sign In
                 </h2>
                 <p className="text-xs text-sand/80 mt-0.5">
-                  Sign in with authorized administrator credentials or Google Workspace.
+                  {localAuth
+                    ? 'This preview uses Firebase Auth Emulator. Real Google accounts cannot sign in here. Use your test admin username and password.'
+                    : 'Sign in with authorized administrator credentials or Google Workspace.'}
                 </p>
               </div>
 
-              {/* Primary Google Sign In for Admin */}
-              <button
-                type="button"
-                id="btn-admin-google-signin"
-                onClick={handleAdminGoogleSignIn}
-                disabled={loading}
-                className="eyebrow w-full py-3 px-4 rounded-full border border-gold/50 bg-gold/15 hover:bg-gold/25 text-gold font-semibold text-xs shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2.5 active:scale-[0.98]"
-              >
-                <GoogleGIcon className="w-4 h-4" />
-                <span>{loading ? 'Verifying...' : 'Sign In with Google'}</span>
-              </button>
+              {!localAuth && (
+                <>
+                  {/* Primary Google Sign In for Admin */}
+                  <button
+                    type="button"
+                    id="btn-admin-google-signin"
+                    onClick={handleAdminGoogleSignIn}
+                    disabled={loading}
+                    className="eyebrow w-full py-3 px-4 rounded-full border border-gold/50 bg-gold/15 hover:bg-gold/25 text-gold font-semibold text-xs shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2.5 active:scale-[0.98]"
+                  >
+                    <GoogleGIcon className="w-4 h-4" />
+                    <span>{loading ? 'Verifying...' : 'Sign In with Google'}</span>
+                  </button>
 
-              {/* Divider */}
-              <div className="relative py-1 text-center">
-                <div className="absolute inset-0 flex items-center">
-                  <div className="w-full border-t border-white/10" />
-                </div>
-                <span className="relative px-3 bg-[#12100c] text-[10px] font-mono tracking-widest text-sand/60 uppercase">
-                  or with password
-                </span>
-              </div>
+                  {/* Divider */}
+                  <div className="relative py-1 text-center">
+                    <div className="absolute inset-0 flex items-center">
+                      <div className="w-full border-t border-white/10" />
+                    </div>
+                    <span className="relative px-3 bg-[#12100c] text-[10px] font-mono tracking-widest text-sand/60 uppercase">
+                      or with password
+                    </span>
+                  </div>
+                </>
+              )}
 
               {/* Direct Username / Password Form for Admin */}
               <form onSubmit={(e) => handleStaffSignIn(e, 'admin')} className="space-y-3">
