@@ -60,18 +60,19 @@ import {
   ArrowUpDown
 } from 'lucide-react';
 import { cn, formatINR, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds, addDeletedPlacedOrderIds, removeDeletedPlacedOrderId, addDeletedProcurementIds, resolveBuyerProfile as resolveActiveBuyerProfile } from '../lib/utils';
-import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, markLedgerEntriesAsArrived, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, removeArrivalEntryForSubOrder, db, runPlacedOrderTransaction, seedCollectionCache, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
+import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, markLedgerEntriesAsArrived, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, invalidateCollectionCache, db, runPlacedOrderTransaction, seedCollectionCache, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard, applyWhatsAppFailureGuard } from '../utils/orderNotificationMerge';
 import {
   applySubOrderArrivalUpdate,
-  applySubOrderArrivalRevert,
+
   calculateGroupedPoTotalAmount,
   getSubOrderCompositeKey,
   resolveUniqueSubOrderIndex,
   type SubOrderArrivalSpec
 } from '../utils/arrivalOrderMerge';
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { cacheCommitted, canonical, commitArrivals } from '../lib/arrivalTransactions';
+import { collection, getDocsFromServer, onSnapshot, query, where } from 'firebase/firestore';
 import { verifyActionWithServer, getVerifiedUserRole, getValidAuthToken } from '../lib/auth';
 import { generateSupplierPOEmailHtml, generateSupplierPOA4PrintHtml, printPoDocument, resolveBuyerProfile, formatPoDate, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
 import EmailTrackingModal from '../components/EmailTrackingModal';
@@ -1319,83 +1320,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       setShowAutoSentBanner(true);
       localStorage.removeItem('just_placed_order');
     }
-  }, []);
-
-  // Automatic Self-Healing Cleanup for accidentally cascaded sub-orders (e.g. BRI-0007 inheriting bill 1300 from BRI-0006)
-  useEffect(() => {
-    const cleanupGhostSubOrders = async () => {
-      try {
-        const cleanupKey = 'cleanup_duplicate_1300_suborders_done_v4';
-        if (sessionStorage.getItem(cleanupKey)) return;
-
-        const rawPlaced = localStorage.getItem('placed_orders');
-        if (!rawPlaced) return;
-        const orders = JSON.parse(rawPlaced);
-        if (!Array.isArray(orders)) return;
-
-        let hadModifications = false;
-        const modifiedOrders = orders.map((order: any) => {
-          if (!order.originalOrders || !Array.isArray(order.originalOrders) || order.originalOrders.length <= 1) {
-            return order;
-          }
-
-          // Check if multiple sub-orders in the same batch duplicate the exact same bill number (e.g. 1300)
-          const billCounts: { [b: string]: number } = {};
-          order.originalOrders.forEach((sub: any) => {
-            const b = (sub.billNo || sub.actualSupplierBillNo || '').trim();
-            if (b) billCounts[b] = (billCounts[b] || 0) + 1;
-          });
-
-          const duplicatedBills = Object.keys(billCounts).filter(b => billCounts[b] > 1);
-          if (duplicatedBills.length === 0) return order;
-
-          hadModifications = true;
-          const seenBills = new Set<string>();
-          const cleanedSubs = order.originalOrders.map((sub: any, sIdx: number) => {
-            const bill = (sub.billNo || sub.actualSupplierBillNo || '').trim();
-            if (!bill || !duplicatedBills.includes(bill)) return sub;
-
-            if (!seenBills.has(bill)) {
-              // Keep the first sub-order that received the bill
-              seenBills.add(bill);
-              return sub;
-            }
-
-            // Subsequent sub-orders sharing this same bill are accidental cascades! Revert them!
-            removeArrivalEntryForSubOrder(order.id, sub.id || sub.supplierSubOrderNo || `sub-${sIdx}`, bill, sub.buyer);
-            const { actualSupplierBillNo, billNo, arrivedAt, arrivedQty, settledRate, lh, lhPerQtl, lhAccepted, ...rest } = sub;
-            return {
-              ...rest,
-              isArrived: false,
-              status: 'Approved'
-            };
-          });
-
-          const remainingArrived = cleanedSubs.filter((s: any) => s.isArrived === true || s.status === 'Arrived').length;
-          return {
-            ...order,
-            status: remainingArrived === cleanedSubs.length ? 'Arrived' : (remainingArrived > 0 ? 'In Transit' : 'Approved'),
-            progress: remainingArrived === 0 ? 50 : Math.round((remainingArrived / cleanedSubs.length) * 100),
-            originalOrders: cleanedSubs
-          };
-        });
-
-        if (hadModifications) {
-          localStorage.setItem('placed_orders', JSON.stringify(modifiedOrders));
-          setCurrentPlacedOrders(modifiedOrders);
-          sessionStorage.setItem(cleanupKey, 'true');
-          modifiedOrders.forEach((o: any) => {
-            setCollectionDoc('placed_orders', o.id, o).catch(() => {});
-          });
-        } else {
-          sessionStorage.setItem(cleanupKey, 'true');
-        }
-      } catch (e) {
-        console.warn("Auto cleanup ghost sub-orders error:", e);
-      }
-    };
-
-    cleanupGhostSubOrders();
   }, []);
 
   const ordersInView = React.useMemo(
@@ -3181,53 +3105,21 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       const orderId = order.id;
       const stableKey = getSubOrderStableKey(sub) || sub.id || sub.supplierSubOrderNo;
       const subParty = sub.buyer || 'Sub-Order';
-      const subBill = (sub.actualSupplierBillNo || sub.billNo || '').trim();
-
-      const revertOpts = {
-        subOrderId: sub.id || stableKey,
-        supplierSubOrderNo: sub.supplierSubOrderNo,
-        subOrderNo: sub.subOrderNo,
-        compositeKey: getSubOrderCompositeKey(sub),
-        billNo: subBill,
-        partyName: subParty
-      };
-
-      const localOutcome = applySubOrderArrivalRevert(order, revertOpts);
-      if (localOutcome.shouldAbort || !localOutcome.data) {
-        setToastMessage(localOutcome.abortReason || 'Cannot uniquely identify sub-order to revert.');
-        setTimeout(() => setToastMessage(null), 4000);
-        return;
-      }
-
-      let canonicalUpdatedOrder = localOutcome.data;
-      try {
-        const txnRes = await runPlacedOrderTransaction(orderId, (currentDoc) => {
-          return applySubOrderArrivalRevert(currentDoc, revertOpts);
-        });
-        if (txnRes?.aborted) {
-          setToastMessage(txnRes.abortReason || 'Revert aborted to prevent modifying wrong sub-order.');
-          setTimeout(() => setToastMessage(null), 4000);
-          return;
-        }
-        if (txnRes?.data) {
-          canonicalUpdatedOrder = txnRes.data;
-        } else if (txnRes === null) {
-          await setCollectionDoc('placed_orders', orderId, canonicalUpdatedOrder).catch(() => {});
-        }
-      } catch (err) {
-        console.error("Cloud revert placed_order transaction error:", err);
-      }
-
-      // 3. Update React state immediately
-      setCurrentPlacedOrders(prev => prev.map(o => o.id === orderId ? canonicalUpdatedOrder : o));
-
-      // 4. Update localStorage
-      const saved = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-      const updatedSaved = saved.map((o: any) => o.id === orderId ? canonicalUpdatedOrder : o);
-      localStorage.setItem('placed_orders', JSON.stringify(updatedSaved));
-
-      // 5. Remove the arrival row from sheets and Firestore
-      await removeArrivalEntryForSubOrder(orderId, stableKey || sub.id, subBill, subParty);
+      const ids = [stableKey,sub.id,sub.supplierSubOrderNo,sub.subOrderNo].filter(Boolean);
+      const arrivals = await getDocsFromServer(collection(db,'arrival_entries'));
+      const matches = arrivals.docs.filter(d => {
+        const row = d.data();
+        return canonical(row.purchaseOrderNo || row.mainPoNo).toLowerCase() === canonical(orderId).toLowerCase()
+          && ids.includes(row.subOrderId);
+      });
+      if (matches.length !== 1) throw new Error('Select an exact arrival in Arrival Entry.');
+      const target = matches[0];
+      const changes = await commitArrivals(db,[{...target.data(),id:target.id}],{kind:'delete'});
+      invalidateCollectionCache('arrival_entries');
+      invalidateCollectionCache('placed_orders');
+      setCurrentPlacedOrders(prev => prev.map(o => changes.orders.get(canonical(o.id)) ?? o));
+      cacheCommitted(changes);
+      window.dispatchEvent(new Event('arrival-entry-updated'));
 
       // Invalidate operational orders cache and notify ledger views
       invalidateOperationalOrdersCache();

@@ -6,8 +6,8 @@
  * Provides unified, single-row-per-PO representation for Ledger and Pending Loadings.
  */
 
-import { getCollectionDocs, deleteCollectionDoc, setCollectionDoc, runPlacedOrderTransaction } from '../lib/firebase';
-import { applySubOrderArrivalRevert } from './arrivalOrderMerge';
+import { getCollectionDocs, deleteCollectionDoc } from '../lib/firebase';
+
 import { sanitizeSupplierName, getDeletedPlacedOrderIds, getRegisteredSuppliers, getDeletedArrivalIds } from '../lib/utils';
 import {
   dateKeyToUtcMidnightMs,
@@ -807,139 +807,6 @@ export function invalidateOperationalOrdersCache() {
       window.dispatchEvent(new CustomEvent('operational-orders-updated'));
     } catch (e) {}
   }
-}
-
-/**
- * Reverts the arrived state of an order or sub-order in placed_orders
- * when its corresponding arrival row is deleted from Arrival Entry.
- * Ensures the order reverts to 'Approved'/'In Transit' and is never resurrected on refresh.
- */
-export async function revertArrivalInPlacedOrders(opts: {
-  poNo?: string;
-  billNo?: string;
-  subOrderId?: string;
-  partyName?: string;
-}): Promise<boolean> {
-  try {
-    const raw = localStorage.getItem('placed_orders');
-    if (!raw) return false;
-    let placedOrders: any[] = JSON.parse(raw);
-    if (!Array.isArray(placedOrders) || placedOrders.length === 0) return false;
-
-    const normPo = (opts.poNo || '').trim().toLowerCase().replace(/^#/, '');
-    const normBill = (opts.billNo || '').trim().toLowerCase();
-    const normSub = (opts.subOrderId || '').trim().toLowerCase();
-    const normParty = (opts.partyName || '').trim().toLowerCase();
-
-    let modified = false;
-    const updatedOrders = await Promise.all(placedOrders.map(async (order: any) => {
-      if (!order) return order;
-      const orderId = String(order.id || '').trim().toLowerCase().replace(/^#/, '');
-      const orderPo = String(order.purchaseOrderNo || '').trim().toLowerCase().replace(/^#/, '');
-      const orderBill = String(order.actualSupplierBillNo || order.billNo || '').trim().toLowerCase();
-      const hasSubs = Array.isArray(order.originalOrders) && order.originalOrders.length > 0;
-
-      // Check if this order matches
-      const isTargetOrder = (normPo && (orderId === normPo || orderPo === normPo)) ||
-                            (normBill && orderBill === normBill);
-
-      if (hasSubs && (isTargetOrder || !normPo)) {
-        // Check if this grouped PO is the target (by PO number or sub-order ID/bill)
-        const revertOpts = {
-          subOrderId: opts.subOrderId,
-          billNo: opts.billNo,
-          partyName: opts.partyName
-        };
-        const localOutcome = applySubOrderArrivalRevert(order, revertOpts);
-        if (!localOutcome.shouldAbort && localOutcome.data) {
-          let canonicalUpdated = localOutcome.data;
-          let aborted = false;
-          try {
-            const txnRes = await runPlacedOrderTransaction(order.id, (currentDoc) => {
-              return applySubOrderArrivalRevert(currentDoc, revertOpts);
-            });
-            if (txnRes?.aborted) {
-              aborted = true;
-            } else if (txnRes?.data) {
-              canonicalUpdated = txnRes.data;
-            } else if (txnRes === null) {
-              setCollectionDoc('placed_orders', order.id, canonicalUpdated).catch(() => {});
-            }
-          } catch {
-            // Fallback to local validated data; do NOT replace cloud array with stale local if txn errored
-          }
-          if (!aborted) {
-            modified = true;
-            return canonicalUpdated;
-          }
-        }
-      } else if (isTargetOrder) {
-        modified = true;
-        const localOutcome = applySubOrderArrivalRevert(order, {
-          subOrderId: opts.subOrderId,
-          billNo: opts.billNo,
-          partyName: opts.partyName
-        });
-        const updated = localOutcome.data || {
-          ...order,
-          isArrived: false,
-          status: 'Approved',
-          progress: 50
-        };
-        runPlacedOrderTransaction(order.id, (currentDoc) => applySubOrderArrivalRevert(currentDoc, {
-          subOrderId: opts.subOrderId,
-          billNo: opts.billNo,
-          partyName: opts.partyName
-        })).catch(() => {});
-        return updated;
-      }
-
-      return order;
-    }));
-
-    if (modified) {
-      localStorage.setItem('placed_orders', JSON.stringify(updatedOrders));
-
-      // Revert matching buyer ledger in ledgers collection to 'Placed'
-      try {
-        const rawLedgers = localStorage.getItem('ledgers');
-        if (rawLedgers) {
-          const ledgers = JSON.parse(rawLedgers);
-          if (Array.isArray(ledgers)) {
-            let ledgersModified = false;
-            const updatedLedgers = ledgers.map((l: any) => {
-              if (!l) return l;
-              const lPo = String(l.purchaseOrderNo || '').trim().toLowerCase().replace(/^#/, '');
-              const lParty = String(l.partyName || '').trim().toLowerCase();
-              const poMatches = normPo ? (lPo === normPo) : true;
-              const partyMatches = normParty ? (lParty === normParty) : false;
-              if (poMatches && partyMatches && l.partyType === 'Buyer' && l.status === 'Arrived') {
-                ledgersModified = true;
-                const updL = { ...l, status: 'Placed' };
-                setCollectionDoc('ledgers', l.id, updL).catch(() => {});
-                return updL;
-              }
-              return l;
-            });
-            if (ledgersModified) {
-              localStorage.setItem('ledgers', JSON.stringify(updatedLedgers));
-              window.dispatchEvent(new Event('ledgers-updated'));
-            }
-          }
-        }
-      } catch (e) {
-        console.warn('Error reverting ledgers:', e);
-      }
-
-      window.dispatchEvent(new Event('placed-orders-updated'));
-      window.dispatchEvent(new Event('operational-orders-updated'));
-      window.dispatchEvent(new Event('storage'));
-      return true;
-    }
-  } catch (err) {
-    console.error('revertArrivalInPlacedOrders error:', err);
-  }
-  return false;
 }
 
 /**

@@ -26,9 +26,9 @@ import {
   onSnapshot
 } from 'firebase/firestore';
 import firebaseConfig from './firebaseAppletConfig';
-import { sanitizeSupplierName, getDeletedArrivalIds, removeDeletedArrivalId, removeDeletedSheetId } from './utils';
+import { sanitizeSupplierName, removeDeletedArrivalId, removeDeletedSheetId } from './utils';
 import { getMonthYearFromDate, normalizeDate } from '../utils/dateUtils';
-import { getCurrentMonthYearSheetName } from '../utils/arrivalSheetsManager';
+import { getCurrentMonthYearSheetName, isMeaningfulRow } from '../utils/arrivalSheetsManager';
 import { buildAutoLinkedLedgerEntriesForOrder } from '../utils/poLedgerLinkage';
 import { perfStart, perfEnd, perfRecordFirestoreOp } from '../utils/perfMonitor';
 
@@ -1709,68 +1709,29 @@ export async function autoCreateArrivalEntryForIncomingLog(
     const targetSheetId = sheets[targetSheetIndex]?.id || expectedSheetId;
     const targetSheetName = sheets[targetSheetIndex]?.name || targetMonthYear;
 
-    newItemsToInject.forEach((newItem, idx) => {
-      const cleanBill = newItem.billNo ? String(newItem.billNo).trim().replace(/[^a-zA-Z0-9_-]/g, '') : '';
-      const subSuffix = newItem.subOrderId ? `-${newItem.subOrderId}` : `-${idx + 1}`;
-      const canonicalDocId = cleanBill ? `row-${targetSheetId}-${cleanBill}${subSuffix}` : `row-${targetSheetId}-${Date.now()}${subSuffix}`;
+    const injected = new Set<any>();
+    newItemsToInject.forEach(newItem => {
+      // A bill is not an identity. Keep the original document on retries.
+      const targetPo = String(newItem.purchaseOrderNo).trim().toUpperCase();
+      const matches = currentGrid.map((r,i) => ({r,i})).filter(({r,i}) => r && !usedIndices.has(i)
+        && String(r.purchaseOrderNo || r.mainPoNo || '').trim().replace(/^#/, '').toUpperCase() === targetPo
+        && String(r.subOrderId || '') === String(newItem.subOrderId || '')
+        && String(r.billNo || '').trim() === String(newItem.billNo || '').trim());
+      if (matches.length > 1) throw new Error('Ambiguous arrival. Review existing deliveries.');
+      const existingIdx = matches[0]?.i ?? -1;
+      const canonicalDocId = matches[0]?.r.id || 'arrival-' + encodeURIComponent(JSON.stringify([
+        targetSheetId,targetPo,newItem.subOrderId || '',newItem.billNo || ''
+      ]));
       newItem.id = canonicalDocId;
-
-      const targetBill = newItem.billNo ? String(newItem.billNo).trim().toUpperCase() : '';
-      const targetPo = newItem.purchaseOrderNo ? String(newItem.purchaseOrderNo).trim().toUpperCase().replace(/^#/, '') : '';
-      const targetMainPo = newItem.mainPoNo ? String(newItem.mainPoNo).trim().toUpperCase().replace(/^#/, '') : '';
-      const targetSubId = newItem.subOrderId;
-      const targetParty = newItem.partyName ? String(newItem.partyName).trim().toUpperCase() : '';
-
-      // Look for existing row with matching billNo, or matching purchaseOrderNo + sub-order identity
-      const existingIdx = currentGrid.findIndex((r: any, rIdx: number) => {
-        if (!r || usedIndices.has(rIdx)) return false;
-
-        const rBill = r.billNo ? String(r.billNo).trim().toUpperCase() : '';
-        const rPo = r.purchaseOrderNo ? String(r.purchaseOrderNo).trim().toUpperCase().replace(/^#/, '') : '';
-        const rParty = r.partyName ? String(r.partyName).trim().toUpperCase() : '';
-        const rSubId = r.subOrderId;
-
-        // 1. Exact non-empty Bill No match
-        if (targetBill && rBill && targetBill === rBill) {
-          return true;
-        }
-
-        // 2. Sub-order ID match
-        if (targetSubId && rSubId && targetSubId === rSubId) {
-          return true;
-        }
-
-        // 3. Purchase Order match with sub-order disambiguation
-        if ((targetPo && rPo && targetPo === rPo) || (targetMainPo && rPo && targetMainPo === rPo)) {
-          if (targetSubId && rSubId) {
-            return targetSubId === rSubId;
-          }
-          if (newItem.subIndex !== undefined && r.subIndex !== undefined) {
-            return newItem.subIndex === r.subIndex;
-          }
-          if (targetParty && rParty && targetParty === rParty) {
-            return true;
-          }
-          // If neither has subOrderId or party info, only match if it's an unfilled placeholder
-          if (!targetSubId && !rSubId && !rParty && (!r.qty || parseFloat(r.qty) === 0)) {
-            return true;
-          }
-        }
-
-        return false;
-      });
-
       if (existingIdx !== -1) {
         usedIndices.add(existingIdx);
-        currentGrid[existingIdx] = {
-          ...currentGrid[existingIdx],
-          ...newItem,
-          id: canonicalDocId
-        };
-      } else {
+        return;
+      }
+      {
+        injected.add(newItem);
         // Find first blank row that has not been claimed in this run
         let blankIdx = currentGrid.findIndex((r: any, bIdx: number) => 
-          !usedIndices.has(bIdx) && (!r || (!r.purchaseOrderNo && !r.partyName && !r.millerName && (!r.qty || parseFloat(r.qty) === 0)))
+          !usedIndices.has(bIdx) && (!r || (!isMeaningfulRow(r) && String(r.id).startsWith("row-empty-")))
         );
         if (blankIdx !== -1) {
           usedIndices.add(blankIdx);
@@ -1782,7 +1743,32 @@ export async function autoCreateArrivalEntryForIncomingLog(
       }
     });
 
-    // 4. Save back to localStorage synchronously in the correct Month+Year sheet
+    // A retry must never replace an existing arrival or its payment details.
+    if (injected.size) {
+      const rows = [...injected];
+      if (new Set(rows.map(row => row.id)).size !== rows.length) throw new Error('Duplicate arrival identities.');
+      await runTransaction(db, async tx => {
+        const refs = rows.map(row => doc(db,'arrival_entries',row.id));
+        const snapshots = await Promise.all(refs.map(ref => tx.get(ref)));
+        const sheetRef = doc(db,'arrival_sheets',targetSheetId);
+        const metadata = await tx.get(sheetRef);
+        if (!metadata.exists()) tx.set(sheetRef,{id:targetSheetId,name:targetSheetName,createdAt:Date.now()});
+        snapshots.forEach((snap,i) => {
+          if (!snap.exists()) tx.set(refs[i],JSON.parse(JSON.stringify({
+            ...rows[i],sheetId:targetSheetId,sheetName:targetSheetName
+          })));
+        });
+        return snapshots;
+      }).then(snaps => {
+        for (const snap of snaps) {
+          const idx = currentGrid.findIndex(r => r.id === snap.id);
+          if (idx >= 0 && snap.exists()) currentGrid[idx] = {...snap.data(),id:snap.id};
+        }
+      });
+      invalidateCollectionCache('arrival_entries');
+    }
+
+    // Publish only after Firestore has confirmed creation.
     sheets[targetSheetIndex] = {
       ...sheets[targetSheetIndex],
       data: currentGrid
@@ -1792,33 +1778,6 @@ export async function autoCreateArrivalEntryForIncomingLog(
 
     // Save goto_arrival_bill so ArrivalEntry highlights it
     sessionStorage.setItem('goto_arrival_bill', firstBillNo || normPo || orderId);
-
-    // 5. Dual-write only the newly injected items to Cloud Firestore asynchronously
-    const cloudFormatted = newItemsToInject.map((row, idx) => {
-      const existingId = row.id && !String(row.id).startsWith('row-empty-') ? String(row.id).replace(/^#/, '') : null;
-      const cleanBill = row.billNo ? String(row.billNo).trim().replace(/[^a-zA-Z0-9_-]/g, '') : '';
-      const subSuffix = row.subOrderId ? `-${row.subOrderId}` : `-${idx + 1}`;
-      const docId = existingId || (cleanBill ? `row-${targetSheetId}-${cleanBill}${subSuffix}` : `row-${targetSheetId}-${Date.now()}${subSuffix}`);
-      return {
-        ...row,
-        id: docId,
-        sheetId: targetSheetId,
-        sheetName: targetSheetName
-      };
-    });
-    
-    // Explicitly write each document to ensure it immediately persists in Firestore
-    cloudFormatted.forEach(cf => {
-      setCollectionDoc('arrival_entries', cf.id, cf).catch(e => console.error('Cloud arrival entry set error:', e));
-    });
-    syncCollection('arrival_entries', cloudFormatted).catch(e => console.error('Cloud arrival entry sync error:', e));
-
-    // Register this month sheet in Firestore
-    setCollectionDoc('arrival_sheets', targetSheetId, {
-      id: targetSheetId,
-      name: targetSheetName,
-      createdAt: Date.now()
-    }).catch(() => {});
 
     // Notify all open tabs & components immediately
     window.dispatchEvent(new CustomEvent('arrival-entry-updated', { detail: { sheetId: targetSheetId, billNo: firstBillNo || normPo || orderId } }));
@@ -1877,144 +1836,3 @@ export async function updateLedgersForLifting(
     console.error("Error updating ledgers for lifting:", err);
   }
 }
-
-/**
- * Removes an arrival entry row for a specific sub-order or order from both
- * localStorage ('arrival_entry_sheets_v4', 'arrival_entry_data_v4') and Cloud Firestore ('arrival_entries').
- */
-export async function removeArrivalEntryForSubOrder(
-  orderId: string,
-  subOrderId?: string,
-  billNo?: string,
-  partyName?: string
-): Promise<boolean> {
-  if (typeof window === 'undefined') return false;
-
-  try {
-    const normPo = String(orderId || '').trim().toUpperCase().replace(/^#/, '');
-    const normSub = String(subOrderId || '').trim().toLowerCase();
-    const normBill = String(billNo || '').trim().toLowerCase();
-    const normParty = String(partyName || '').trim().toLowerCase();
-
-    // 1. Clean localStorage sheets
-    const rawSheets = localStorage.getItem('arrival_entry_sheets_v4');
-    let sheets: any[] = [];
-    if (rawSheets) {
-      try { sheets = JSON.parse(rawSheets); } catch (e) { sheets = []; }
-    }
-
-    let modified = false;
-    const removedDocIds: string[] = [];
-
-    sheets.forEach((sheet: any) => {
-      if (!sheet || !Array.isArray(sheet.data)) return;
-      sheet.data = sheet.data.map((row: any, idx: number) => {
-        if (!row) return row;
-        const rPo = String(row.purchaseOrderNo || row.mainPoNo || '').trim().toUpperCase().replace(/^#/, '');
-        const rSub = String(row.subOrderId || '').trim().toLowerCase();
-        const rBill = String(row.billNo || '').trim().toLowerCase();
-        const rParty = String(row.partyName || row.buyer || '').trim().toLowerCase();
-
-        let match = false;
-        if (normSub && rSub && normSub === rSub) {
-          match = true;
-        } else if (normPo && rPo && normPo === rPo) {
-          if (normParty && rParty && normParty === rParty) match = true;
-          else if (normBill && rBill && normBill === rBill && normParty && rParty === normParty) match = true;
-        } else if (normParty && rParty && normParty === rParty && normBill && rBill && normBill === rBill) {
-          match = true;
-        }
-
-        if (match) {
-          modified = true;
-          if (row.id) removedDocIds.push(row.id);
-          // Preserve grid structure by replacing with empty row placeholder
-          return { id: `row-empty-${Date.now()}-${idx}`, date: row.date || '' };
-        }
-        return row;
-      });
-    });
-
-    if (modified) {
-      localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(sheets));
-      if (sheets[0]?.data) {
-        localStorage.setItem('arrival_entry_data_v4', JSON.stringify(sheets[0].data));
-      }
-    }
-
-    // Also clean standalone arrival_entry_data_v4
-    const rawData = localStorage.getItem('arrival_entry_data_v4');
-    if (rawData) {
-      try {
-        const grid = JSON.parse(rawData);
-        if (Array.isArray(grid)) {
-          let gMod = false;
-          const cleanedGrid = grid.map((row: any, idx: number) => {
-            if (!row) return row;
-            const rPo = String(row.purchaseOrderNo || row.mainPoNo || '').trim().toUpperCase().replace(/^#/, '');
-            const rSub = String(row.subOrderId || '').trim().toLowerCase();
-            const rBill = String(row.billNo || '').trim().toLowerCase();
-            const rParty = String(row.partyName || row.buyer || '').trim().toLowerCase();
-
-            let match = false;
-            if (normSub && rSub && normSub === rSub) match = true;
-            else if (normPo && rPo && normPo === rPo && normParty && rParty === normParty) match = true;
-            else if (normParty && rParty && normParty === rParty && normBill && rBill && normBill === rBill) match = true;
-
-            if (match) {
-              gMod = true;
-              return { id: `row-empty-${Date.now()}-${idx}`, date: row.date || '' };
-            }
-            return row;
-          });
-          if (gMod) {
-            localStorage.setItem('arrival_entry_data_v4', JSON.stringify(cleanedGrid));
-          }
-        }
-      } catch (e) {}
-    }
-
-    // 2. Remove from Firestore 'arrival_entries' collection asynchronously
-    (async () => {
-      try {
-        const docs = await getCollectionDocs('arrival_entries').catch(() => []);
-        if (Array.isArray(docs) && docs.length > 0) {
-          const deletePromises: Promise<any>[] = [];
-          docs.forEach((doc: any) => {
-            if (!doc || !doc.id) return;
-            const dPo = String(doc.purchaseOrderNo || doc.mainPoNo || '').trim().toUpperCase().replace(/^#/, '');
-            const dSub = String(doc.subOrderId || '').trim().toLowerCase();
-            const dBill = String(doc.billNo || '').trim().toLowerCase();
-            const dParty = String(doc.partyName || doc.buyer || '').trim().toLowerCase();
-
-            let match = false;
-            if (normSub && dSub && normSub === dSub) match = true;
-            else if (normPo && dPo && normPo === dPo && normParty && dParty && normParty === dParty) match = true;
-            else if (normParty && dParty && normParty === dParty && normBill && dBill && normBill === dBill) match = true;
-            else if (removedDocIds.includes(doc.id)) match = true;
-
-            if (match) {
-              deletePromises.push(deleteCollectionDoc('arrival_entries', doc.id).catch(() => {}));
-            }
-          });
-          if (deletePromises.length > 0) {
-            await Promise.allSettled(deletePromises);
-          }
-        }
-      } catch (err) {
-        console.warn("Error removing cloud arrival entry:", err);
-      }
-    })();
-
-    // 3. Dispatch events so other tabs and views update immediately
-    window.dispatchEvent(new Event('storage'));
-    window.dispatchEvent(new CustomEvent('arrival-entry-updated', { detail: { orderId, subOrderId, billNo, partyName } }));
-
-    return true;
-  } catch (error) {
-    console.error("Failed to remove arrival entry:", error);
-    return false;
-  }
-}
-
-

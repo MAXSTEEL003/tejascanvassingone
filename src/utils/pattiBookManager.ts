@@ -1,3 +1,4 @@
+import { linkedOrder } from '../lib/arrivalTransactions';
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64";
 import { jsPDF } from 'jspdf';
 import { normalizeDate } from './dateUtils';
@@ -458,13 +459,6 @@ export async function getClearedPattiRecords(): Promise<PattiRecordItem[]> {
     if (rawOrders) placedOrders = JSON.parse(rawOrders);
   } catch {}
 
-  const orderById = new Map<string, any>();
-  const orderByBill = new Map<string, any>();
-  placedOrders.forEach(o => {
-    if (o.id) orderById.set(String(o.id).trim(), o);
-    if (o.billNo) orderByBill.set(String(o.billNo).trim().toLowerCase(), o);
-  });
-
   const recordsMap = new Map<string, PattiRecordItem>();
 
   // 3. Process arrival sheets entries
@@ -496,11 +490,8 @@ export async function getClearedPattiRecords(): Promise<PattiRecordItem[]> {
           (row.chqNo && String(row.chqNo).trim())
         );
 
-        let matchingOrder: any = null;
-        if (row.purchaseOrderNo) matchingOrder = orderById.get(String(row.purchaseOrderNo).trim());
-        if (!matchingOrder && row.billNo) matchingOrder = orderByBill.get(String(row.billNo).trim().toLowerCase());
-
-        const isOrderCleared = matchingOrder && (
+        const matchingOrder = linkedOrder(row, placedOrders);
+        const isOrderCleared = matchingOrder && !matchingOrder.originalOrders?.length && (
           matchingOrder.paymentStatus === 'Received' ||
           matchingOrder.paymentStatus === 'Settled' ||
           matchingOrder.paymentStatus === 'Cleared'
@@ -538,7 +529,7 @@ export async function getClearedPattiRecords(): Promise<PattiRecordItem[]> {
       const poKey = `patti-po-${order.id}`;
       // Check if already covered by an arrival row matching this order
       const alreadyCovered = Array.from(recordsMap.values()).some(
-        r => r.rawOrder?.id === order.id || (order.billNo && r.rawBillNo && r.rawBillNo.includes(order.billNo))
+        r => r.rawOrder?.id === order.id
       );
 
       if (!alreadyCovered) {

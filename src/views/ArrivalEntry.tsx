@@ -1,3 +1,4 @@
+import { cacheCommitted, changedRows, commitArrivals, uniqueArrival, linkedOrder, canonical } from '../lib/arrivalTransactions';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { 
   FileSpreadsheet, 
@@ -45,13 +46,13 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { useNavigate } from 'react-router-dom';
 import { getVerifiedUserRole } from '../lib/auth';
-import { cn, formatINR, getRegisteredSuppliers, getRegisteredBuyerNames, getRegisteredBuyers, sanitizeSupplierName, addDeletedArrivalIds, addDeletedSheetIds, getDeletedSheetIds } from '../lib/utils';
+import { cn, formatINR, getRegisteredSuppliers, getRegisteredBuyerNames, getRegisteredBuyers, sanitizeSupplierName, addDeletedSheetIds, getDeletedSheetIds } from '../lib/utils';
 import { getCollectionDocs, setCollectionDoc, deleteCollectionDoc, db, invalidateCollectionCache, autoCreateArrivalEntryForIncomingLog } from '../lib/firebase';
-import { doc, writeBatch, collection, query, where, getDocs, getDoc } from 'firebase/firestore';
+import { doc, runTransaction, getDoc } from 'firebase/firestore';
 import BillPhotoModal from '../components/BillPhotoModal';
 import ArrivalPaymentModal, { PaymentEntryData } from '../components/ArrivalPaymentModal';
-import { recordPaymentClearedForPatti, unmarkPaymentClearedForPatti } from '../utils/pattiBookManager';
-import { isDateBeforeNov3, resolveSubOrderNumber, revertArrivalInPlacedOrders } from '../utils/orderOperations';
+
+import { isDateBeforeNov3, resolveSubOrderNumber } from '../utils/orderOperations';
 import { getDeletedArrivalIds } from '../lib/utils';
 import ExcelImportModal from '../components/ExcelImportModal';
 import ColumnVisibilityModal from '../components/ColumnVisibilityModal';
@@ -441,6 +442,7 @@ export default function ArrivalEntry() {
     x: number;
     y: number;
     rowIndex: number;
+    rowId: string;
   } | null>(null);
 
   // Auto-dismiss context menu on outside click, scroll, or escape
@@ -674,7 +676,7 @@ export default function ArrivalEntry() {
   // Track sheets loaded from Firestore in this session to prevent repeated downloads
   const loadedSheetIdsRef = useRef<Set<string>>(new Set());
   // Track document IDs marked for deletion from Firestore
-  const deletedDocIdsRef = useRef<Set<string>>(new Set());
+
 
   // Load active sheet entries and cloud sheet metadata from Firestore
   useEffect(() => {
@@ -911,7 +913,18 @@ export default function ArrivalEntry() {
       const updated = prevSheets.map(s => {
         if (s.id === currentSheetId) {
           const resolved = typeof newDataOrFn === 'function' ? newDataOrFn(s.data) : newDataOrFn;
-          return { ...s, data: resolved };
+          return { ...s, data: resolved.map((r:any, i:number) => {
+            if (!r) return r;
+            if (!isMeaningfulRow(r)) {
+              const previous = s.data[i]?.id === r.id ? s.data[i] : undefined;
+              return previous && isMeaningfulRow(previous) ? previous : r;
+            }
+            if (!String(r.id).startsWith('row-empty-')) return r;
+            const id = 'row-' + crypto.randomUUID();
+            dirtyRowIds.current.delete(r.id);
+            dirtyRowIds.current.add(id);
+            return {...r,id,sheetId:s.id};
+          }) };
         }
         return s;
       });
@@ -950,7 +963,7 @@ export default function ArrivalEntry() {
 
   // Debounced Autosave for Dirty Rows & Deletions
   useEffect(() => {
-    if (dirtyRowIds.current.size === 0 && deletedDocIdsRef.current.size === 0) return;
+    if (dirtyRowIds.current.size === 0) return;
 
     setSaveStatus('saving');
     const timer = setTimeout(async () => {
@@ -958,40 +971,22 @@ export default function ArrivalEntry() {
         const dirtyIds = new Set(dirtyRowIds.current);
         const rowsToSave = data.filter(r => r && r.id && dirtyIds.has(r.id));
         const meaningfulRows = rowsToSave.filter(r => isMeaningfulRow(r));
-        const emptiedRows = rowsToSave.filter(r => !isMeaningfulRow(r) && r && r.id && !String(r.id).startsWith('row-empty-'));
-
-        emptiedRows.forEach(r => {
-          deletedDocIdsRef.current.add(String(r.id));
-        });
-
-        const batch = writeBatch(db);
-        let hasOps = false;
-
-        // 1. Delete rows that were emptied or deleted
-        if (deletedDocIdsRef.current.size > 0) {
-          deletedDocIdsRef.current.forEach(delId => {
-            if (delId && !delId.startsWith('row-empty-')) {
-              batch.delete(doc(db, 'arrival_entries', delId));
-              hasOps = true;
-            }
+        // Clearing cells must never become an implicit cloud delete. The explicit
+        // Delete action checks the PO, ledger and arrival together.
+        if (meaningfulRows.length) {
+          await runTransaction(db, async tx => {
+            const refs = meaningfulRows.map(r => doc(db,'arrival_entries',canonical(r.id)));
+            const snaps = await Promise.all(refs.map(ref => tx.get(ref)));
+            snaps.forEach((snap,i) => {
+              const row = meaningfulRows[i];
+              const prior = snap.data();
+              if ((prior?.paymentRevision ?? 0) !== (row.paymentRevision ?? 0) ||
+                  (prior?.sheetId && prior.sheetId !== currentSheetId)) {
+                throw new Error('Arrival changed on another device. Refresh before editing.');
+              }
+              tx.set(refs[i],{...row,id:snap.id,sheetId:currentSheetId,sheetName:currentSheet.name,lastUpdated:Date.now()},{merge:true});
+            });
           });
-          deletedDocIdsRef.current.clear();
-        }
-
-        // 2. Save meaningful rows - preserve exact unique row.id to prevent collision
-        if (meaningfulRows.length > 0) {
-          meaningfulRows.forEach((row, idx) => {
-            const existingId = row.id && !String(row.id).startsWith('row-empty-') ? String(row.id).replace(/^#/, '') : null;
-            const cleanBill = row.billNo ? String(row.billNo).trim().replace(/[^a-zA-Z0-9_-]/g, '') : '';
-            const docId = existingId || (cleanBill ? `row-${currentSheetId}-${cleanBill}-${idx + 1}` : `row-${currentSheetId}-${idx + 1}-${Date.now()}`);
-            const docRef = doc(db, 'arrival_entries', docId);
-            batch.set(docRef, { ...row, id: docId, sheetId: currentSheetId, sheetName: currentSheet.name, lastUpdated: Date.now() }, { merge: true });
-            hasOps = true;
-          });
-        }
-
-        if (hasOps) {
-          await batch.commit();
           invalidateCollectionCache('arrival_entries');
         }
 
@@ -1124,78 +1119,41 @@ export default function ArrivalEntry() {
   }, [data, saveToHistory, setData]);
 
   // Handle Payment Entry Save from Modal
-  const handleSavePaymentEntry = useCallback((payData: PaymentEntryData) => {
-    if (!paymentModalState.row) return;
-
-    saveToHistory();
-    const targetRow = paymentModalState.row;
-    const targetId = targetRow.id || paymentModalState.rowIndex;
-
-    const nextData = [...data];
-    let idx = -1;
-    if (typeof targetId === 'string') {
-      idx = nextData.findIndex(r => r && r.id === targetId);
-    }
-    if (idx === -1 && typeof targetId === 'number') {
-      idx = targetId;
-    }
-    if (idx === -1 || !nextData[idx]) return;
-
-    const isCleared = payData.status === 'Cleared';
-    let updatedRow = {
-      ...nextData[idx],
-      noOfDayRec: payData.status,
-      noOfDays: isCleared ? 'Cleared' : (nextData[idx].noOfDays === 'Cleared' ? '' : nextData[idx].noOfDays),
-      chqAm: payData.amount > 0 ? payData.amount : '',
-      chqNo: payData.chqNo || '',
-      chqDt: payData.chqDt || '',
-      bank: payData.bank || '',
-      lastUpdated: Date.now()
-    };
-
-    // Update deductions if provided
-    if (payData.shortage !== undefined) updatedRow.shortage = payData.shortage > 0 ? payData.shortage : '';
-    if (payData.tds !== undefined) updatedRow.tds = payData.tds > 0 ? payData.tds : '';
-    if (payData.diffIn !== undefined) updatedRow.diffIn = payData.diffIn > 0 ? payData.diffIn : '';
-    if (payData.lh !== undefined) updatedRow.lh = payData.lh > 0 ? payData.lh : '';
-    if (payData.cc !== undefined) updatedRow.cc = payData.cc > 0 ? payData.cc : '';
-
-    // Business recalculation for amount, netAmt
-    updatedRow = recalculateRowBusinessLogic(updatedRow, 'paymentEntry');
-
-    nextData[idx] = updatedRow;
-    if (updatedRow.id) dirtyRowIds.current.add(updatedRow.id);
-    setData(nextData);
-
-    // Sync with Patti Book
+  const paying = useRef(false);
+  const handleSavePaymentEntry = async (pay: PaymentEntryData) => {
+    if (!paymentModalState.row || paying.current) return;
+    if (saveStatus !== 'saved' || dirtyRowIds.current.size) return alert('Finish saving changes first.');
+    paying.current = true;
+    let committed = false;
     try {
-      if (isCleared) {
-        recordPaymentClearedForPatti({
-          sourceType: 'arrival_entry',
-          sourceId: updatedRow.id || String(idx),
-          sheetId: currentSheetId,
-          sheetIndex: idx,
-          clearedDate: payData.chqDt || new Date().toISOString().split('T')[0],
-          millerName: updatedRow.millerName,
-          partyName: updatedRow.partyName,
-          billNo: updatedRow.billNo,
-          amount: parseFloat(updatedRow.netAmt) || parseFloat(updatedRow.amount) || payData.amount,
-          chqAm: payData.amount,
-          chqNo: payData.chqNo,
-          chqDt: payData.chqDt,
-          bank: payData.bank,
-          rawRow: updatedRow
-        });
-      } else {
-        const pattiId = `patti-arr-${currentSheetId || 'def'}-${updatedRow.id || idx}`;
-        unmarkPaymentClearedForPatti(pattiId);
-      }
-    } catch (e) {
-      console.warn('Patti registry sync error:', e);
+      const row = uniqueArrival(sheets,{...paymentModalState.row,sheetId:currentSheetId});
+      const cleared = pay.status === 'Cleared';
+      const changes = await commitArrivals(db,[row],{
+        kind: cleared ? 'pay' : 'reverse',
+        order: linkedOrder(row,placedOrders),
+        days: r => cleared ? 'Cleared' : (r.noOfDays === 'Cleared' ? '' : r.noOfDays ?? ''),
+        deductions: pay,
+        payment: cleared ? {
+          amount:pay.amount, bank:pay.bank, date:pay.chqDt, refNo:pay.chqNo, method:'Cheque',
+          shortage:pay.shortage ?? 0, discountAmount:pay.tds ?? 0, discountPercent:0
+        } : undefined
+      });
+      committed = true;
+      for (const name of ['arrival_entries','placed_orders','patti_cleared_registry']) invalidateCollectionCache(name);
+      setSheets(prev => prev.map(s => ({...s,data:changedRows(s.data,changes)})));
+      setPlacedOrders(prev => prev.map(o => changes.orders.get(canonical(o.id)) ?? o));
+      setPaymentModalState({ isOpen:false,rowIndex:-1,row:null });
+      setHistory([]);
+      setRedoStack([]);
+      cacheCommitted(changes);
+      window.dispatchEvent(new Event('arrival-entry-updated'));
+      window.dispatchEvent(new Event('storage'));
+    } catch {
+      alert(committed ? 'Saved online. Refresh the local copy.' : 'Payment unconfirmed. Check permissions, connection and PO. Refresh before retrying.');
+    } finally {
+      paying.current = false;
     }
-
-    setPaymentModalState({ isOpen: false, rowIndex: -1, row: null });
-  }, [paymentModalState, data, saveToHistory, setData, currentSheetId]);
+  };
 
   // Unique dropdown option sets for Quick Controls, Autocomplete, and Due List PDF
   // DELIVERY ROADS ARE COMMON FOR THE CANVASSING BUSINESS ACROSS ALL MONTHS:
@@ -2370,9 +2328,6 @@ export default function ArrivalEntry() {
           nextData[realIdx] = recalculated;
           if (recalculated.id) {
             dirtyRowIds.current.add(recalculated.id);
-            if (!isMeaningfulRow(recalculated) && !String(recalculated.id).startsWith('row-empty-')) {
-              deletedDocIdsRef.current.add(String(recalculated.id));
-            }
           }
         }
         setData(nextData);
@@ -2511,121 +2466,37 @@ export default function ArrivalEntry() {
     };
   }, [activeCell, isEditing, handleCopySelection, handlePasteSelection, applyPasteText, handleFillDown, handleUndo, handleRedo, handleInsertRow]);
 
-  const handleDeleteSingleRow = useCallback((filteredRowIdx: number) => {
-    saveToHistory();
-    const targetRow = filteredData[filteredRowIdx];
-    if (!targetRow) return;
-
-    const rowId = targetRow.id ? String(targetRow.id).trim() : '';
-    const cleanBill = targetRow.billNo ? String(targetRow.billNo).trim() : '';
-    const targetPo = String(targetRow.purchaseOrderNo || targetRow.mainPoNo || '').trim();
-    const targetParty = String(targetRow.partyName || targetRow.buyer || '').trim();
-    const targetSub = String(targetRow.subOrderId || '').trim();
-
-    if (rowId && !rowId.startsWith('row-empty-')) {
-      deletedDocIdsRef.current.add(rowId);
+  const handleDeleteSingleRow = async (filteredRowIdx: number) => {
+    const row = filteredData[filteredRowIdx];
+    if (!row || !isMeaningfulRow(row)) return;
+    if (!window.confirm('Delete only this arrival for ' + (row.partyName || row.id) + ' (bill ' + (row.billNo || 'unassigned') + ')?')) return;
+    if (saveStatus !== 'saved' || dirtyRowIds.current.size) return alert('Finish saving changes first.');
+    let committed = false;
+    try {
+      const selected = uniqueArrival(sheets,{...row,sheetId:currentSheetId});
+      const changes = await commitArrivals(db,[selected],{kind:'delete'});
+      committed = true;
+      invalidateCollectionCache('arrival_entries');
+      invalidateCollectionCache('placed_orders');
+      setSheets(prev => prev.map(s => {
+        if (s.id !== currentSheetId) return s;
+        const rows = changedRows(s.data,changes);
+        while (rows.length < INITIAL_ROWS) rows.push({
+          id:'row-empty-'+crypto.randomUUID(), date:getDefaultDateForSheetName(s.name), sheetId:s.id, sheetName:s.name
+        });
+        return {...s,data:rows};
+      }));
+      setHistory([]);
+      setRedoStack([]);
+      setGridKey(k => k+1);
+      cacheCommitted(changes);
+      window.dispatchEvent(new Event('arrival-entry-updated'));
+      window.dispatchEvent(new Event('storage'));
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('Reverse the payment')) return alert(error.message);
+      alert(committed ? 'Deleted online. Refresh the local copy.' : 'Deletion unconfirmed. Refresh and check the row and PO before retrying.');
     }
-
-    // 1. Revert order arrival status in placed_orders so reconciliation never resurrects this row!
-    revertArrivalInPlacedOrders({
-      poNo: targetPo,
-      billNo: cleanBill,
-      subOrderId: targetSub,
-      partyName: targetParty
-    }).catch(err => console.error("Error reverting order arrival:", err));
-
-    // 2. Persist comprehensive tombstones so this row is never resurrected in Sheets, Payment Tracking, or Cloud sync
-    const idsToDelete: string[] = [];
-    if (rowId) idsToDelete.push(rowId);
-    if (cleanBill) idsToDelete.push(cleanBill);
-    if (targetPo && !targetSub) idsToDelete.push(targetPo);
-    if (targetSub) idsToDelete.push(targetSub);
-    if (targetPo && cleanBill) idsToDelete.push(`${targetPo}_${cleanBill}`);
-    if (targetPo && targetParty) idsToDelete.push(`${targetPo}_${targetParty}`);
-    if (targetPo && targetSub) idsToDelete.push(`${targetPo}_${targetSub}`);
-    if (cleanBill && targetSub) idsToDelete.push(`${cleanBill}_${targetSub}`);
-    addDeletedArrivalIds(idsToDelete);
-
-    // 3. Purge matching row from all sheets in local state and localStorage
-    setSheets(prevSheets => {
-      const updated = prevSheets.map(s => {
-        if (!Array.isArray(s.data)) return s;
-        const filtered = s.data.filter(r => {
-          if (!r) return false;
-          if (rowId && r.id === rowId) return false;
-          const rBill = String(r.billNo || '').trim();
-          const rPo = String(r.purchaseOrderNo || r.mainPoNo || '').trim();
-          const rParty = String(r.partyName || r.buyer || '').trim();
-          const rSub = String(r.subOrderId || '').trim();
-          if (cleanBill && rBill.toLowerCase() === cleanBill.toLowerCase()) return false;
-          if (targetSub && rSub.toLowerCase() === targetSub.toLowerCase()) return false;
-          if (targetPo && cleanBill && rPo.toLowerCase() === targetPo.toLowerCase() && rBill.toLowerCase() === cleanBill.toLowerCase()) return false;
-          if (targetPo && targetParty && rPo.toLowerCase() === targetPo.toLowerCase() && rParty.toLowerCase() === targetParty.toLowerCase()) return false;
-          if (targetPo && targetSub && rPo.toLowerCase() === targetPo.toLowerCase() && rSub.toLowerCase() === targetSub.toLowerCase()) return false;
-          return true;
-        });
-
-        const defaultDate = getDefaultDateForSheetName(s.name);
-        while (filtered.length < INITIAL_ROWS) {
-          filtered.push({
-            id: `row-empty-${Date.now()}-${filtered.length}-${Math.random().toString(36).substring(2, 6)}`,
-            date: defaultDate,
-            sheetId: s.id,
-            sheetName: s.name
-          });
-        }
-        return { ...s, data: filtered };
-      });
-
-      localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(updated));
-      localStorage.setItem('arrival_sheets', JSON.stringify(updated));
-      const activeSheet = updated.find(s => s.id === currentSheetId) || updated[0];
-      if (activeSheet) {
-        localStorage.setItem('arrival_entry_data_v4', JSON.stringify(activeSheet.data));
-      }
-      return updated;
-    });
-
-    setGridKey(k => k + 1);
-
-    // 4. Asynchronously delete all matching docs from Firestore arrival_entries
-    (async () => {
-      try {
-        if (rowId && !rowId.startsWith('row-empty-')) {
-          await deleteCollectionDoc('arrival_entries', rowId).catch(() => {});
-        }
-        const cloudArrivals = await getCollectionDocs('arrival_entries', true).catch(() => []);
-        const matchingDocs = cloudArrivals.filter((d: any) => {
-          if (!d) return false;
-          if (rowId && d.id === rowId) return true;
-          const dBill = String(d.billNo || '').trim().toLowerCase();
-          const dPo = String(d.purchaseOrderNo || d.mainPoNo || '').trim().toLowerCase();
-          const dParty = String(d.partyName || d.buyer || '').trim().toLowerCase();
-          const dSub = String(d.subOrderId || '').trim().toLowerCase();
-
-          if (cleanBill && dBill === cleanBill.toLowerCase()) return true;
-          if (targetSub && dSub === targetSub.toLowerCase()) return true;
-          if (targetPo && cleanBill && dPo === targetPo.toLowerCase() && dBill === cleanBill.toLowerCase()) return true;
-          if (targetPo && targetParty && dPo === targetPo.toLowerCase() && dParty === targetParty.toLowerCase()) return true;
-          if (targetPo && targetSub && dPo === targetPo.toLowerCase() && dSub === targetSub.toLowerCase()) return true;
-          return false;
-        });
-
-        for (const d of matchingDocs) {
-          if (d.id) {
-            await deleteCollectionDoc('arrival_entries', d.id).catch(() => {});
-          }
-        }
-        invalidateCollectionCache('arrival_entries');
-        window.dispatchEvent(new Event('arrival-entry-updated'));
-        window.dispatchEvent(new Event('operational-orders-updated'));
-        window.dispatchEvent(new Event('ledgers-updated'));
-        window.dispatchEvent(new Event('storage'));
-      } catch (err) {
-        console.error("Cloud purge failed for deleted arrival row:", err);
-      }
-    })();
-  }, [filteredData, currentSheetId, saveToHistory]);
+  };
 
   const addRow = useCallback(() => {
     handleInsertRow(undefined, 'below');
@@ -3270,163 +3141,21 @@ export default function ArrivalEntry() {
 
     setIsDeletingSheet(true);
     const toDelId = targetSheet.id;
-    const toDelName = targetSheet.name;
-    const cleanName = (toDelName || '').trim().toLowerCase();
-    const slugId = `sheet-${cleanName.replace(/[^a-z0-9]/g, '-')}`;
-
+    let committed = false;
     try {
-      // 1. Persist sheet tombstones immediately so it is never re-loaded or resurrected
-      addDeletedSheetIds([toDelId, toDelName, cleanName, slugId]);
-
-      // 2. Revert any placed order arrivals and tombstone all rows belonging to this sheet
-      const arrivalIdsToTombstone: string[] = [];
-      (targetSheet.data || []).forEach(row => {
-        if (!row) return;
-        const rId = row.id ? String(row.id).trim() : '';
-        const rBill = row.billNo ? String(row.billNo).trim() : '';
-        const rPo = String(row.purchaseOrderNo || row.mainPoNo || '').trim();
-        const rParty = String(row.partyName || row.buyer || '').trim();
-        const rSub = String(row.subOrderId || '').trim();
-
-        if (rId && !rId.startsWith('row-empty-')) arrivalIdsToTombstone.push(rId);
-        if (rBill) arrivalIdsToTombstone.push(rBill);
-        if (rPo) arrivalIdsToTombstone.push(rPo);
-        if (rSub) arrivalIdsToTombstone.push(rSub);
-        if (rPo && rBill) arrivalIdsToTombstone.push(`${rPo}_${rBill}`);
-        if (rPo && rParty) arrivalIdsToTombstone.push(`${rPo}_${rParty}`);
-        if (rPo && rSub) arrivalIdsToTombstone.push(`${rPo}_${rSub}`);
-        if (rBill && rSub) arrivalIdsToTombstone.push(`${rBill}_${rSub}`);
-
-        if (rPo || rBill || rSub) {
-          revertArrivalInPlacedOrders({
-            poNo: rPo,
-            billNo: rBill,
-            subOrderId: rSub,
-            partyName: rParty
-          }).catch(() => {});
-        }
-      });
-
-      if (arrivalIdsToTombstone.length > 0) {
-        addDeletedArrivalIds(arrivalIdsToTombstone);
-      }
-
-      // 3. Collect all document IDs from local sheet data
-      const docIdsToDelete = new Set<string>();
-      (targetSheet.data || []).forEach(row => {
-        if (row && row.id && !String(row.id).startsWith('row-empty-')) {
-          docIdsToDelete.add(String(row.id));
-        }
-        if (row && row.billNo) {
-          const cleanBill = String(row.billNo).trim().replace(/[^a-zA-Z0-9_-]/g, '');
-          if (cleanBill) {
-            docIdsToDelete.add(`row-${toDelId}-${cleanBill}`);
-          }
-        }
-      });
-
-      // 4. Query Firestore arrival_entries for all docs matching this sheetId, sheetName, or Month date
-      try {
-        const qBySheetId = query(collection(db, 'arrival_entries'), where('sheetId', '==', toDelId));
-        const snap1 = await getDocs(qBySheetId);
-        snap1.forEach(d => docIdsToDelete.add(d.id));
-
-        if (toDelName) {
-          const qBySheetName = query(collection(db, 'arrival_entries'), where('sheetName', '==', toDelName));
-          const snap2 = await getDocs(qBySheetName);
-          snap2.forEach(d => docIdsToDelete.add(d.id));
-        }
-
-        // Also check all documents in arrival_entries whose date matches toDelName (Month + Year)
-        const allArrivalsSnap = await getDocs(collection(db, 'arrival_entries'));
-        allArrivalsSnap.forEach(d => {
-          const dData = d.data();
-          if (dData) {
-            const matchesSheetId = dData.sheetId === toDelId || dData.sheetId === slugId;
-            const matchesSheetName = dData.sheetName && dData.sheetName.trim().toLowerCase() === cleanName;
-            const matchesDateMonth = dData.date && getMonthYearFromDate(dData.date)?.toLowerCase() === cleanName;
-            if (matchesSheetId || matchesSheetName || matchesDateMonth) {
-              docIdsToDelete.add(d.id);
-            }
-          }
-        });
-      } catch (e) {
-        console.warn('Notice querying Firestore for sheet deletion:', e);
-      }
-
-      // 5. Batch delete all identified documents in Firestore (max 400 per batch)
-      if (docIdsToDelete.size > 0) {
-        const docIdArray = Array.from(docIdsToDelete);
-        const BATCH_SIZE = 400;
-        for (let i = 0; i < docIdArray.length; i += BATCH_SIZE) {
-          const chunk = docIdArray.slice(i, i + BATCH_SIZE);
-          const batch = writeBatch(db);
-          chunk.forEach(id => {
-            batch.delete(doc(db, 'arrival_entries', id));
-          });
-          await batch.commit();
-        }
-      }
-
-      // 6. Delete all matching documents in arrival_sheets collection in Cloud Firestore
-      try {
-        await deleteCollectionDoc('arrival_sheets', toDelId).catch(() => {});
-        if (slugId !== toDelId) {
-          await deleteCollectionDoc('arrival_sheets', slugId).catch(() => {});
-        }
-        const cloudSheets = await getCollectionDocs('arrival_sheets', true).catch(() => []);
-        const matchingSheets = cloudSheets.filter((cs: any) => {
-          if (!cs) return false;
-          const csId = String(cs.id || '').trim().toLowerCase();
-          const csName = String(cs.name || '').trim().toLowerCase();
-          return csId === toDelId.toLowerCase() || csId === slugId || csName === cleanName;
-        });
-        for (const cs of matchingSheets) {
-          if (cs.id) {
-            await deleteCollectionDoc('arrival_sheets', cs.id).catch(() => {});
-          }
-        }
-      } catch (sheetErr) {
-        console.warn('Error purging sheet doc from Firestore:', sheetErr);
-      }
-
+      if (saveStatus !== 'saved' || dirtyRowIds.current.size) throw new Error('Unsaved changes');
+      const rows = targetSheet.data.filter(isMeaningfulRow).map(row =>
+        uniqueArrival(sheets,{...row,sheetId:toDelId}));
+      const changes = await commitArrivals(db,rows,{kind:'delete',sheetId:toDelId});
+      committed = true;
+      cacheCommitted(changes,toDelId);
       invalidateCollectionCache('arrival_entries');
+      invalidateCollectionCache('placed_orders');
       invalidateCollectionCache('arrival_sheets');
-
-      // 7. Invalidate cache ref so this sheet is not loaded again
       loadedSheetIdsRef.current.delete(toDelId);
-      loadedSheetIdsRef.current.delete(slugId);
-
-      // 8. Update local sheets state and localStorage across all storage keys
-      const remainingSheets = sheets.filter(s => {
-        if (!s) return false;
-        const sId = String(s.id || '').trim().toLowerCase();
-        const sName = String(s.name || '').trim().toLowerCase();
-        return sId !== toDelId.toLowerCase() && sId !== slugId && sName !== cleanName;
-      });
-
-      setSheets(remainingSheets);
-      localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(remainingSheets));
-      localStorage.setItem('arrival_sheets', JSON.stringify(remainingSheets));
-
-      try {
-        const cachedRaw = localStorage.getItem('firestore_cache_arrival_sheets');
-        if (cachedRaw) {
-          const cachedParsed = JSON.parse(cachedRaw);
-          if (Array.isArray(cachedParsed)) {
-            const filteredCached = cachedParsed.filter((cs: any) => {
-              if (!cs) return false;
-              const csId = String(cs.id || '').trim().toLowerCase();
-              const csName = String(cs.name || '').trim().toLowerCase();
-              return csId !== toDelId.toLowerCase() && csId !== slugId && csName !== cleanName;
-            });
-            localStorage.setItem('firestore_cache_arrival_sheets', JSON.stringify(filteredCached));
-          }
-        }
-      } catch (e) {}
-
-      // 9. Switch active sheet if current sheet was deleted
-      if (currentSheetId === toDelId || currentSheetId === slugId) {
+      const remainingSheets = sheets.filter(s => s.id !== toDelId);
+      setSheets(prev => prev.filter(s => s.id !== toDelId));
+      if (currentSheetId === toDelId) {
         const nextActive = remainingSheets[0];
         const nextId = nextActive ? nextActive.id : 'sheet-1';
         setCurrentSheetId(nextId);
@@ -3444,7 +3173,7 @@ export default function ArrivalEntry() {
 
     } catch (err) {
       console.error('Error deleting sheet and its data:', err);
-      alert('Encountered an error while deleting sheet data from database.');
+      alert(committed ? 'Deleted online. Refresh the local copy.' : 'Sheet deletion unconfirmed. Save changes and refresh before retrying.');
     } finally {
       setIsDeletingSheet(false);
       setSheetToDelete(null);
@@ -4002,7 +3731,7 @@ export default function ArrivalEntry() {
                 style={{ height: `${ROW_HEIGHT}px` }}
                 onContextMenu={(e) => {
                   e.preventDefault();
-                  setRowContextMenu({ x: e.clientX, y: e.clientY, rowIndex: rIdx });
+                  setRowContextMenu({ x: e.clientX, y: e.clientY, rowIndex: rIdx, rowId: row.id });
                 }}
                 className={cn(
                   "flex border-b border-outline-variant/20 hover:bg-surface-container-low/40 transition-colors",
@@ -4017,7 +3746,7 @@ export default function ArrivalEntry() {
                   }}
                   onContextMenu={(e) => {
                     e.preventDefault();
-                    setRowContextMenu({ x: e.clientX, y: e.clientY, rowIndex: rIdx });
+                    setRowContextMenu({ x: e.clientX, y: e.clientY, rowIndex: rIdx, rowId: row.id });
                   }}
                   className={cn(
                     "w-12 h-full border-r border-outline-variant/60 text-[10px] font-mono font-black flex items-center justify-center sticky left-0 z-20 cursor-pointer select-none group/row",
@@ -5627,9 +5356,9 @@ export default function ArrivalEntry() {
           <button
             type="button"
             onClick={() => {
-              const idx = rowContextMenu.rowIndex;
+              const idx = filteredData.findIndex(row => row.id === rowContextMenu.rowId);
               setRowContextMenu(null);
-              handleDeleteSingleRow(idx);
+              if (idx >= 0) handleDeleteSingleRow(idx);
             }}
             className="w-full px-3 py-2 text-left rounded-xl hover:bg-rose-500/10 text-rose-600 flex items-center gap-2.5 transition-colors cursor-pointer group"
           >
