@@ -20,7 +20,9 @@ View your app in AI Studio: https://ai.studio/apps/111140c2-6bfc-41c5-8847-44e1c
 
 ## Local development baseline
 
-Start from `release/tejas-production-readiness`. For Firebase integration tests, install Node.js 24, Java 21, and the locked dependencies with `npm ci`, then run:
+Develop on `preview/main-release-about`. Keep `release/tejas-production-readiness` as the previous baseline. Both branches disable automatic Vercel Git deployments. For a new workstation, clone with `git clone --branch preview/main-release-about https://github.com/MAXSTEEL003/tejascanvassingone.git`. Check `git status -sb` before updating with `git pull --ff-only`.
+
+For Firebase integration tests, install Node.js 24, Java 21, and the locked dependencies with `npm ci`, then run:
 
 ```bash
 bash scripts/test-firebase-local.sh
