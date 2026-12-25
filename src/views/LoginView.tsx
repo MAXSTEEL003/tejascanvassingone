@@ -554,6 +554,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
   };
 
   const localAuth = Boolean(auth.emulatorConfig);
+  const isolatedPreview = import.meta.env.FORCE_PREVIEW_ISOLATION === 'true';
   // Dedicated Google Sign-In for Admin
   const handleAdminGoogleSignIn = async () => {
     setLoading(true);
@@ -562,8 +563,10 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
     try {
       const googleProvider = new GoogleAuthProvider();
-      googleProvider.addScope('https://www.googleapis.com/auth/gmail.send');
-      googleProvider.addScope('https://www.googleapis.com/auth/gmail.readonly');
+      if (!isolatedPreview) {
+        googleProvider.addScope('https://www.googleapis.com/auth/gmail.send');
+        googleProvider.addScope('https://www.googleapis.com/auth/gmail.readonly');
+      }
       googleProvider.setCustomParameters({ prompt: 'select_account' });
       const result = await signInWithPopup(auth, googleProvider);
       const user = result.user;
@@ -597,7 +600,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
       try {
         const credential = GoogleAuthProvider.credentialFromResult(result);
-        if (credential?.accessToken) {
+        if (!isolatedPreview && credential?.accessToken) {
           localStorage.setItem('google_access_token', credential.accessToken);
           sessionStorage.setItem('google_access_token', credential.accessToken);
         }
@@ -1249,6 +1252,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                 <p className="text-xs text-sand/80 mt-0.5">
                   {localAuth
                     ? 'This preview uses Firebase Auth Emulator. Real Google accounts cannot sign in here. Use your test admin username and password.'
+                    : isolatedPreview ? 'Staging preview · Sign in with an authorized Google account. Notifications are disabled.'
                     : 'Sign in with authorized administrator credentials or Google Workspace.'}
                 </p>
               </div>
