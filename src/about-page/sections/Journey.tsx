@@ -11,7 +11,7 @@ import {
   FinalScene3D as FinalScene,
 } from "../components/Lazy3D"
 import { VARIETIES, MAX_MM } from "../data"
-import { scrollToY, onSmoothScroll, getLenis } from "../lib/smooth"
+import { scrollToY } from "../lib/smooth"
 
 import harvestSunsetImg from "../assets/rice-harvest-sunset.webp"
 
@@ -40,7 +40,6 @@ const RM =
   window.matchMedia("(prefers-reduced-motion: reduce)").matches
 const M = RM ? 0 : 1 // motion multiplier for zoom / parallax
 
-const TOTAL_VH = 1600
 const CHAPTERS = [
   { name: "Farm & Harvest", at: 0.0 },
   { name: "Grain", at: 0.52 },
@@ -48,53 +47,24 @@ const CHAPTERS = [
   { name: "Product", at: 0.92 },
 ]
 
-/* ---------- smoothed scroll progress ---------- */
+/* ---------- native scroll progress ---------- */
 function useStageProgress(ref: RefObject<HTMLElement | null>) {
   const [state, setState] = useState({ p: 0, past: false })
   useEffect(() => {
-    let target = 0
-    let pastTarget = false
-    let cur = 0
-    let raf = 0
-    const loop = () => {
-      raf = 0
-      cur += (target - cur) * (RM ? 1 : 0.14)
-      if (Math.abs(target - cur) < 0.00008) cur = target
-      setState((prev) =>
-        Math.abs(prev.p - cur) < 0.0001 && prev.past === pastTarget
-          ? prev
-          : { p: cur, past: pastTarget },
-      )
-      if (cur !== target) raf = requestAnimationFrame(loop)
-    }
     const read = () => {
       const el = ref.current
       if (!el) return
-      const r = el.getBoundingClientRect()
-      target = clamp(-r.top / Math.max(1, r.height - window.innerHeight))
-      pastTarget = r.bottom < window.innerHeight * 0.5
-      // If jumping (e.g. from nav directly to Collection), snap progress immediately without animating intermediate frames
-      if (Math.abs(target - cur) > 0.25 || pastTarget) {
-        cur = target
-        setState({ p: cur, past: pastTarget })
-        if (raf) {
-          cancelAnimationFrame(raf)
-          raf = 0
-        }
-        return
-      }
-      if (!raf) raf = requestAnimationFrame(loop)
+      const rect = el.getBoundingClientRect()
+      const p = clamp(-rect.top / Math.max(1, rect.height - window.innerHeight))
+      const past = rect.bottom <= 0
+      setState(prev => prev.p === p && prev.past === past ? prev : { p, past })
     }
     read()
-    cur = target
-    const unsubLenis = onSmoothScroll(() => read())
     window.addEventListener("scroll", read, { passive: true })
     window.addEventListener("resize", read)
     return () => {
-      unsubLenis()
       window.removeEventListener("scroll", read)
       window.removeEventListener("resize", read)
-      cancelAnimationFrame(raf)
     }
   }, [ref])
   return state
@@ -699,11 +669,9 @@ const STAGES = [
 function Processing({
   p,
   sel,
-  containerRef,
 }: {
   p: number
   sel: number
-  containerRef?: RefObject<HTMLElement | null>
 }) {
   const v = VARIETIES[sel]
   const o = s(p, 0.66, 0.69) * (1 - s(p, 0.875, 0.915))
@@ -713,268 +681,9 @@ function Processing({
   const idx = Math.min(3, Math.floor(q * 4))
   const polished = idx >= 1
 
-  const videoRef = useRef<HTMLVideoElement>(null)
-  const [videoLoaded, setVideoLoaded] = useState(false)
-  const [videoError, setVideoError] = useState(false)
-  const isSeekingRef = useRef(false)
-  const pendingTimeRef = useRef<number | null>(null)
-
-  // Playback state & autostart tracker
-  const [isPlaying, setIsPlaying] = useState(false)
-  const hasAutoStartedRef = useRef(false)
-
-  // User explicitly paused with the button vs temporarily paused by manual scrolling
-  const [explicitlyPaused, setExplicitlyPaused] = useState(false)
-  const idleTimerRef = useRef<number | null>(null)
-
-  // Mark video ready on metadata/data load
-  const handleLoadedMetadata = () => {
-    const video = videoRef.current
-    if (video) {
-      setVideoLoaded(true)
-      setVideoError(false)
-      if (video.duration && Number.isFinite(video.duration) && !isPlaying) {
-        try { video.pause() } catch {}
-      }
-    }
-  }
-
-  // Handle cached or already-ready video element
-  useEffect(() => {
-    const video = videoRef.current
-    if (video) {
-      video.muted = true
-      video.defaultMuted = true
-      if (video.readyState >= 1 || (video.duration && Number.isFinite(video.duration))) {
-        setVideoLoaded(true)
-        setVideoError(false)
-      }
-    }
-  }, [isPlaying])
-
-  // Toggle Auto Play / Pause with replay support
-  const togglePlay = () => {
-    const video = videoRef.current
-    if (!video) return
-
-    if (isPlaying) {
-      setExplicitlyPaused(true)
-      video.pause()
-      setIsPlaying(false)
-    } else {
-      setExplicitlyPaused(false)
-      const topEl = containerRef?.current || document.getElementById("top")
-
-      // If at or near the end of the process scene, rewind to Stage 01
-      if (q >= 0.98) {
-        video.currentTime = 0
-        if (topEl) {
-          const startScrollY = topEl.offsetTop + 0.73 * (topEl.offsetHeight - window.innerHeight)
-          const lenis = getLenis()
-          if (lenis) {
-            lenis.scrollTo(startScrollY, { immediate: true })
-          } else {
-            window.scrollTo(0, startScrollY)
-          }
-        }
-      }
-
-      video
-        .play()
-        .then(() => {
-          setIsPlaying(true)
-        })
-        .catch((err) => {
-          console.debug("Autoplay prevented:", err)
-        })
-    }
-  }
-
-  // Auto-start playback on entering Scene 3
-  useEffect(() => {
-    if (
-      p >= 0.70 &&
-      p <= 0.88 &&
-      !hasAutoStartedRef.current &&
-      !explicitlyPaused &&
-      !isPlaying
-    ) {
-      const video = videoRef.current
-      if (video) {
-        hasAutoStartedRef.current = true
-        video.muted = true
-        video.defaultMuted = true
-        video
-          .play()
-          .then(() => {
-            setIsPlaying(true)
-            setVideoLoaded(true)
-          })
-          .catch((err) => {
-            console.debug("Autoplay prevented:", err)
-          })
-      }
-    }
-
-    // Reset auto-start flag when scrolled away from Scene 3
-    if (p < 0.65 || p > 0.92) {
-      hasAutoStartedRef.current = false
-      setExplicitlyPaused(false)
-    }
-  }, [p, videoLoaded, videoError, isPlaying, explicitlyPaused])
-
-  // Let the user scroll freely when interacting; automatically resume autoplay when idle
-  useEffect(() => {
-    const handleScrollGesture = () => {
-      // User is actively trying to scroll -> let them scroll freely
-      if (isPlaying) {
-        const video = videoRef.current
-        if (video) video.pause()
-        setIsPlaying(false)
-      }
-
-      if (idleTimerRef.current !== null) {
-        window.clearTimeout(idleTimerRef.current)
-        idleTimerRef.current = null
-      }
-
-      // If user did not explicitly tap the Pause button, resume autoplay when scroll stops
-      if (!explicitlyPaused && p >= 0.725 && p < 0.855) {
-        idleTimerRef.current = window.setTimeout(() => {
-          if (!explicitlyPaused && p >= 0.725 && p < 0.855) {
-            const video = videoRef.current
-            if (video && videoLoaded && !videoError) {
-              video
-                .play()
-                .then(() => setIsPlaying(true))
-                .catch(() => {})
-            }
-          }
-        }, 1300)
-      }
-    }
-
-    window.addEventListener("wheel", handleScrollGesture, { passive: true })
-    window.addEventListener("touchstart", handleScrollGesture, { passive: true })
-    window.addEventListener("touchmove", handleScrollGesture, { passive: true })
-
-    return () => {
-      window.removeEventListener("wheel", handleScrollGesture)
-      window.removeEventListener("touchstart", handleScrollGesture)
-      window.removeEventListener("touchmove", handleScrollGesture)
-      if (idleTimerRef.current !== null) {
-        window.clearTimeout(idleTimerRef.current)
-      }
-    }
-  }, [isPlaying, explicitlyPaused, p, videoLoaded, videoError])
-
-  // Synchronize page scroll to video playback when Auto Play is active
-  useEffect(() => {
-    if (!isPlaying) return
-
-    let rafId = 0
-    const video = videoRef.current
-    const topEl = containerRef?.current || document.getElementById("top")
-
-    const syncLoop = () => {
-      if (!video || !topEl || video.paused || video.ended) {
-        if (video?.ended) {
-          setIsPlaying(false)
-        }
-        return
-      }
-
-      if (Number.isFinite(video.duration) && video.duration > 0) {
-        const prog = clamp(video.currentTime / video.duration, 0, 1)
-
-        // Stop auto-scroll when reaching the end of the 4th stage of Process
-        if (prog >= 0.995 || q >= 0.998) {
-          video.pause()
-          setIsPlaying(false)
-          return
-        }
-
-        // Map progress to Scene 3's range: p in [0.73, 0.86]
-        const targetP = 0.73 + prog * (0.86 - 0.73)
-        const targetScrollY = topEl.offsetTop + targetP * (topEl.offsetHeight - window.innerHeight)
-
-        const lenis = getLenis()
-        if (lenis) {
-          lenis.scrollTo(targetScrollY, { immediate: true })
-        } else {
-          window.scrollTo(0, targetScrollY)
-        }
-      }
-
-      rafId = requestAnimationFrame(syncLoop)
-    }
-
-    rafId = requestAnimationFrame(syncLoop)
-
-    return () => {
-      if (rafId) cancelAnimationFrame(rafId)
-    }
-  }, [isPlaying, containerRef, q])
-
-  // Listen to seeked event to drain queued target timestamps without choking video decoder
-  useEffect(() => {
-    const video = videoRef.current
-    if (!video) return
-
-    const onSeeked = () => {
-      isSeekingRef.current = false
-      if (pendingTimeRef.current !== null) {
-        const next = pendingTimeRef.current
-        pendingTimeRef.current = null
-        if (Math.abs(video.currentTime - next) >= 0.035) {
-          isSeekingRef.current = true
-          if ("fastSeek" in video && typeof (video as unknown as { fastSeek: (t: number) => void }).fastSeek === "function") {
-            try {
-              (video as unknown as { fastSeek: (t: number) => void }).fastSeek(next)
-            } catch {
-              video.currentTime = next
-            }
-          } else {
-            video.currentTime = next
-          }
-        }
-      }
-    }
-
-    video.addEventListener("seeked", onSeeked)
-    return () => video.removeEventListener("seeked", onSeeked)
-  }, [videoLoaded])
-
-  // Scrub video frames linked directly to normalized scroll progress q (0.0 -> 1.0) when manual
-  useEffect(() => {
-    if (isPlaying) return
-    const video = videoRef.current
-    if (!video || !videoLoaded || videoError || o <= 0) return
-    if (!Number.isFinite(video.duration) || video.duration <= 0) return
-
-    const targetTime = clamp(q * video.duration, 0, Math.max(0, video.duration - 0.05))
-
-    if (Math.abs(video.currentTime - targetTime) < 0.035) return
-
-    if (isSeekingRef.current || video.seeking) {
-      pendingTimeRef.current = targetTime
-    } else {
-      isSeekingRef.current = true
-      if ("fastSeek" in video && typeof (video as unknown as { fastSeek: (t: number) => void }).fastSeek === "function") {
-        try {
-          (video as unknown as { fastSeek: (t: number) => void }).fastSeek(targetTime)
-        } catch {
-          video.currentTime = targetTime
-        }
-      } else {
-        video.currentTime = targetTime
-      }
-    }
-  }, [q, videoLoaded, videoError, o, isPlaying])
-
   return (
     <div className="absolute inset-0 bg-earth text-rice" style={layer(o)}>
-      {/* Fallback image sequence (displays when processing.mp4 is not present or loading) */}
+      {/* Scroll-driven processing sequence */}
       {STAGES.map((st, i) => {
         const x =
           i === 0
@@ -990,9 +699,9 @@ function Processing({
             src={st.img}
             alt={st.t}
             decoding="async"
-            className="absolute inset-0 h-full w-full object-cover will-change-transform transition-opacity duration-700"
+            className="absolute inset-0 h-full w-full object-cover will-change-transform"
             style={{
-              opacity: (videoLoaded && !videoError ? 0 : op) * 0.62,
+              opacity: op * 0.62,
               objectPosition: st.pos,
               transform: `scale(${1.08 + local * 0.08 * M}) translate3d(${(0.5 - local) * 3 * M}%, 0, 0)`,
               filter:
@@ -1005,37 +714,6 @@ function Processing({
           />
         )
       })}
-
-      {/* Scrub-synced Video layer */}
-      {!videoError && (
-        <video
-          ref={videoRef}
-          src="/processing.mp4"
-          poster={IMG.sack}
-          muted
-          playsInline
-          preload="auto"
-          onLoadedMetadata={handleLoadedMetadata}
-          onLoadedData={handleLoadedMetadata}
-          onCanPlay={handleLoadedMetadata}
-          onCanPlayThrough={handleLoadedMetadata}
-          onPlay={() => {
-            setVideoLoaded(true)
-            setIsPlaying(true)
-          }}
-          onTimeUpdate={() => {
-            if (!videoLoaded) setVideoLoaded(true)
-          }}
-          onError={() => setVideoError(true)}
-          className="absolute inset-0 h-full w-full object-cover transition-opacity duration-700 will-change-transform"
-          style={{
-            opacity: videoLoaded ? 0.75 : 0.4,
-            filter: "brightness(.9) contrast(1.05)",
-          }}
-        >
-          <source src="/processing.mp4" type="video/mp4" />
-        </video>
-      )}
 
       <div className="absolute inset-0 bg-gradient-to-b from-earth/85 via-earth/25 to-earth/95" />
 
@@ -1075,28 +753,6 @@ function Processing({
           <div className="flex items-center justify-between gap-3">
             <Label light>Scene 03 · The Processing</Label>
 
-            {/* Small Auto Play / Pause Button - permanently visible and anchored */}
-            <button
-              type="button"
-              onClick={togglePlay}
-              className="z-30 flex h-8 w-8 sm:h-9 sm:w-9 shrink-0 items-center justify-center rounded-full border border-gold/45 bg-ink/90 text-gold shadow-lg backdrop-blur-md transition-all duration-300 hover:border-gold hover:bg-gold/20 hover:scale-105 active:scale-90"
-              aria-label={isPlaying ? "Pause auto play" : q >= 0.98 ? "Replay process" : "Auto play"}
-              title={isPlaying ? "Pause auto play" : q >= 0.98 ? "Replay process" : "Auto play"}
-            >
-              {isPlaying ? (
-                <svg className="h-3 w-3 fill-current sm:h-3.5 sm:w-3.5" viewBox="0 0 24 24">
-                  <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" />
-                </svg>
-              ) : q >= 0.98 ? (
-                <svg className="h-3 w-3 fill-current sm:h-3.5 sm:w-3.5" viewBox="0 0 24 24">
-                  <path d="M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z" />
-                </svg>
-              ) : (
-                <svg className="h-3 w-3 translate-x-0.5 fill-current sm:h-3.5 sm:w-3.5" viewBox="0 0 24 24">
-                  <path d="M8 5v14l11-7z" />
-                </svg>
-              )}
-            </button>
           </div>
           <h2 className="mt-1.5 sm:mt-2 max-w-xl text-[clamp(1.5rem,4.5vw,3.6rem)] font-light leading-tight tracking-tight">
             Clean, calm, <span className="font-serif italic">exacting.</span>
@@ -1300,20 +956,11 @@ function Final({ p, sel }: { p: number; sel: number }) {
 }
 
 /* ---------- chrome ---------- */
-const SECTION_LINKS = [
-  { name: "Collection", href: "#collection" },
-  { name: "Heritage", href: "#heritage" },
-  { name: "Voices", href: "#voices" },
-  { name: "Quote", href: "#quote" },
-]
-
 function Chrome({
   p,
-  past,
   go,
 }: {
   p: number
-  past: boolean
   go: (at: number) => void
 }) {
   const active = p < 0.45 ? 0 : p < 0.7 ? 1 : p < 0.9 ? 2 : 3
@@ -1323,7 +970,6 @@ function Chrome({
       <nav
         aria-label="Chapters"
         className="fixed right-3 sm:right-4 top-1/2 z-30 hidden sm:flex -translate-y-1/2 flex-col items-end gap-2 sm:gap-3 text-white mix-blend-difference transition-opacity duration-700 md:right-8"
-        style={{ opacity: past ? 0 : 1, pointerEvents: past ? "none" : "auto" }}
       >
         {CHAPTERS.map((c, i) => (
           <button
@@ -1380,18 +1026,6 @@ export default function ScrollStory({
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const { p, past } = useStageProgress(ref)
-  const [totalVh, setTotalVh] = useState(() =>
-    typeof window !== "undefined" && window.innerWidth < 768 ? 960 : 1600,
-  )
-
-  useEffect(() => {
-    const handleResize = () => {
-      setTotalVh(window.innerWidth < 768 ? 960 : 1600)
-    }
-    window.addEventListener("resize", handleResize)
-    return () => window.removeEventListener("resize", handleResize)
-  }, [])
-
   const go = (at: number) => {
     const el = ref.current
     if (!el) return
@@ -1403,18 +1037,17 @@ export default function ScrollStory({
     <>
       <div
         ref={ref}
-        style={{ height: `${totalVh}vh` }}
-        className="relative"
+        className="relative h-[650svh] md:h-[850svh] motion-reduce:h-[500svh]"
         id="top"
       >
         <div className="sticky top-0 h-dvh overflow-hidden">
           <FarmHarvest p={p} />
-          <Explore p={p} sel={sel} setSel={setSel} />
-          <Processing p={p} sel={sel} containerRef={ref} />
-          <Final p={p} sel={sel} />
+          {p > 0.25 && p < 0.75 && <Explore p={p} sel={sel} setSel={setSel} />}
+          {p > 0.54 && p < 0.95 && <Processing p={p} sel={sel} />}
+          {p > 0.81 && !past && <Final p={p} sel={sel} />}
         </div>
       </div>
-      <Chrome p={p} past={past} go={go} />
+      {p > 0 && p < 1 && <Chrome p={p} go={go} />}
     </>
   )
 }

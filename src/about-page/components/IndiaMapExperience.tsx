@@ -34,7 +34,7 @@ export default function IndiaMapExperience({
   selectedRegion = "All",
 }: Props) {
   const hasWebGL = useMemo(() => isWebGLAvailable(), [])
-  const [mode, setMode] = useState<MapMode>(hasWebGL ? "3d" : "vector-dark")
+  const [mode, setMode] = useState<MapMode>("vector-dark")
   const [isMobile, setIsMobile] = useState(() => {
     if (typeof window !== "undefined") {
       return window.innerWidth < 768

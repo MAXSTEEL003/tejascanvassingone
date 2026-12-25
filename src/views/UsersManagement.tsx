@@ -2106,9 +2106,9 @@ export default function UsersManagement() {
                               autoComplete="new-password"
                               placeholder="Leave blank to keep the current password"
                               value={
-                                (selectedUser.password && !isLegacyReservedCredential(selectedUser.password)) 
+                                (selectedUser.password && !isLegacyReservedCredential(selectedUser.password))
                                   ? selectedUser.password 
-                                  : (selectedUser.assignedPassword && !isLegacyReservedCredential(selectedUser.assignedPassword) 
+                                  : (selectedUser.assignedPassword && !isLegacyReservedCredential(selectedUser.assignedPassword)
                                       ? selectedUser.assignedPassword 
                                       : '')
                               }
@@ -2831,7 +2831,7 @@ export default function UsersManagement() {
                         <input 
                           type="text" 
                           autoComplete="new-password"
-                          placeholder="Enter explicit employee login password" 
+                          placeholder="Enter explicit employee login password"
                           value={newUser.password}
                           onChange={(e) => setNewUser({...newUser, password: e.target.value})}
                           className="w-full bg-surface-container-low border border-outline-variant/30 rounded-xl pl-12 pr-4 py-3 text-xs font-bold font-mono outline-none"

@@ -1,3 +1,5 @@
+import { useLocation } from 'react-router-dom';
+import { useMerchantCatalog } from '../lib/merchantCatalog';
 import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 
 export interface CartItem {
@@ -17,6 +19,7 @@ export interface CartItem {
 }
 
 interface CartContextType {
+  catalog: ReturnType<typeof useMerchantCatalog>;
   items: CartItem[];
   total: number;
   addItem: (item: CartItem, openCart?: boolean) => void;
@@ -32,23 +35,39 @@ interface CartContextType {
 const CartContext = createContext<CartContextType | undefined>(undefined);
 
 export function CartProvider({ children }: { children: ReactNode }) {
-  const [items, setItems] = useState<CartItem[]>(() => {
+  const [savedItems, setItems] = useState<CartItem[]>(() => {
     try {
       const saved = localStorage.getItem('store_cart');
-      return saved ? JSON.parse(saved) : [];
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed.filter(item => item?.id) : [];
     } catch {
       return [];
     }
   });
+  const { pathname } = useLocation();
+  const preview = /^\/inventory\/store-preview\/?$/i.test(pathname);
+  const catalog = useMerchantCatalog(preview || /^\/(store|shop)\/?$/i.test(pathname) || savedItems.length > 0);
+  const items = React.useMemo(() => {
+    if (preview) return [];
+    const active = new Map(catalog.products.filter(p => p.status === 'Active').map(p => [p.id, p]));
+    return savedItems.flatMap(item => {
+      const product = active.get(item.id);
+      return product ? [{ ...item, name: product.name, price: product.price, image: product.image, supplier: product.supplier }] : [];
+    });
+  }, [savedItems, catalog.products, preview]);
+  useEffect(() => {
+    if (!preview && catalog.status === 'ready' && items.length !== savedItems.length) setItems(items);
+  }, [catalog.status, items, savedItems, preview]);
   const [isOpen, setIsOpen] = useState(false);
 
   useEffect(() => {
+    if (preview) return;
     try {
-      localStorage.setItem('store_cart', JSON.stringify(items));
+      localStorage.setItem('store_cart', JSON.stringify(savedItems));
     } catch (e) {
       console.warn('Unable to write cart to localStorage:', e);
     }
-  }, [items]);
+  }, [savedItems, preview]);
 
   const total = items.reduce((acc, item) => acc + item.price * item.qty, 0);
 
@@ -104,7 +123,8 @@ export function CartProvider({ children }: { children: ReactNode }) {
 
   return (
     <CartContext.Provider value={{ 
-      items, 
+      catalog,
+      items,
       total, 
       addItem, 
       removeItem, 

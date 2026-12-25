@@ -3,6 +3,7 @@ import { useSyncExternalStore } from 'react';
 export type AppTheme = 'light' | 'dark';
 
 const THEME_CHANGED_EVENT = 'tejas-theme-changed';
+let restoreTransitionsFrame = 0;
 
 function readSavedTheme(): AppTheme {
   try {
@@ -21,8 +22,17 @@ function getThemeSnapshot(): AppTheme {
 function applyTheme(theme: AppTheme): void {
   if (typeof document === 'undefined') return;
 
-  document.documentElement.classList.toggle('dark', theme === 'dark');
-  document.documentElement.style.colorScheme = theme;
+  const root = document.documentElement;
+  if (getThemeSnapshot() !== theme) {
+    // Paint all theme colors together before restoring hover and layout transitions.
+    root.classList.add('theme-switching');
+    root.classList.toggle('dark', theme === 'dark');
+    cancelAnimationFrame(restoreTransitionsFrame);
+    restoreTransitionsFrame = requestAnimationFrame(() => {
+      restoreTransitionsFrame = requestAnimationFrame(() => root.classList.remove('theme-switching'));
+    });
+  }
+  root.style.colorScheme = theme;
   document.getElementById('app-theme-color')?.setAttribute(
     'content',
     theme === 'dark' ? '#0a0a0a' : '#fafaf9',
@@ -59,7 +69,7 @@ export function useTheme(): { isDark: boolean; toggleTheme: () => void } {
   const theme = useSyncExternalStore(subscribeToTheme, getThemeSnapshot, () => 'light');
 
   const toggleTheme = () => {
-    setAppTheme(theme === 'dark' ? 'light' : 'dark');
+    setAppTheme(getThemeSnapshot() === 'dark' ? 'light' : 'dark');
   };
 
   return { isDark: theme === 'dark', toggleTheme };

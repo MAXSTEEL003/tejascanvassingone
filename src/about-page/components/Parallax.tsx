@@ -1,6 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react"
 import { prefersReducedMotion } from "../lib/perf"
-import { onSmoothScroll } from "../lib/smooth"
 
 export default function Parallax({
   children,
@@ -25,17 +24,10 @@ export default function Parallax({
 
     update()
 
-    // Sync directly with Lenis smooth scroll tick
-    const unsubLenis = onSmoothScroll(() => {
-      update()
-    })
-
-    // Fallback native listeners for resize
     window.addEventListener("resize", update)
     window.addEventListener("scroll", update, { passive: true })
 
     return () => {
-      unsubLenis()
       window.removeEventListener("resize", update)
       window.removeEventListener("scroll", update)
     }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { initializeTestEnvironment, assertFails, assertSucceeds } from "@firebase/rules-unit-testing";
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, getDocs } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, getDocs, query, where } from "firebase/firestore";
 
 async function runEmulatorRulesTests() {
   console.log("=== TEJAS CANVASSING: LIVE FIRESTORE EMULATOR SECURITY RULES TESTS ===");
@@ -151,6 +151,38 @@ async function runEmulatorRulesTests() {
         role: "merchant",
       })
       .firestore();
+
+    await test("Merchant catalog requires explicit publication and keeps stock private", async () => {
+      const stock = doc(adminDb, 'product_inventory', 'TEST-CATALOG');
+      const listing = doc(adminDb, 'store_catalog', stock.id);
+      await assertSucceeds(setDoc(stock, { name: 'Test rice', status: 'Active', price: 100 }));
+      await assertSucceeds(getDoc(listing));
+      await assertSucceeds(getDoc(doc(staffDb, 'product_inventory', stock.id)));
+      for (const client of [unauthDb, buyerADb]) {
+        await assertFails(getDoc(doc(client, 'product_inventory', stock.id)));
+        await assertFails(getDocs(collection(client, 'product_inventory')));
+      }
+      const data = { id: stock.id, name: 'Test rice', status: 'Active', price: 150 };
+      for (const client of [unauthDb, buyerADb, staffDb]) {
+        await assertFails(setDoc(doc(client, 'store_catalog', stock.id), data));
+      }
+      await assertFails(setDoc(listing, { ...data, cost: 100 }));
+      await assertFails(setDoc(listing, { ...data, price: 0 }));
+      await assertFails(setDoc(doc(adminDb, 'store_catalog', 'MISSING'), { ...data, id: 'MISSING' }));
+      for (const status of ['Active', 'Restocking', 'Hidden']) {
+        await assertSucceeds(setDoc(listing, { ...data, status }));
+        for (const client of [unauthDb, buyerADb]) {
+          const rows = await assertSucceeds(getDocs(query(collection(client, 'store_catalog'),
+            where('status', 'in', ['Active', 'Restocking']))));
+          assert.equal(rows.docs.some(row => row.id === stock.id), status !== 'Hidden');
+          if (status === 'Hidden') await assertFails(getDoc(doc(client, 'store_catalog', stock.id)));
+          await assertFails(getDocs(collection(client, 'store_catalog')));
+        }
+      }
+      assert.equal((await getDoc(stock)).get('price'), 100);
+      await deleteDoc(listing);
+      await deleteDoc(stock);
+    });
 
     await test("1. Admin can read notification_jobs, notification_logs, and placed_order_edit_logs", async () => {
       await assertSucceeds(getDoc(doc(adminDb, "notification_jobs", "TC-EMU-100__email__supplier")));

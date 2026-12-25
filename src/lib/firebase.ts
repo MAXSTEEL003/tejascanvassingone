@@ -576,7 +576,7 @@ function getLocalBackup(collectionName: string): any[] | null {
 }
 
 export const PUBLIC_READ_COLLECTIONS = new Set([
-  'product_inventory',
+  'store_catalog',
   'store_config',
   'broadcast_notifications',
 ]);
@@ -885,11 +885,6 @@ async function fetchAndSyncFreshCollection(collectionName: string, fromServer = 
   return queryPromise;
 }
 
-// A server-confirmed result lets the catalog distinguish an outage from an empty inventory.
-export function getLiveCatalogProducts(): Promise<any[]> {
-  return fetchAndSyncFreshCollection('product_inventory', true);
-}
-
 // Helper: Get all documents from a collection with SWR (Stale-While-Revalidate) instant rendering & strict role boundary
 export async function getCollectionDocs(collectionName: string, forceFresh = false): Promise<any[]> {
   const callerRole = getCurrentCallerRole();
@@ -1010,7 +1005,23 @@ export async function setCollectionDoc(collectionName: string, docId: string, da
     }
     
     // Write ONLY canonical rawId (Do NOT write duplicate '#id' document!)
-    await setDoc(doc(db, collectionName, rawId), cleanData, { merge: true });
+    if (collectionName === 'product_inventory' && callerRole === 'admin') {
+      // Stock edits can suspend an existing listing, never publish or reprice one.
+      await runTransaction(db, async tx => {
+        const ref = doc(db, 'store_catalog', rawId);
+        const listing = await tx.get(ref);
+        tx.set(doc(db, collectionName, rawId), cleanData, { merge: true });
+        if (listing.exists()) {
+          const status = cleanData.status === 'Discontinued' ? 'Hidden'
+            : cleanData.status === 'Restocking' && listing.get('status') === 'Active'
+              ? 'Restocking' : listing.get('status');
+          tx.update(ref, { status, name: cleanData.name ?? listing.get('name'),
+            supplier: cleanData.supplier ?? listing.get('supplier') });
+        }
+      });
+    } else {
+      await setDoc(doc(db, collectionName, rawId), cleanData, { merge: true });
+    }
 
     // Clean up any legacy duplicate '#rawId' document in Firestore
     deleteDoc(doc(db, collectionName, `#${rawId}`)).catch(() => {});
@@ -1157,6 +1168,14 @@ export async function deleteCollectionDoc(collectionName: string, docId: string)
   const targets = Array.from(new Set([docId, rawId, hashedId].filter(Boolean)));
 
   try {
+    if (collectionName === 'product_inventory' && callerRole === 'admin') {
+      const batch = writeBatch(db);
+      targets.forEach(id => batch.delete(doc(db, collectionName, id)));
+      batch.delete(doc(db, 'store_catalog', rawId));
+      await batch.commit();
+      invalidateCollectionCache(collectionName);
+      return;
+    }
     const results = await Promise.allSettled(
       targets.map(id => deleteDoc(doc(db, collectionName, id)))
     );

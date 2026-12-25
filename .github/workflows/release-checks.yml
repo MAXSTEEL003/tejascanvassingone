@@ -2,9 +2,9 @@ name: Release checks
 
 on:
   push:
-    branches: [release/tejas-production-readiness]
+    branches: [release/tejas-production-readiness, preview/main-release-about]
   pull_request:
-    branches: [main, release/tejas-production-readiness]
+    branches: [main, release/tejas-production-readiness, preview/main-release-about]
 
 permissions:
   contents: read
@@ -31,6 +31,15 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - name: Verify Vercel deployment safeguards
+        run: |
+          node <<'NODE'
+          const assert = require('node:assert/strict');
+          const { git } = require('./vercel.json');
+          for (const branch of ['preview/main-release-about', 'release/tejas-production-readiness']) {
+            assert.equal(git?.deploymentEnabled?.[branch], false, 'Automatic deployment must be disabled for ' + branch);
+          }
+          NODE
       - run: npm ci
       - run: npm run lint
       - run: npm run build

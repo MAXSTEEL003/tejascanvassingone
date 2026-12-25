@@ -20,7 +20,7 @@ function GrainFallback() {
 }
 
 export function GrainViewer3D(props: GVProps) {
-  if (gpuTier() === "none") return <GrainFallback />
+  if (gpuTier() !== "high") return <GrainFallback />
   return (
     <Suspense fallback={<GrainFallback />}>
       <GV {...props} />
@@ -41,7 +41,7 @@ export function FinalScene3D(props: FSProps) {
       />
     </div>
   )
-  if (gpuTier() === "none") return still
+  if (gpuTier() !== "high") return still
   return (
     <Suspense fallback={still}>
       <FS {...props} />

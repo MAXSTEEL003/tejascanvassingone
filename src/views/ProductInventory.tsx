@@ -39,8 +39,9 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR } from '../lib/utils';
 import React, { useState, useEffect, useMemo } from 'react';
-import { getCollectionDocs, syncCollection, db, deleteCollectionDoc, setCollectionDoc } from '../lib/firebase';
-import { doc, deleteDoc } from 'firebase/firestore';
+import { getCollectionDocs, db, deleteCollectionDoc, setCollectionDoc } from '../lib/firebase';
+import { saveListing, useMerchantCatalog } from '../lib/merchantCatalog';
+import { doc, getDocFromServer } from 'firebase/firestore';
 import AdminBroadcastNoticeModal from '../components/AdminBroadcastNoticeModal';
 import PageFallback from '../components/PageFallback';
 
@@ -170,37 +171,46 @@ export default function ProductInventory() {
   const [publishSuccessMsg, setPublishSuccessMsg] = useState('');
   const [isPublishing, setIsPublishing] = useState(false);
 
-  // Save all admin merchant view settings to Cloud & Local Storage
-  const handlePublishMerchantControls = async () => {
+  const catalog = useMerchantCatalog(activeInventoryTab === 'merchant_control', true);
+  const [storeError, setStoreError] = useState('');
+  const listings = useMemo(() => new Map(catalog.products.map(p => [p.id, p])), [catalog.products]);
+  const visible = catalog.products.filter(p => p.status !== 'Hidden');
+  const featured = visible.filter(p => p.status === 'Active');
+
+  useEffect(() => {
+    if (activeInventoryTab !== 'merchant_control') return;
+    let current = true;
+    getDocFromServer(doc(db, 'store_config', 'main_config')).then(snapshot => {
+      if (!current || !snapshot.exists()) return;
+      setAdminHeroProductId(snapshot.get('heroProductId') || '');
+      const categories = snapshot.get('storeCategories');
+      if (Array.isArray(categories)) setAdminStoreCategories(categories);
+    }).catch(() => { if (current) setStoreError('Could not load store settings.'); });
+    return () => { current = false; };
+  }, [activeInventoryTab]);
+
+  const publishSettings = async (heroProductId: string) => {
     setIsPublishing(true);
     setPublishSuccessMsg('');
-
+    setStoreError('');
     try {
-      // 1. Local storage sync
-      localStorage.setItem('tejas_hero_product_id', adminHeroProductId);
+      const hero = listings.get(heroProductId)?.status === 'Active' ? heroProductId : '';
+      const saved = await setCollectionDoc('store_config', 'main_config', {
+        id: 'main_config', heroProductId: hero, storeCategories: adminStoreCategories, updatedAt: new Date().toISOString()
+      });
+      if (!saved) throw Error();
+      setAdminHeroProductId(hero);
+      localStorage.setItem('tejas_hero_product_id', hero);
       localStorage.setItem('tejas_store_categories', JSON.stringify(adminStoreCategories));
-
-      // 2. Cloud sync to Firestore
-      const storeConfigData = {
-        id: 'main_config',
-        heroProductId: adminHeroProductId,
-        storeCategories: adminStoreCategories,
-        updatedAt: new Date().toISOString()
-      };
-      await syncCollection('store_config', [storeConfigData]).catch(e => console.warn("Cloud store_config sync note:", e));
-
-      // 3. Dispatch global events
-      window.dispatchEvent(new Event('storage'));
-      window.dispatchEvent(new CustomEvent('store-config-updated'));
-
-      setPublishSuccessMsg('Merchant View Controls successfully published live!');
+      setPublishSuccessMsg('Store settings saved.');
       setTimeout(() => setPublishSuccessMsg(''), 4000);
-    } catch (err) {
-      console.error('Failed to publish merchant store settings:', err);
+    } catch {
+      setStoreError('Store settings could not be saved. Check your connection and retry.');
     } finally {
       setIsPublishing(false);
     }
   };
+  const handlePublishMerchantControls = () => publishSettings(adminHeroProductId);
 
   // ==========================================
   // MERCHANT STORE MERCHANDISING TERMINAL STATE
@@ -210,47 +220,40 @@ export default function ProductInventory() {
     price: '',
     category: 'Sona Masoori',
     image: PRESET_GRAIN_IMAGES[0]?.url || '',
-    status: 'Active',
+    status: 'Hidden',
     promoBadge: '',
     isBestSeller: false
   });
   const [merchantSaveSuccess, setMerchantSaveSuccess] = useState<string | null>(null);
   const [isSavingMerchantProd, setIsSavingMerchantProd] = useState<boolean>(false);
 
-  // Synchronize form when selected product changes or products catalog reloads
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const productOptions = useMemo(() => {
+    const term = catalogSearch.trim().toLowerCase();
+    return products.filter(p => p && [p.name, p.id, p.brand, p.supplier].some(v => String(v || '').toLowerCase().includes(term)));
+  }, [products, catalogSearch]);
+  const selectedStock = products.find(p => p?.id === selectedMerchantProdId);
+  const listing = listings.get(selectedMerchantProdId);
   useEffect(() => {
-    if (!products || products.length === 0) return;
-    const currentId = selectedMerchantProdId || products[0]?.id;
-    if (!selectedMerchantProdId && currentId) {
-      setSelectedMerchantProdId(currentId);
+    if (!selectedStock) {
+      setSelectedMerchantProdId(products[0]?.id || '');
+      return;
     }
-    const found = products.find(p => p && p.id === currentId);
-    if (found) {
-      setMerchantProdForm({
-        price: found.price !== undefined && found.price !== null && found.price !== 0 ? String(found.price) : (found.price === 0 ? '' : String(found.price || '')),
-        category: found.category || found.brand || 'Sona Masoori',
-        image: found.image || PRESET_GRAIN_IMAGES[0]?.url || '',
-        status: found.status || 'Active',
-        promoBadge: found.promoBadge || '',
-        isBestSeller: !!found.isBestSeller
-      });
-    }
-  }, [selectedMerchantProdId, products]);
-
-  const handleSelectMerchantProduct = (productId: string) => {
-    setSelectedMerchantProdId(productId);
-    const found = products.find(p => p && p.id === productId);
-    if (found) {
-      setMerchantProdForm({
-        price: found.price !== undefined && found.price !== null && found.price !== 0 ? String(found.price) : (found.price === 0 ? '' : String(found.price || '')),
-        category: found.category || found.brand || 'Sona Masoori',
-        image: found.image || PRESET_GRAIN_IMAGES[0]?.url || '',
-        status: found.status || 'Active',
-        promoBadge: found.promoBadge || '',
-        isBestSeller: !!found.isBestSeller
-      });
-    }
-  };
+    const source = listing || selectedStock;
+    setMerchantProdForm({
+      price: String(source.price || ''),
+      category: source.category || selectedStock.brand || 'Sona Masoori',
+      image: source.image || PRESET_GRAIN_IMAGES[0]?.url || '',
+      status: listing?.status || 'Hidden',
+      promoBadge: source.promoBadge || '',
+      isBestSeller: !!source.isBestSeller
+    });
+    // Snapshot listeners recreate objects even when the selected product is unchanged.
+    // Keep in-progress edits across unrelated inventory and listing updates.
+  }, [selectedStock?.id, selectedStock?.price, selectedStock?.category, selectedStock?.brand,
+    selectedStock?.image, selectedStock?.promoBadge, selectedStock?.isBestSeller, products[0]?.id,
+    listing?.id, listing?.price, listing?.category, listing?.image, listing?.status,
+    listing?.promoBadge, listing?.isBestSeller]);
 
   const handleMerchantImageFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -283,55 +286,17 @@ export default function ProductInventory() {
     setIsSavingMerchantProd(true);
     setMerchantSaveSuccess(null);
 
-    const parsedPrice = parseFloat(merchantProdForm.price) || 0;
-    const updatedProd = {
-      ...target,
-      price: parsedPrice,
-      category: merchantProdForm.category || target.brand || 'Sona Masoori',
-      image: merchantProdForm.image || PRESET_GRAIN_IMAGES[0]?.url || '',
-      status: merchantProdForm.status || 'Active',
-      promoBadge: merchantProdForm.promoBadge || '',
-      isBestSeller: !!merchantProdForm.isBestSeller
-    };
-
-    const updated = products.map(p => p && p.id === updatedProd.id ? updatedProd : p);
-    setProducts(updated);
-    localStorage.setItem('product_inventory', JSON.stringify(updated));
-
-    window.dispatchEvent(new Event('storage'));
-    window.dispatchEvent(new CustomEvent('inventory-updated', { detail: { updatedProd } }));
-
+    setStoreError('');
     try {
-      await setCollectionDoc('product_inventory', updatedProd.id, updatedProd);
-      setMerchantSaveSuccess(`"${updatedProd.name}" store details saved & applied live to Merchant Store!`);
+      await saveListing(target.id, merchantProdForm);
+      setMerchantSaveSuccess(merchantProdForm.status === 'Hidden'
+        ? target.name + ' is hidden from the merchant store.'
+        : target.name + ' saved to the merchant store.');
       setTimeout(() => setMerchantSaveSuccess(null), 4000);
     } catch (err) {
-      console.error("Failed to sync merchant product details:", err);
-      setMerchantSaveSuccess(`Saved locally (Cloud sync note: ${err})`);
-      setTimeout(() => setMerchantSaveSuccess(null), 4000);
+      setStoreError(err instanceof Error && err.name === 'Error' ? err.message : 'Listing was not saved. Please retry.');
     } finally {
       setIsSavingMerchantProd(false);
-    }
-  };
-
-  const handleSetCurrentAsHeroProduct = async () => {
-    if (!selectedMerchantProdId) return;
-    setAdminHeroProductId(selectedMerchantProdId);
-    localStorage.setItem('tejas_hero_product_id', selectedMerchantProdId);
-    try {
-      const storeConfigData = {
-        id: 'main_config',
-        heroProductId: selectedMerchantProdId,
-        storeCategories: adminStoreCategories,
-        updatedAt: new Date().toISOString()
-      };
-      await syncCollection('store_config', [storeConfigData]).catch(e => console.warn("Cloud store_config sync note:", e));
-      window.dispatchEvent(new Event('storage'));
-      window.dispatchEvent(new CustomEvent('store-config-updated'));
-      setMerchantSaveSuccess(`Product spotlighted as Store Hero Product of the Day!`);
-      setTimeout(() => setMerchantSaveSuccess(null), 4000);
-    } catch (err) {
-      console.error("Failed to set hero product:", err);
     }
   };
 
@@ -473,11 +438,6 @@ export default function ProductInventory() {
         setProducts(sorted);
         localStorage.setItem('product_inventory', JSON.stringify(sorted));
 
-        // Auto-select hero product if current is invalid
-        setAdminHeroProductId(prev => {
-          if (prev && sorted.some(p => p.id === prev)) return prev;
-          return sorted[0]?.id || '';
-        });
       }
     } catch (err) {
       console.error("Failed to load inventory:", err);
@@ -887,6 +847,12 @@ export default function ProductInventory() {
         </div>
         {!isEmployee && (
           <div className="flex flex-wrap items-center gap-2.5">
+            {userRole === 'admin' && activeInventoryTab === 'inventory' && (
+              <a href="/inventory/store-preview" target="_blank" rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs font-bold text-emerald-800 dark:text-emerald-300">
+                <Eye className="size-4" aria-hidden="true" /> View Merchant Store ↗
+              </a>
+            )}
             <button 
               onClick={() => setActiveInventoryTab(prev => prev === 'merchant_control' ? 'inventory' : 'merchant_control')}
               className={cn(
@@ -898,7 +864,7 @@ export default function ProductInventory() {
               title="Toggle Merchant View & Store Banner Controls"
             >
               <Sparkles className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-              <span>{activeInventoryTab === 'merchant_control' ? '← Inventory Stock' : 'Store & Banners'}</span>
+              <span>{activeInventoryTab === 'merchant_control' ? '← Inventory Stock' : 'Merchant Store'}</span>
             </button>
             <button 
               onClick={() => setIsBroadcastModalOpen(true)}
@@ -1643,11 +1609,11 @@ export default function ProductInventory() {
                 </span>
               )}
               <a
-                href="/store"
+                href="/inventory/store-preview"
                 target="_blank"
                 rel="noreferrer"
                 className="w-full sm:w-auto px-5 py-3 bg-white/10 hover:bg-white/20 text-white font-bold text-xs uppercase tracking-wider rounded-2xl border border-white/20 shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
-                title="Open Live Store in new tab"
+                title="Preview published products in a new tab"
               >
                 <Eye className="w-4 h-4 text-emerald-300" />
                 <span>Preview Store ↗</span>
@@ -1655,7 +1621,7 @@ export default function ProductInventory() {
               <button
                 type="button"
                 onClick={handlePublishMerchantControls}
-                disabled={isPublishing}
+                disabled={isPublishing || catalog.status !== 'ready'}
                 className="w-full sm:w-auto px-6 py-3 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs uppercase tracking-wider rounded-2xl shadow-lg transition-all cursor-pointer active:scale-95 flex items-center justify-center gap-2"
               >
                 {isPublishing ? (
@@ -1683,7 +1649,7 @@ export default function ProductInventory() {
                   Merchant Store Catalog Customizer
                 </div>
                 <h3 className="text-xl md:text-2xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  Configure Product for Merchant Storefront
+                  Merchant product listings
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 max-w-2xl leading-relaxed">
                   Select any variety added in Product Inventory to set its store price per quintal, grain bag visual, category, status, and promotional badges.
@@ -1691,11 +1657,12 @@ export default function ProductInventory() {
               </div>
 
               {selectedMerchantProdId && (
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={handleSetCurrentAsHeroProduct}
-                    className="px-4 py-2.5 rounded-xl border border-amber-500/30 hover:bg-amber-50 dark:hover:bg-amber-950/30 text-amber-700 dark:text-amber-400 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5"
+                    disabled={listing?.status !== 'Active' || isPublishing || merchantProdForm.status !== 'Active'}
+                    onClick={() => publishSettings(selectedMerchantProdId)}
+                    className="disabled:opacity-40 disabled:cursor-not-allowed px-4 py-2.5 rounded-xl border border-amber-500/30 hover:bg-amber-50 dark:hover:bg-amber-950/30 text-amber-700 dark:text-amber-400 text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5"
                     title="Spotlight this product as today's Store Hero Product"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
@@ -1704,7 +1671,7 @@ export default function ProductInventory() {
                   <button
                     type="button"
                     onClick={handleSaveMerchantProductDetails}
-                    disabled={isSavingMerchantProd}
+                    disabled={isSavingMerchantProd || catalog.status !== 'ready'}
                     className="px-5 py-2.5 bg-[#143e2e] hover:bg-[#1a4f3b] text-white rounded-xl text-xs font-black uppercase tracking-wider shadow-md transition-all cursor-pointer flex items-center gap-2 disabled:opacity-50"
                   >
                     {isSavingMerchantProd ? (
@@ -1720,7 +1687,17 @@ export default function ProductInventory() {
               )}
             </div>
 
-            {/* Notification alert banner */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-4 text-sm">
+              <div>
+                <strong>Merchant catalog</strong>
+                <p className="mt-1 text-xs text-secondary">Products start hidden. Select a product, choose its store status and save. Store prices and visibility are independent of inventory.</p>
+              </div>
+              <span className="font-bold text-emerald-700 dark:text-emerald-300" role="status">
+                {catalog.status === 'ready' ? visible.length + ' of ' + products.length + ' listed' : catalog.status === 'loading' ? 'Loading listings…' : 'Listings unavailable'}
+              </span>
+              {catalog.status === 'unavailable' && <button type="button" onClick={catalog.reload}>Retry</button>}
+            </div>
+            {storeError && <p role="alert" className="text-sm text-red-600 dark:text-red-300">{storeError}</p>}
             {merchantSaveSuccess && (
               <motion.div
                 initial={{ opacity: 0, y: -6 }}
@@ -1767,14 +1744,29 @@ export default function ProductInventory() {
                     </span>
                   </div>
 
+                  <input type="search" aria-label="Find inventory products" value={catalogSearch}
+                    onChange={e => setCatalogSearch(e.target.value)}
+                    placeholder="Find by name, SKU, brand or supplier"
+                    className="w-full rounded-xl border border-outline-variant/50 bg-surface px-4 py-3 text-sm text-on-surface" />
+                  {productOptions.length === 0 && <p role="status" className="text-xs text-secondary">No matching products. Clear the search to see all inventory.</p>}
                   <select
+                    aria-label="Inventory product"
+                    disabled={isSavingMerchantProd}
                     value={selectedMerchantProdId}
-                    onChange={(e) => handleSelectMerchantProduct(e.target.value)}
+                    onChange={e => {
+                      setSelectedMerchantProdId(e.target.value);
+                      setCatalogSearch('');
+                      setStoreError('');
+                      setMerchantSaveSuccess(null);
+                    }}
                     className="w-full px-4 py-3 rounded-xl bg-white dark:bg-neutral-900 border border-slate-300 dark:border-neutral-700 text-xs md:text-sm font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500/30 cursor-pointer shadow-xs"
                   >
-                    {products.map((p) => (
+                    {selectedStock && !productOptions.includes(selectedStock) && (
+                      <option value={selectedStock.id}>Editing {selectedStock.name} · choose a search result to switch</option>
+                    )}
+                    {productOptions.map((p) => (
                       <option key={p.id} value={p.id}>
-                        {p.name} — {p.brand} (SKU: {p.id} | Store Rate: ₹{formatINR(p.price || 0)}/Qtl | Cat: {p.category || 'Standard'} | {p.status || 'Active'})
+                        {p.name} · {p.id} · {listings.get(p.id)?.status || 'Hidden'}
                       </option>
                     ))}
                   </select>
@@ -1828,6 +1820,7 @@ export default function ProductInventory() {
                             type="number" 
                             step="0.01"
                             placeholder="e.g. 4100.00" 
+                            aria-label="Merchant price per quintal"
                             value={merchantProdForm.price}
                             onChange={(e) => setMerchantProdForm(prev => ({ ...prev, price: e.target.value }))}
                             className="w-full pl-8 pr-4 py-2.5 rounded-xl bg-slate-50 dark:bg-[#07130e] border border-slate-200 dark:border-neutral-800 text-xs font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500/30"
@@ -1864,13 +1857,14 @@ export default function ProductInventory() {
                           Store Publish Status
                         </label>
                         <select 
+                          aria-label="Store Publish Status"
                           value={merchantProdForm.status}
                           onChange={(e) => setMerchantProdForm(prev => ({ ...prev, status: e.target.value }))}
                           className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#07130e] border border-slate-200 dark:border-neutral-800 text-xs font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500/30 cursor-pointer"
                         >
                           <option value="Active">🟢 Active (Visible & Orderable)</option>
                           <option value="Restocking">🟡 Restocking (Out of Stock Notice)</option>
-                          <option value="Discontinued">🔴 Discontinued (Hidden from Store)</option>
+                          <option value="Hidden">Hidden (inventory only)</option>
                         </select>
                         <p className="text-[10px] text-slate-400">Controls visibility and purchase state in the store.</p>
                       </div>
@@ -2018,7 +2012,7 @@ export default function ProductInventory() {
                       <button
                         type="button"
                         onClick={handleSaveMerchantProductDetails}
-                        disabled={isSavingMerchantProd}
+                        disabled={isSavingMerchantProd || catalog.status !== 'ready'}
                         className="w-full sm:w-auto px-6 py-3 bg-[#143e2e] hover:bg-[#1a4f3b] text-white rounded-2xl text-xs font-black uppercase tracking-wider shadow-lg transition-all cursor-pointer flex items-center justify-center gap-2 active:scale-95 disabled:opacity-50"
                       >
                         {isSavingMerchantProd ? (
@@ -2118,7 +2112,7 @@ export default function ProductInventory() {
                                 </span>
                               </div>
                               <span className="px-3 py-1.5 rounded-xl bg-[#143e2e] text-white text-[10px] font-black uppercase tracking-wider opacity-90">
-                                Storefront Active
+                                {merchantProdForm.status === 'Active' ? 'Orderable' : merchantProdForm.status}
                               </span>
                             </div>
                           </div>
@@ -2129,13 +2123,13 @@ export default function ProductInventory() {
                     {/* Quick Link to open store */}
                     <div className="text-center pt-1">
                       <a 
-                        href="/store" 
+                        href="/inventory/store-preview"
                         target="_blank" 
                         rel="noreferrer"
                         className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
                       >
                         <Eye className="w-3.5 h-3.5" />
-                        <span>Open Live Merchant Store in New Tab ↗</span>
+                        <span>Preview published catalog in new tab ↗</span>
                       </a>
                     </div>
 
@@ -2168,15 +2162,12 @@ export default function ProductInventory() {
               </p>
 
               <select
-                value={adminHeroProductId}
+                value={listings.get(adminHeroProductId)?.status === 'Active' ? adminHeroProductId : ''}
                 onChange={(e) => setAdminHeroProductId(e.target.value)}
                 className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-[#07130e] border border-slate-200 dark:border-neutral-800 text-xs font-bold text-slate-900 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500/25"
               >
-                {products.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({p.brand || p.category}) — ₹{formatINR(p.price)}
-                  </option>
-                ))}
+                <option value="">No featured product</option>
+                {featured.map(p => <option key={p.id} value={p.id}>{p.name} — ₹{formatINR(p.price)}</option>)}
               </select>
             </div>
 

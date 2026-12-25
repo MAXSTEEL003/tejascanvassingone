@@ -127,7 +127,6 @@ export const getStatusBadgeConfig = (status: PoEmailStatus | string) => {
       };
     case 'Failed':
     case 'Bounced/Failed':
-    case 'Failed':
       return {
         label: 'Bounced / Failed',
         icon: AlertTriangle,

@@ -136,8 +136,8 @@ export default function App() {
 
   return (
     <ErrorBoundary>
-      <CartProvider>
-        <BrowserRouter>
+      <BrowserRouter>
+        <CartProvider>
           <Suspense fallback={<PageFallback />}>
             <Routes>
               <Route path="/" element={<AboutView />} />
@@ -161,6 +161,7 @@ export default function App() {
 
             {/* Admin-Only Secure Routes */}
             <Route element={<AdminRoute />}>
+              <Route path="/inventory/store-preview" element={<StoreManagement preview />} />
               <Route element={<MainLayout />}>
                 <Route path="/placed-orders" element={<PlacedOrders />} />
                 <Route path="/offline-orders" element={<OfflineOrdersView />} />
@@ -226,8 +227,8 @@ export default function App() {
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </Suspense>
+        </CartProvider>
       </BrowserRouter>
-      </CartProvider>
     </ErrorBoundary>
   );
 }

@@ -179,35 +179,6 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
     };
   }, []);
 
-  // Theme state
-  const [isDark, setIsDark] = useState(() => {
-    const saved = localStorage.getItem('theme');
-    return saved ? saved === 'dark' : true;
-  });
-
-  useEffect(() => {
-    if (isDark) {
-      document.documentElement.classList.add('dark');
-      localStorage.setItem('theme', 'dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-      localStorage.setItem('theme', 'light');
-    }
-  }, [isDark]);
-
-  const toggleTheme = () => {
-    const nextDark = !isDark;
-    setIsDark(nextDark);
-    if (nextDark) {
-      document.documentElement.classList.add('dark');
-      localStorage.setItem('theme', 'dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-      localStorage.setItem('theme', 'light');
-    }
-    window.dispatchEvent(new Event('theme-changed'));
-  };
-
   // Auto-redirect if already authenticated as requested role
   useEffect(() => {
     try {
@@ -582,6 +553,8 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
     }
   };
 
+  const localAuth = Boolean(auth.emulatorConfig);
+  const isolatedPreview = import.meta.env.FORCE_PREVIEW_ISOLATION === 'true';
   // Dedicated Google Sign-In for Admin
   const handleAdminGoogleSignIn = async () => {
     setLoading(true);
@@ -590,19 +563,12 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
     try {
       const googleProvider = new GoogleAuthProvider();
-      googleProvider.addScope('https://www.googleapis.com/auth/gmail.send');
-      googleProvider.addScope('https://www.googleapis.com/auth/gmail.readonly');
+      if (!isolatedPreview) {
+        googleProvider.addScope('https://www.googleapis.com/auth/gmail.send');
+        googleProvider.addScope('https://www.googleapis.com/auth/gmail.readonly');
+      }
       googleProvider.setCustomParameters({ prompt: 'select_account' });
       const result = await signInWithPopup(auth, googleProvider);
-      try {
-        const credential = GoogleAuthProvider.credentialFromResult(result);
-        if (credential?.accessToken) {
-          localStorage.setItem('google_access_token', credential.accessToken);
-          sessionStorage.setItem('google_access_token', credential.accessToken);
-        }
-      } catch (e) {
-        console.warn('Could not extract Google OAuth credential:', e);
-      }
       const user = result.user;
       const userEmail = (user.email || '').toLowerCase().trim();
 
@@ -632,6 +598,16 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
         return;
       }
 
+      try {
+        const credential = GoogleAuthProvider.credentialFromResult(result);
+        if (!isolatedPreview && credential?.accessToken) {
+          localStorage.setItem('google_access_token', credential.accessToken);
+          sessionStorage.setItem('google_access_token', credential.accessToken);
+        }
+      } catch (e) {
+        console.warn('Could not extract Google OAuth credential:', e);
+      }
+
       localStorage.setItem('userRole', 'admin');
       localStorage.setItem('userEmail', userEmail);
       localStorage.setItem('userName', userName);
@@ -655,121 +631,19 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       setLoading(false);
       navigate(target, { replace: true });
     } catch (err: any) {
-      console.error("Admin Google Sign-in error:", err);
+      console.error('Admin Google sign-in failed', err?.code || 'unknown');
       if (err?.code === 'auth/popup-closed-by-user') {
         setErrorMsg('Sign-in popup was closed. Please try again.');
       } else {
-        setErrorMsg(err?.message || 'Google Sign-In failed. Please try again.');
+        const messages: Record<string, string> = {
+          'auth/popup-blocked': 'Allow pop-ups for this site, then try Google sign-in again.',
+          'auth/unauthorized-domain': 'This site is not authorized for Google sign-in. Ask the administrator to check Firebase authorized domains.',
+          'auth/operation-not-allowed': 'The administrator needs to enable Google sign-in in Firebase Authentication.',
+          'auth/network-request-failed': 'Check your connection and access to Google services, then retry.',
+          'auth/internal-error': 'Google sign-in could not start. Check whether your browser or network blocks apis.google.com, or use your admin password.',
+        };
+        setErrorMsg(messages[err?.code] || 'Google sign-in failed. Retry or use your admin password.');
       }
-      setLoading(false);
-    }
-  };
-
-  // Google Sign-In for Merchants
-  const handleGoogleSignIn = async () => {
-    setLoading(true);
-    setErrorMsg(null);
-    setSuccessMsg(null);
-
-    try {
-      const googleProvider = new GoogleAuthProvider();
-      googleProvider.addScope('https://www.googleapis.com/auth/gmail.send');
-      const result = await signInWithPopup(auth, googleProvider);
-      try {
-        const credential = GoogleAuthProvider.credentialFromResult(result);
-        if (credential?.accessToken) {
-          localStorage.setItem('google_access_token', credential.accessToken);
-          sessionStorage.setItem('google_access_token', credential.accessToken);
-        }
-      } catch (e) {}
-      const user = result.user;
-
-      const userUid = user.uid || `usr-${Date.now()}`;
-      const userEmail = (user.email || '').toLowerCase().trim();
-      const userName = user.displayName || 'TEJAS CANVASSING';
-
-      if (!userEmail || user.emailVerified !== true) {
-        await auth.signOut().catch(() => {});
-        clearAuthSession();
-        setErrorMsg('Verified Google account email is required to sign in.');
-        setLoading(false);
-        return;
-      }
-
-      if (isAuthorizedAdminGoogleAccount(userEmail)) {
-        const token = await user.getIdToken(true);
-        localStorage.setItem('userRole', 'admin');
-        localStorage.setItem('userEmail', userEmail);
-        localStorage.setItem('userName', userName || 'Tejas Adinarayan (Admin)');
-        localStorage.setItem('userId', userUid);
-        localStorage.setItem('tejas_intro_viewed', 'true');
-
-        setAuthSession(token, {
-          sub: userUid,
-          username: userEmail.split('@')[0] || 'tejasadinarayan',
-          role: 'admin',
-          name: userName || 'Tejas Adinarayan (Admin)',
-          email: userEmail,
-        });
-
-        window.dispatchEvent(new Event('role-changed'));
-        window.dispatchEvent(new Event('storage'));
-
-        setSuccessMsg(`Authorized Admin detected! Welcome, ${userName}.`);
-        setTimeout(() => {
-          navigate('/admin', { replace: true });
-        }, 400);
-        return;
-      }
-
-      const idToken = await user.getIdToken(true);
-      const finalName = userName || userEmail.split('@')[0].toUpperCase();
-
-      localStorage.setItem('userRole', 'merchant');
-      localStorage.setItem('userEmail', userEmail);
-      localStorage.setItem('userName', finalName);
-      localStorage.setItem('userId', userUid);
-      localStorage.setItem('tejas_intro_viewed', 'true');
-
-      setAuthSession(idToken, {
-        sub: userUid,
-        username: userEmail.split('@')[0] || 'merchant',
-        role: 'merchant',
-        name: finalName,
-        email: userEmail,
-      });
-
-      try {
-        await setCollectionDoc('stakeholders', userUid, {
-          id: userUid,
-          name: finalName,
-          type: 'buyers',
-          email: userEmail,
-          phone: user.phoneNumber || '',
-          gstin: '29AAGCV7712M1ZP',
-          address: 'No. 15, APMC Yard, Yeshwanthpur, Bangalore, Karnataka - 560022',
-          status: 'Active',
-          credit: '₹ 80.0 Lakh',
-          authProvider: 'google.com'
-        });
-      } catch (dbErr) {}
-
-      window.dispatchEvent(new Event('role-changed'));
-      window.dispatchEvent(new Event('storage'));
-      window.dispatchEvent(new Event('profile-updated'));
-
-      setSuccessMsg(`Welcome, ${finalName}`);
-      const target = redirectTarget || '/store';
-      navigate(target, { replace: true });
-    } catch (err: any) {
-      clearAuthSession();
-      if (err?.code === 'auth/popup-closed-by-user') {
-        setErrorMsg('Sign-in popup was closed. Please try again.');
-      } else {
-        setErrorMsg(err?.message || 'Google Sign-In failed. Please retry and ensure popups are allowed.');
-      }
-      setLoading(false);
-    } finally {
       setLoading(false);
     }
   };
@@ -1281,26 +1155,6 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                 </form>
               )}
 
-              {/* Divider */}
-              <div className="relative py-1 text-center">
-                <div className="absolute inset-0 flex items-center">
-                  <div className="w-full border-t border-white/10" />
-                </div>
-                <span className="relative px-3 bg-[#12100c] text-[10px] font-mono tracking-widest text-sand/60 uppercase">
-                  or
-                </span>
-              </div>
-
-              {/* Google Sign In for Merchants */}
-              <button
-                type="button"
-                onClick={handleGoogleSignIn}
-                disabled={loading}
-                className="w-full py-2.5 px-4 rounded-full bg-white/5 hover:bg-white/10 border border-white/15 text-ivory font-medium text-xs transition-all cursor-pointer flex items-center justify-center gap-2.5 active:scale-[0.98]"
-              >
-                <GoogleGIcon className="w-4 h-4" />
-                <span>Continue with Google</span>
-              </button>
             </div>
           )}
 
@@ -1314,7 +1168,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                   Employee Login
                 </h2>
                 <p className="text-xs text-sand/80 mt-0.5">
-                  Sign in to view your schedule and benchmark rates.
+                  Use your employee username and password. Google sign-in is for administrators only.
                 </p>
               </div>
 
@@ -1396,31 +1250,38 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                   Admin Sign In
                 </h2>
                 <p className="text-xs text-sand/80 mt-0.5">
-                  Sign in with authorized administrator credentials or Google Workspace.
+                  {localAuth
+                    ? 'This preview uses Firebase Auth Emulator. Real Google accounts cannot sign in here. Use your test admin username and password.'
+                    : isolatedPreview ? 'Staging preview · Sign in with an authorized Google account. Notifications are disabled.'
+                    : 'Sign in with authorized administrator credentials or Google Workspace.'}
                 </p>
               </div>
 
-              {/* Primary Google Sign In for Admin */}
-              <button
-                type="button"
-                id="btn-admin-google-signin"
-                onClick={handleAdminGoogleSignIn}
-                disabled={loading}
-                className="eyebrow w-full py-3 px-4 rounded-full border border-gold/50 bg-gold/15 hover:bg-gold/25 text-gold font-semibold text-xs shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2.5 active:scale-[0.98]"
-              >
-                <GoogleGIcon className="w-4 h-4" />
-                <span>{loading ? 'Verifying...' : 'Sign In with Google'}</span>
-              </button>
+              {!localAuth && (
+                <>
+                  {/* Primary Google Sign In for Admin */}
+                  <button
+                    type="button"
+                    id="btn-admin-google-signin"
+                    onClick={handleAdminGoogleSignIn}
+                    disabled={loading}
+                    className="eyebrow w-full py-3 px-4 rounded-full border border-gold/50 bg-gold/15 hover:bg-gold/25 text-gold font-semibold text-xs shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2.5 active:scale-[0.98]"
+                  >
+                    <GoogleGIcon className="w-4 h-4" />
+                    <span>{loading ? 'Verifying...' : 'Sign In with Google'}</span>
+                  </button>
 
-              {/* Divider */}
-              <div className="relative py-1 text-center">
-                <div className="absolute inset-0 flex items-center">
-                  <div className="w-full border-t border-white/10" />
-                </div>
-                <span className="relative px-3 bg-[#12100c] text-[10px] font-mono tracking-widest text-sand/60 uppercase">
-                  or with password
-                </span>
-              </div>
+                  {/* Divider */}
+                  <div className="relative py-1 text-center">
+                    <div className="absolute inset-0 flex items-center">
+                      <div className="w-full border-t border-white/10" />
+                    </div>
+                    <span className="relative px-3 bg-[#12100c] text-[10px] font-mono tracking-widest text-sand/60 uppercase">
+                      or with password
+                    </span>
+                  </div>
+                </>
+              )}
 
               {/* Direct Username / Password Form for Admin */}
               <form onSubmit={(e) => handleStaffSignIn(e, 'admin')} className="space-y-3">

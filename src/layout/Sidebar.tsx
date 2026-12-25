@@ -66,7 +66,7 @@ interface SidebarProps {
 export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
   const navigate = useNavigate();
   const location = useLocation();
-  const [expandedGroup, setExpandedGroup] = useState<{ id: NavGroupId; path: string } | null>(null);
+  const [collapsedGroups, setCollapsedGroups] = useState<NavGroupId[]>([]);
   const [role, setRole] = useState(() => {
     try {
       return getVerifiedUserRole() || 'merchant';
@@ -171,7 +171,6 @@ export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
     : currentPath.startsWith('/order/') ? '/placed-orders' : currentPath;
   const showGroups = role === 'admin';
   const activeGroup = filteredNavItems.find(item => item.path === activePath)?.group;
-  const additionalGroup = expandedGroup?.path === currentPath ? expandedGroup.id : null;
 
   const renderNavItem = (item: NavItem) => (
     <NavLink
@@ -253,7 +252,7 @@ export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
         {filteredNavItems.filter(item => !showGroups || item.group === null).map(renderNavItem)}
         {showGroups && navGroups.map(group => {
           const isCurrent = activeGroup === group.id;
-          const isOpen = isCollapsed || isCurrent || additionalGroup === group.id;
+          const isOpen = isCollapsed || isCurrent || !collapsedGroups.includes(group.id);
           const groupId = 'sidebar-' + group.id;
           return (
             <div key={group.id} className="space-y-1 border-t border-slate-200 pt-2 dark:border-white/10">
@@ -264,7 +263,11 @@ export default function Sidebar({ isCollapsed, setIsCollapsed }: SidebarProps) {
                   aria-controls={groupId}
                   aria-disabled={isCurrent || undefined}
                   onClick={() => {
-                    if (!isCurrent) setExpandedGroup(isOpen ? null : { id: group.id, path: currentPath });
+                    if (isCurrent) return;
+                    setCollapsedGroups(groups => groups.includes(group.id)
+                      ? groups.filter(id => id !== group.id)
+                      : [...groups, group.id]
+                    );
                   }}
                   className={cn(
                     'flex min-h-10 w-full items-center justify-between gap-2 rounded-lg px-3 text-left text-sm font-semibold focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-red-600 dark:focus-visible:outline-red-400',
