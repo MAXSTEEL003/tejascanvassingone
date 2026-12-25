@@ -847,6 +847,12 @@ export default function ProductInventory() {
         </div>
         {!isEmployee && (
           <div className="flex flex-wrap items-center gap-2.5">
+            {userRole === 'admin' && activeInventoryTab === 'inventory' && (
+              <a href="/inventory/store-preview" target="_blank" rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs font-bold text-emerald-800 dark:text-emerald-300">
+                <Eye className="size-4" aria-hidden="true" /> View Merchant Store ↗
+              </a>
+            )}
             <button 
               onClick={() => setActiveInventoryTab(prev => prev === 'merchant_control' ? 'inventory' : 'merchant_control')}
               className={cn(
@@ -1603,11 +1609,11 @@ export default function ProductInventory() {
                 </span>
               )}
               <a
-                href="/store"
+                href="/inventory/store-preview"
                 target="_blank"
                 rel="noreferrer"
                 className="w-full sm:w-auto px-5 py-3 bg-white/10 hover:bg-white/20 text-white font-bold text-xs uppercase tracking-wider rounded-2xl border border-white/20 shadow-md transition-all cursor-pointer flex items-center justify-center gap-2"
-                title="Open Live Store in new tab"
+                title="Preview published products in a new tab"
               >
                 <Eye className="w-4 h-4 text-emerald-300" />
                 <span>Preview Store ↗</span>
@@ -2117,13 +2123,13 @@ export default function ProductInventory() {
                     {/* Quick Link to open store */}
                     <div className="text-center pt-1">
                       <a 
-                        href="/store" 
+                        href="/inventory/store-preview"
                         target="_blank" 
                         rel="noreferrer"
                         className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
                       >
                         <Eye className="w-3.5 h-3.5" />
-                        <span>Open Live Merchant Store in New Tab ↗</span>
+                        <span>Preview published catalog in new tab ↗</span>
                       </a>
                     </div>
 

@@ -298,7 +298,7 @@ function cleanMerchantDisplayName(name: string): string {
   return s;
 }
 
-export default function StoreManagement() {
+export default function StoreManagement({ preview = false }: { preview?: boolean } = {}) {
   const navigate = useNavigate();
   const [userRole, setUserRole] = useState(() => {
     try {
@@ -488,7 +488,7 @@ export default function StoreManagement() {
   };
 
   const handleAddToCartProduct = (product: any, customQty?: number) => {
-    if (product.status !== 'Active') return;
+    if (preview || product.status !== 'Active') return;
     const qty = customQty !== undefined ? customQty : getProductQty(product.id);
     const price = product.price;
     
@@ -540,6 +540,7 @@ export default function StoreManagement() {
 
   // Fetch profile details for current active merchant from official Users database
   useEffect(() => {
+    if (preview) return;
     function loadActiveMerchantProfile() {
       try {
         const matched = resolveBuyerProfile();
@@ -562,7 +563,7 @@ export default function StoreManagement() {
       }
     }
     loadActiveMerchantProfile();
-  }, []);
+  }, [preview]);
 
   // Listen for storage events (e.g., from header profile updates) to keep active page states updated dynamically
   useEffect(() => {
@@ -663,6 +664,7 @@ export default function StoreManagement() {
 
   // Fetch Firestore + Local Storage orders & requests to auto-calculate dynamic buyers and quantities
   useEffect(() => {
+    if (preview) return;
     let isMounted = true;
     async function loadData() {
       const startTime = Date.now();
@@ -690,7 +692,7 @@ export default function StoreManagement() {
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [preview]);
 
   // Compute dynamic quantity & buyers list per product
   const getProductStats = (productName: string, baseQty: number, baseBuyers: string[]) => {
@@ -937,18 +939,18 @@ export default function StoreManagement() {
       className="w-full bg-[#FAFBFA] dark:bg-[#0A0A0A] font-sans overflow-x-hidden p-0 relative transition-colors duration-300 text-neutral-900 dark:text-neutral-100 pb-28 sm:pb-32"
     >
       {/* Admin/Staff Store Preview Banner */}
-      {isAdminOrStaff && (
+      {(preview || isAdminOrStaff) && (
         <div className="bg-amber-500/10 border-b border-amber-500/20 px-3 py-2 flex items-center justify-between text-xs text-amber-800 dark:text-amber-300">
           <span className="font-semibold flex items-center gap-1.5 text-[11px]">
             <Store className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-            Admin Preview Mode — Browsing B2B Store catalog as Merchant
+            Merchant store preview · Published products only · Read-only
           </span>
           <button
             type="button"
-            onClick={() => navigate(userRole === 'admin' ? '/dashboard' : '/inventory')}
+            onClick={() => navigate('/inventory')}
             className="font-bold underline hover:text-amber-950 dark:hover:text-amber-200 text-[11px] cursor-pointer ml-2 shrink-0"
           >
-            Return to {userRole === 'admin' ? 'Dashboard' : 'Inventory'}
+            Return to Inventory
           </button>
         </div>
       )}
@@ -969,7 +971,7 @@ export default function StoreManagement() {
             </button>
           </div>
 
-          <div className="flex items-center justify-between gap-3">
+          {!preview && <div className="flex items-center justify-between gap-3">
             <p className="min-w-0 truncate text-sm text-neutral-600 dark:text-neutral-300">
               Hi, <span className="font-semibold">{cleanMerchantDisplayName(buyerName)}</span>
             </p>
@@ -982,7 +984,7 @@ export default function StoreManagement() {
               <MapPin className="size-4 shrink-0 text-[#C22424] dark:text-red-400" aria-hidden="true" />
               <span className="truncate">{activeDeliveryLocation?.name || 'Main Shop'}</span>
             </button>
-          </div>
+          </div>}
 
           <div className="space-y-1.5">
             <label htmlFor="catalog-search" className="block text-sm font-semibold text-neutral-800 dark:text-neutral-100">Search rice varieties</label>
@@ -1111,7 +1113,7 @@ export default function StoreManagement() {
                   </div>
 
                   <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-                    {inCartItem ? (
+                    {preview ? <span className="text-xs font-semibold">Available</span> : inCartItem ? (
                       <button
                         type="button"
                         onClick={() => setIsCartOpen(true)}
@@ -1241,7 +1243,7 @@ export default function StoreManagement() {
                         )}
 
                         {/* Wishlist Heart Button */}
-                        <button
+                        {!preview && <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
@@ -1251,7 +1253,7 @@ export default function StoreManagement() {
                           title={isFavorited ? 'Remove from wishlist' : 'Save to wishlist'}
                         >
                           <Heart className={cn("w-3 h-3 transition-transform active:scale-125", isFavorited ? "fill-rose-500 text-rose-500" : "")} />
-                        </button>
+                        </button>}
 
                         {/* Product Photo */}
                         <ProductCardMedia product={product} />
@@ -1287,7 +1289,7 @@ export default function StoreManagement() {
                         <div className="pt-1.5 mt-1 border-t border-neutral-100 dark:border-neutral-800 w-full">
                           {product.status === 'Restocking' ? (
                             <span className="text-xs font-bold text-amber-700 dark:text-amber-300">Restocking</span>
-                          ) : inCartItem ? (
+                          ) : preview ? <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">Available</span> : inCartItem ? (
                             <ProductCardQtyStepper
                               product={product}
                               inCartItem={inCartItem}
@@ -1459,7 +1461,7 @@ export default function StoreManagement() {
 
       {/* Small Floating Cart Icon to Open Cart with live count & subtotal */}
       <AnimatePresence>
-        {items.length > 0 && (
+        {!preview && items.length > 0 && (
           <motion.button
             id="store-floating-cart-btn"
             initial={{ scale: 0, opacity: 0, y: 15 }}

@@ -161,6 +161,7 @@ export default function App() {
 
             {/* Admin-Only Secure Routes */}
             <Route element={<AdminRoute />}>
+              <Route path="/inventory/store-preview" element={<StoreManagement preview />} />
               <Route element={<MainLayout />}>
                 <Route path="/placed-orders" element={<PlacedOrders />} />
                 <Route path="/offline-orders" element={<OfflineOrdersView />} />

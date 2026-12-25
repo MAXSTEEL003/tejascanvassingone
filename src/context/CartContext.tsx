@@ -45,26 +45,29 @@ export function CartProvider({ children }: { children: ReactNode }) {
     }
   });
   const { pathname } = useLocation();
-  const catalog = useMerchantCatalog(/^\/(store|shop)\/?$/i.test(pathname) || savedItems.length > 0);
+  const preview = /^\/inventory\/store-preview\/?$/i.test(pathname);
+  const catalog = useMerchantCatalog(preview || /^\/(store|shop)\/?$/i.test(pathname) || savedItems.length > 0);
   const items = React.useMemo(() => {
+    if (preview) return [];
     const active = new Map(catalog.products.filter(p => p.status === 'Active').map(p => [p.id, p]));
     return savedItems.flatMap(item => {
       const product = active.get(item.id);
       return product ? [{ ...item, name: product.name, price: product.price, image: product.image, supplier: product.supplier }] : [];
     });
-  }, [savedItems, catalog.products]);
+  }, [savedItems, catalog.products, preview]);
   useEffect(() => {
-    if (catalog.status === 'ready' && items.length !== savedItems.length) setItems(items);
-  }, [catalog.status, items, savedItems]);
+    if (!preview && catalog.status === 'ready' && items.length !== savedItems.length) setItems(items);
+  }, [catalog.status, items, savedItems, preview]);
   const [isOpen, setIsOpen] = useState(false);
 
   useEffect(() => {
+    if (preview) return;
     try {
       localStorage.setItem('store_cart', JSON.stringify(savedItems));
     } catch (e) {
       console.warn('Unable to write cart to localStorage:', e);
     }
-  }, [savedItems]);
+  }, [savedItems, preview]);
 
   const total = items.reduce((acc, item) => acc + item.price * item.qty, 0);
 
