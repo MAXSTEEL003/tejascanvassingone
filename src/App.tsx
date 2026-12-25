@@ -136,8 +136,8 @@ export default function App() {
 
   return (
     <ErrorBoundary>
-      <CartProvider>
-        <BrowserRouter>
+      <BrowserRouter>
+        <CartProvider>
           <Suspense fallback={<PageFallback />}>
             <Routes>
               <Route path="/" element={<AboutView />} />
@@ -226,8 +226,8 @@ export default function App() {
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </Suspense>
+        </CartProvider>
       </BrowserRouter>
-      </CartProvider>
     </ErrorBoundary>
   );
 }

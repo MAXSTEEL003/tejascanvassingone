@@ -27,13 +27,14 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR, resolveBuyerProfile, syncCurrentMerchantProfile } from '../lib/utils';
-import { auth, getCollectionDocs, getCurrentCallerRole, getLiveCatalogProducts, setCollectionDoc, addCollectionDoc } from '../lib/firebase';
+import { doc, onSnapshot } from 'firebase/firestore';
+import { db, auth, getCollectionDocs, getCurrentCallerRole, setCollectionDoc, addCollectionDoc } from '../lib/firebase';
 import PageFallback from '../components/PageFallback';
 import { useCart } from '../context/CartContext';
 import RicePouchGraphic from '../components/RicePouchGraphic';
 import { getDeliveryLocations, getSelectedDeliveryLocationId, setSelectedDeliveryLocationId, DeliveryLocation, addDeliveryLocation } from '../utils/deliveryLocations';
 
-// Products in the store are strictly driven by Firebase Firestore (product_inventory).
+// Products in the store are strictly driven by published Firestore listings (store_catalog).
 // No mock or hardcoded products are used.
 const BASE_PRODUCTS: any[] = [];
 
@@ -348,37 +349,8 @@ export default function StoreManagement() {
   const [sortBy, setSortBy] = useState<'featured' | 'price-asc' | 'price-desc' | 'name'>('featured');
   const [dbOrders, setDbOrders] = useState<any[]>([]);
   const [dbProcurements, setDbProcurements] = useState<any[]>([]);
-  const [catalogStatus, setCatalogStatus] = useState<'loading' | 'ready' | 'unavailable'>('loading');
-  const [catalogRetry, setCatalogRetry] = useState(0);
-  const [productsList, setProductsList] = useState<any[]>(() => {
-    try {
-      const raw = localStorage.getItem('product_inventory');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed.filter((p: any) => p && p.id && !String(p.id).startsWith('prod-'));
-        }
-      }
-    } catch {}
-    return [];
-  });
-
-  // Registered suppliers list state
-  const [registeredSuppliers, setRegisteredSuppliers] = useState<any[]>(() => {
-    try {
-      const rawStakeholders = localStorage.getItem('stakeholders_v2');
-      if (rawStakeholders) {
-        const parsed = JSON.parse(rawStakeholders);
-        if (Array.isArray(parsed.suppliers) && parsed.suppliers.length > 0) return parsed.suppliers;
-      }
-      const rawReg = localStorage.getItem('registered_suppliers');
-      if (rawReg) {
-        const parsedReg = JSON.parse(rawReg);
-        if (Array.isArray(parsedReg)) return parsedReg;
-      }
-    } catch {}
-    return [];
-  });
+  const { catalog, items, isOpen: isCartOpen, setIsOpen: setIsCartOpen, addItem, removeItem, updateQty } = useCart();
+  const { products: productsList, status: catalogStatus } = catalog;
 
   // Dynamic Admin Store Config states
 
@@ -400,50 +372,11 @@ export default function StoreManagement() {
 
   const [showRateChartModal, setShowRateChartModal] = useState(false);
 
-  // Sync Store Config from Firestore & LocalStorage
-  useEffect(() => {
-    async function loadStoreConfig() {
-      try {
-        const cloudDocs = await getCollectionDocs('store_config').catch(() => []);
-        if (cloudDocs && cloudDocs.length > 0) {
-          const mainConfig = cloudDocs.find((d: any) => d.id === 'main_config');
-          if (mainConfig) {
-
-            if (mainConfig.heroProductId) {
-              setHeroProductId(mainConfig.heroProductId);
-              localStorage.setItem('tejas_hero_product_id', mainConfig.heroProductId);
-            }
-            if (Array.isArray(mainConfig.storeCategories) && mainConfig.storeCategories.length > 0) {
-              setStoreCategories(mainConfig.storeCategories);
-              localStorage.setItem('tejas_store_categories', JSON.stringify(mainConfig.storeCategories));
-            }
-          }
-        }
-      } catch (err) {
-        console.warn('Unable to fetch cloud store config:', err);
-      }
-    }
-    loadStoreConfig();
-
-    const handleConfigUpdate = () => {
-      try {
-
-
-        const savedHero = localStorage.getItem('tejas_hero_product_id');
-        if (savedHero) setHeroProductId(savedHero);
-
-        const savedCategories = localStorage.getItem('tejas_store_categories');
-        if (savedCategories) setStoreCategories(JSON.parse(savedCategories));
-      } catch (e) {}
-    };
-
-    window.addEventListener('storage', handleConfigUpdate);
-    window.addEventListener('store-config-updated', handleConfigUpdate);
-    return () => {
-      window.removeEventListener('storage', handleConfigUpdate);
-      window.removeEventListener('store-config-updated', handleConfigUpdate);
-    };
-  }, []);
+  useEffect(() => onSnapshot(doc(db, 'store_config', 'main_config'), snapshot => {
+    const config = snapshot.data();
+    setHeroProductId(config?.heroProductId || '');
+    if (Array.isArray(config?.storeCategories)) setStoreCategories(config.storeCategories);
+  }, () => setHeroProductId('')), []);
 
   // Support & Complaint Box States
   const [compSubject, setCompSubject] = useState('');
@@ -491,25 +424,7 @@ export default function StoreManagement() {
   };
 
   // Shopping Cart & Ordering States (Optimised for Quick Mobile Checkout using shared CartContext)
-  const { items, isOpen: isCartOpen, setIsOpen: setIsCartOpen, addItem, removeItem, updateQty, clearCart } = useCart();
 
-  const cart = React.useMemo(() => {
-    return items.map(item => {
-      const prod = productsList.find(p => p.id === item.id) || {
-        id: item.id,
-        name: item.name,
-        price: item.price,
-        image: item.image,
-        category: 'Premium',
-        about: '',
-        unit: 'qtls'
-      };
-      return {
-        product: prod,
-        qty: item.qty
-      };
-    });
-  }, [items, productsList]);
 
   const [loadingDays, setLoadingDays] = useState(3);
   const [buyerName, setBuyerName] = useState(() => {
@@ -573,8 +488,9 @@ export default function StoreManagement() {
   };
 
   const handleAddToCartProduct = (product: any, customQty?: number) => {
+    if (product.status !== 'Active') return;
     const qty = customQty !== undefined ? customQty : getProductQty(product.id);
-    const price = product.price || 3850;
+    const price = product.price;
     
     addItem({
       id: product.id,
@@ -582,7 +498,7 @@ export default function StoreManagement() {
       price: price,
       qty: qty,
       image: product.image,
-      supplier: product.supplier || registeredSuppliers[0]?.name || 'DIRECT MILL'
+      supplier: product.supplier || 'DIRECT MILL'
     }, false);
 
     setJustAddedId(product.id);
@@ -725,189 +641,9 @@ export default function StoreManagement() {
     }
   };
 
-  // Load products from inventory on mount and sync on updates
   useEffect(() => {
-    let currentRequest = 0;
-    const listProducts = async () => {
-      const request = ++currentRequest;
-      setCatalogStatus('loading');
-      try {
-        const callerRole = getCurrentCallerRole();
-        let deletedSet = new Set<string>();
-        try {
-          const rawDel = localStorage.getItem('deleted_product_inventory_ids');
-          if (rawDel) {
-            const arr = JSON.parse(rawDel);
-            if (Array.isArray(arr)) {
-              arr.forEach(id => {
-                const s = String(id).trim().toLowerCase();
-                deletedSet.add(s);
-                deletedSet.add(s.replace(/^#/, ''));
-              });
-            }
-          }
-        } catch (e) {}
-
-        const isDeleted = (p: any) => {
-          if (!p) return true;
-          const pid = String(p.id || '').trim().toLowerCase().replace(/^#/, '');
-          if (pid.startsWith('prod-')) return true; // Purge all legacy template mock products
-          return pid ? deletedSet.has(pid) : false;
-        };
-
-        // Admin edits are optimistic while the Firestore write is still in flight.
-        const rawLocal = callerRole === 'admin' || callerRole === 'employee'
-          ? localStorage.getItem('product_inventory')
-          : null;
-        const live = await getLiveCatalogProducts();
-        if (request !== currentRequest) return;
-        let local: any[] = [];
-        if (rawLocal) {
-          try {
-            local = JSON.parse(rawLocal);
-          } catch (e) {}
-        }
-
-        const getNormKey = (p: any) => {
-          if (!p) return '';
-          return String(p.id || p.name || '').trim().toLowerCase().replace(/^#/, '');
-        };
-
-        // Strictly show only products present in Firebase Firestore!
-        const combinedMap = new Map();
-        (live || []).forEach((p: any) => {
-          if (p && !isDeleted(p) && !String(p.id || '').startsWith('prod-')) {
-            const k = getNormKey(p);
-            if (k) combinedMap.set(k, p);
-          }
-        });
-
-        // Overlay local products only if they match an actual product or were just updated in admin
-        local.forEach((p: any) => {
-          if (p && !isDeleted(p) && !String(p.id || '').startsWith('prod-')) {
-            const k = getNormKey(p);
-            if (k) {
-              const existing = combinedMap.get(k) || {};
-              combinedMap.set(k, { ...existing, ...p });
-            }
-          }
-        });
-
-        const activeList = Array.from(combinedMap.values());
-
-        // Load registered suppliers to map supplier names accurately
-        const rawStakeholders = localStorage.getItem('stakeholders_v2');
-        let loadedSuppliers: any[] = [];
-        if (rawStakeholders) {
-          try {
-            const parsed = JSON.parse(rawStakeholders);
-            if (Array.isArray(parsed.suppliers)) loadedSuppliers = parsed.suppliers;
-          } catch (e) {}
-        }
-        const rawReg = localStorage.getItem('registered_suppliers');
-        if (rawReg) {
-          try {
-            const parsedReg = JSON.parse(rawReg);
-            if (Array.isArray(parsedReg)) {
-              parsedReg.forEach((s: any) => {
-                if (s && s.name && !loadedSuppliers.some(x => x.id === s.id)) {
-                  loadedSuppliers.push(s);
-                }
-              });
-            }
-          } catch (e) {}
-        }
-        const cloudStakeholders = (callerRole === 'admin' || callerRole === 'employee')
-          ? await getCollectionDocs('stakeholders').catch(() => [])
-          : [];
-        if (request !== currentRequest) return;
-        (cloudStakeholders || []).forEach((cs: any) => {
-          if (cs && (cs.type === 'suppliers' || String(cs.id || '').startsWith('SUP')) && cs.name) {
-            const exists = loadedSuppliers.find(s => s.id === cs.id);
-            if (!exists) loadedSuppliers.push(cs);
-          }
-        });
-
-        setRegisteredSuppliers(loadedSuppliers);
-
-        // Supplier resolver helper
-        const resolveSupplier = (rawSupplier?: string, supplierId?: string) => {
-          const activeSuppliers = loadedSuppliers.filter(s => s.status !== 'Inactive' && s.name && s.name.trim());
-
-          // If admin has only 1 registered supplier, all store products belong to this supplier!
-          if (activeSuppliers.length === 1) {
-            return activeSuppliers[0].name.trim();
-          }
-
-          if (supplierId) {
-            const match = activeSuppliers.find(s => s.id === supplierId);
-            if (match && match.name) return match.name.trim();
-          }
-
-          if (rawSupplier && rawSupplier.trim()) {
-            const matchById = activeSuppliers.find(s => s.id === rawSupplier);
-            if (matchById && matchById.name) return matchById.name.trim();
-            const matchByName = activeSuppliers.find(s => s.name?.trim().toLowerCase() === rawSupplier.trim().toLowerCase());
-            if (matchByName && matchByName.name) return matchByName.name.trim();
-            if (activeSuppliers.length === 0) return rawSupplier.trim();
-          }
-
-          const primarySup = activeSuppliers[0];
-          return primarySup ? primarySup.name.trim() : (rawSupplier && rawSupplier.trim() ? rawSupplier.trim() : 'DIRECT MILL');
-        };
-
-        if (activeList.length > 0) {
-          const mapped = activeList.map((p: any) => ({
-            id: p.id,
-            name: p.name,
-            category: p.brand || p.category || 'Premium',
-            price: parseFloat(p.price) || 0,
-            unit: p.unit || 'qtls',
-            image: p.image || '',
-            about: p.about || `Choice ${p.name} under ${p.brand || 'premium'} quality. Cultivated responsibly and milled using advanced methods.`,
-            defaultQty: p.defaultQty || 50,
-            defaultBuyers: p.defaultBuyers || ['Local Distributor', 'APMC Retailer'],
-            supplier: resolveSupplier(p.supplier, p.supplierId)
-          }));
-          setProductsList(mapped);
-          localStorage.setItem('product_inventory', JSON.stringify(mapped));
-
-          // Set hero product if not set or invalid
-          setHeroProductId(prev => {
-            if (prev && mapped.some(p => p.id === prev)) return prev;
-            return mapped[0]?.id || '';
-          });
-        } else {
-          setProductsList([]);
-          localStorage.setItem('product_inventory', '[]');
-        }
-        setCatalogStatus('ready');
-      } catch (err) {
-        if (request !== currentRequest) return;
-        console.error("Failed to load products from database:", err);
-        setCatalogStatus('unavailable');
-      }
-    };
-    listProducts();
-
-    const handleInventoryChange = () => {
-      listProducts();
-    };
-    const handleStorageChange = (event: StorageEvent) => {
-      if (event.key === null || event.key === 'product_inventory' || event.key === 'deleted_product_inventory_ids' ||
-          event.key === 'stakeholders_v2' || event.key === 'registered_suppliers') listProducts();
-    };
-
-    window.addEventListener('storage', handleStorageChange);
-    window.addEventListener('inventory-updated', handleInventoryChange);
-    window.addEventListener('stakeholders-updated', handleInventoryChange);
-    return () => {
-      currentRequest++;
-      window.removeEventListener('storage', handleStorageChange);
-      window.removeEventListener('inventory-updated', handleInventoryChange);
-      window.removeEventListener('stakeholders-updated', handleInventoryChange);
-    };
-  }, [catalogRetry]);
+    setQtyModalProduct((prev: any) => prev ? productsList.find(p => p.id === prev.id && p.status === 'Active') ?? null : null);
+  }, [productsList]);
 
   // Stagger animation variables
   const containerVariants = {
@@ -1012,7 +748,7 @@ export default function StoreManagement() {
       price: product.price,
       qty: qty,
       image: product.image,
-      supplier: product.supplier || registeredSuppliers[0]?.name || 'DIRECT MILL'
+      supplier: product.supplier || 'DIRECT MILL'
     });
     
     // Set feedback states that let users choose when to open the cart
@@ -1339,9 +1075,9 @@ export default function StoreManagement() {
 
             {/* --- SPOTLIGHT HERO PRODUCT CARD (Configured from Merchant View) --- */}
             {(() => {
-              const heroProd = heroProductId ? productsList.find(p => p.id === heroProductId) : null;
+              const heroProd = productsList.find(p => p.id === heroProductId && p.status === 'Active');
               if (!heroProd) return null;
-              const unitPrice = heroProd.price || 3850;
+              const unitPrice = heroProd.price;
               const inCartItem = items.find(i => i.id === heroProd.id);
 
               return (
@@ -1439,12 +1175,12 @@ export default function StoreManagement() {
                 <div role="alert">
                   <p className="text-sm font-semibold">Catalog unavailable</p>
                   <p className="mt-1 text-sm text-secondary">
-                    {productsList.length > 0 ? 'Showing the last loaded catalog. Prices and availability may have changed.' : 'We couldn’t load the rice catalog. Check your connection and try again.'}
+                    We couldn’t load the rice catalog. Check your connection and try again.
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setCatalogRetry(attempt => attempt + 1)}
+                  onClick={() => catalog.reload()}
                   className="min-h-11 rounded-lg bg-[#C22424] px-4 text-sm font-semibold text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
                 >
                   Retry
@@ -1481,7 +1217,7 @@ export default function StoreManagement() {
             {filteredProducts.length > 0 && (
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 sm:gap-2.5">
                 {filteredProducts.map((product) => {
-                  const unitPrice = product.price || 3850;
+                  const unitPrice = product.price;
                   const isFavorited = wishlist.includes(product.id);
                   const inCartItem = items.find(i => i.id === product.id);
 
@@ -1549,7 +1285,9 @@ export default function StoreManagement() {
 
                         {/* Dedicated Extra Space for Quantity Field */}
                         <div className="pt-1.5 mt-1 border-t border-neutral-100 dark:border-neutral-800 w-full">
-                          {inCartItem ? (
+                          {product.status === 'Restocking' ? (
+                            <span className="text-xs font-bold text-amber-700 dark:text-amber-300">Restocking</span>
+                          ) : inCartItem ? (
                             <ProductCardQtyStepper
                               product={product}
                               inCartItem={inCartItem}
@@ -1790,7 +1528,7 @@ export default function StoreManagement() {
                       {qtyModalProduct.name}
                     </h3>
                     <p className="text-[11px] text-neutral-500 dark:text-neutral-400 font-mono mt-0.5">
-                      ₹{formatINR(qtyModalProduct.price || 3850)} / Quintal
+                      ₹{formatINR(qtyModalProduct.price)} / Quintal
                     </p>
                   </div>
                 </div>
@@ -1882,11 +1620,11 @@ export default function StoreManagement() {
                 <div>
                   <span className="text-[9px] uppercase font-bold text-neutral-500 dark:text-neutral-400">Order Estimation</span>
                   <p className="text-[11px] font-semibold text-neutral-900 dark:text-neutral-200">
-                    {modalQtyValue} Quintals × ₹{formatINR(qtyModalProduct.price || 3850)}
+                    {modalQtyValue} Quintals × ₹{formatINR(qtyModalProduct.price)}
                   </p>
                 </div>
                 <span className="text-sm font-black font-mono text-[#C22424] dark:text-red-400">
-                  ₹{formatINR(modalQtyValue * (qtyModalProduct.price || 3850))}
+                  ₹{formatINR(modalQtyValue * (qtyModalProduct.price))}
                 </span>
               </div>
 
@@ -1906,7 +1644,7 @@ export default function StoreManagement() {
                 className="w-full py-2.5 bg-[#C22424] hover:bg-[#B91C1C] text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-md cursor-pointer active:scale-98 transition-all"
               >
                 <Check className="w-3.5 h-3.5" />
-                <span>Confirm {modalQtyValue} QTLS (₹{formatINR(modalQtyValue * (qtyModalProduct.price || 3850))})</span>
+                <span>Confirm {modalQtyValue} QTLS (₹{formatINR(modalQtyValue * (qtyModalProduct.price))})</span>
               </button>
             </motion.div>
           </div>
@@ -1953,10 +1691,8 @@ export default function StoreManagement() {
                 ) : (
                   productsList.map((product, idx) => {
                     const todayRate = Number(product.price) || 0;
-                    const yesterdayRate = typeof product.yesterdayPrice === 'number'
-                      ? product.yesterdayPrice
-                      : (todayRate > 0 ? (idx % 3 === 0 ? todayRate - 50 : idx % 3 === 1 ? todayRate + 40 : todayRate) : 0);
-                    const diff = todayRate - yesterdayRate;
+                    const previousRate = product.previousPrice;
+                    const diff = previousRate ? todayRate - previousRate : 0;
 
                     return (
                       <div 
@@ -1973,7 +1709,7 @@ export default function StoreManagement() {
                         {/* Old Rate */}
                         <div className="col-span-3 text-right">
                           <span className="text-xs font-mono font-bold text-neutral-400 dark:text-neutral-500 line-through">
-                            ₹{formatINR(yesterdayRate)}
+                            {previousRate ? '₹' + formatINR(previousRate) : '—'}
                           </span>
                         </div>
 

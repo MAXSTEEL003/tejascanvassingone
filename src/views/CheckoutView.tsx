@@ -1,3 +1,4 @@
+import { confirmCartListings } from '../lib/merchantCatalog';
 import React, { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
@@ -204,11 +205,17 @@ export default function CheckoutView() {
   const tax = activeTotal * 0.05;
   const grandTotal = activeTotal + shipping + tax;
 
-  const handlePlaceOrder = () => {
+  const [catalogError, setCatalogError] = useState('');
+  const handlePlaceOrder = async () => {
+    if (isProcessing) return;
+    setCatalogError('');
     setIsProcessing(true);
-    setTimeout(() => {
+    if (!bulkData?.bulkOrder && !await confirmCartListings(items).catch(() => false)) {
+      setCatalogError('Unable to confirm current prices and availability. Review your bag and try again.');
       setIsProcessing(false);
-      setIsSuccess(true);
+      return;
+    }
+    try {
       
       const existing = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
       const finalOrderId = bulkData?.bulkOrder ? generateRandomPoNumber() : getNextStoreOrderNumber();
@@ -306,8 +313,11 @@ export default function CheckoutView() {
       // Remove cleared flag so orders are displayed on dashboard
       localStorage.removeItem('cleared_procurement_requests');
 
+      if (!await setCollectionDoc('procurement_requests', newOrder.id, newOrder)) {
+        throw new Error('Order write denied');
+      }
+      setIsSuccess(true);
       localStorage.setItem('procurement_requests', JSON.stringify([newOrder, ...existing.filter((o: any) => o && o.id !== newOrder.id)]));
-      setCollectionDoc('procurement_requests', newOrder.id, newOrder);
 
       // Trigger cross-tab and component sync
       window.dispatchEvent(new Event('storage'));
@@ -382,7 +392,11 @@ export default function CheckoutView() {
 
       // Note: Automatic WhatsApp confirmation is dispatched strictly when the admin approves and places the order from Orders Dashboard
       setWaDispatchResult({ status: 'idle', message: 'Will be sent upon admin order approval & placement', phone: finalCustomerWaPhone });
-    }, 1200);
+    } catch {
+      setCatalogError('Could not confirm the order. Check My Orders before retrying.');
+    } finally {
+      setIsProcessing(false);
+    }
   };
 
   const [isCopiedRef, setIsCopiedRef] = useState(false);
@@ -754,7 +768,7 @@ export default function CheckoutView() {
               </span>
             </div>
 
-            {/* Place Order CTA matching Screen 5 */}
+            {catalogError && <p role="alert" className="text-sm text-red-600">{catalogError}</p>}
             <button 
               type="button"
               onClick={handlePlaceOrder}
