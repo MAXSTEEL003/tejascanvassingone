@@ -72,6 +72,11 @@ async function test() {
     const draft = { id: 'MO-0153', buyer: 'Example', qty: 10, rate: 10, status: 'Pending Approval' };
     const manual = await Promise.all([createManualRequest(db, draft), createManualRequest(db, draft)]);
     assert.equal(new Set(manual.map((m) => m.id)).size, 2);
+    const draftId = 'MO-DRAFT-' + randomUUID();
+    const local = { ...draft, id: draftId, manualDraftId: draftId, manualNumberHint: 153 };
+    const recovered = await createManualRequest(db, local);
+    assert.equal((await createManualRequest(db, local)).id, recovered.id);
+    assert.equal(recovered._isLocalDraft, false);
     console.log('PASS checkout line values, counter collision, concurrent devices, replay and invalid rates');
     const lines = a.orders.map((o, i) => ({
       ...o,

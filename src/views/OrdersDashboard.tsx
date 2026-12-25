@@ -1505,10 +1505,32 @@ export default function OrdersDashboard() {
     });
   }, [currentOrders, searchQuery, filterSupplier, filterProduct, filterOrderType]);
 
+  const syncManualDraft = async (draft: any) => {
+    const order = await createManualRequest(db,draft);
+    invalidateCollectionCache('procurement_requests');
+    const reconcile = (orders:any[]) => {
+      const others=orders.filter(o=>o.id!==draft.id && o.id!==order.id);
+      return order.convertedTo || order.isArchived ? others : [order,...others];
+    };
+    localStorage.setItem('procurement_requests', JSON.stringify(reconcile(JSON.parse(localStorage.getItem('procurement_requests') || '[]'))));
+    setCurrentOrders(reconcile);
+    setManualOrderReceipt(current=>current?.id===draft.id ? {id:order.id,state:'synced'}:current);
+    window.dispatchEvent(new Event('procurement-updated'));
+  };
+
   const handleAction = async (id: string, action: 'accept' | 'reject') => {
     setActionLoadingId(id);
     try {
       const orderToUpdate = currentOrders.find(o => o.id === id);
+      if (orderToUpdate?.manualDraftId === id && orderToUpdate._isLocalDraft) {
+        try {
+          await syncManualDraft(orderToUpdate);
+          alert('Draft synced. Review the assigned order number before approving or rejecting.');
+        } catch {
+          alert('Draft saved on this device. Reconnect and retry before approval.');
+        }
+        return;
+      }
       const nowIso = new Date().toISOString();
 
       if (action === 'accept') {
@@ -2376,9 +2398,7 @@ export default function OrdersDashboard() {
     navigate('/placed-orders');
   };
 
-  const [savingManual,setSavingManual]=useState(false);
   const handleCreateOrder = async () => {
-    if(savingManual) return;
     if (!newOrder.buyer.trim() || !newOrder.product.trim()
       || !Number.isFinite(Number(newOrder.qty)) || Number(newOrder.qty) <= 0
       || !Number.isFinite(Number(newOrder.rate)) || Number(newOrder.rate) <= 0) return;
@@ -2402,11 +2422,10 @@ export default function OrdersDashboard() {
     const buyerPhone = normalizeManualWhatsAppPhone(newOrder.phone);
 
     const loadingDaysNum = parseInt(String(newOrder.loadingDays), 10);
+    const orderId='MO-DRAFT-'+crypto.randomUUID();
     const draft = normalizeOrder({
-      id: hint,
-      orderNo: hint,
-      buyerRequestNo: hint,
-      subOrderNo: hint,
+      id:orderId, manualDraftId:orderId, manualNumberHint:Number(hint.slice(3)),
+      orderNo:orderId, buyerRequestNo:orderId, subOrderNo:orderId,
       orderType: 'manual',
       isManual: true,
       _isLocalDraft: true,
@@ -2427,23 +2446,15 @@ export default function OrdersDashboard() {
       remarks: (newOrder.remarks || '').trim()
     });
 
-    setSavingManual(true);
-    let orderToAdd;
-    try{
-      orderToAdd=await createManualRequest(db,draft);
-    }catch{
-      alert('Could not confirm the manual order. Your form is retained. Check the connection before retrying.');
+    try {
+      const saved=JSON.parse(localStorage.getItem('procurement_requests')||'[]');
+      localStorage.setItem('procurement_requests', JSON.stringify([draft,...saved]));
+      localStorage.removeItem('cleared_procurement_requests');
+    } catch {
+      alert('Could not save a draft. Keep this form open and check browser storage.');
       return;
-    }finally{setSavingManual(false);}
-    const orderId=orderToAdd.id;
-    invalidateCollectionCache('procurement_requests');
-    const saved=JSON.parse(localStorage.getItem('procurement_requests')||'[]');
-    localStorage.removeItem('cleared_procurement_requests');
-
-    setCurrentOrders(prev=>[orderToAdd,...prev.filter(o=>o.id!==orderId)]);
-
-    const updatedSaved = [orderToAdd, ...saved.filter((o: any) => o && String(o.id).toLowerCase() !== orderId.toLowerCase())];
-    localStorage.setItem('procurement_requests', JSON.stringify(updatedSaved));
+    }
+    setCurrentOrders(prev=>[draft,...prev]);
 
     // Reset filters so the new order is immediately visible on the table!
     setFilterSupplier('');
@@ -2451,7 +2462,10 @@ export default function OrdersDashboard() {
     setFilterOrderType('all');
     setSearchQuery('');
 
-    setManualOrderReceipt({id:orderId,state:'synced'});
+    setManualOrderReceipt({id:orderId,state:'syncing'});
+    syncManualDraft(draft).catch(()=>{
+      setManualOrderReceipt(current=>current?.id===orderId ? {id:orderId,state:'local'}:current);
+    });
 
     window.dispatchEvent(new Event('storage'));
     window.dispatchEvent(new Event('procurement-updated'));
@@ -4175,7 +4189,6 @@ export default function OrdersDashboard() {
           inventoryProducts={inventoryProducts}
           handleSupplierChange={handleSupplierChange}
           onClose={() => setIsCreateModalOpen(false)}
-          busy={savingManual}
           onConfirm={handleCreateOrder}
         />
       )}

@@ -75,11 +75,20 @@ export async function placeGroup(db: Firestore, order: Row) {
 
 // The browser counter is only a historical lower bound. Two devices can supply
 // the same hint, so claim the number and write the request in one transaction.
-export async function createManualRequest(db: Firestore, draft: Row) {
+export async function createManualRequest(db: Firestore, draft: Row): Promise<Row> {
+  const receipt = draft.id.startsWith('MO-DRAFT-') ? doc(db, 'app_metadata', 'manual-' + draft.id) : null;
   const sequence = doc(db, 'app_metadata', 'manual_request_sequence');
   return runTransaction(db, async (tx) => {
+    if (receipt) {
+      const prior = (await tx.get(receipt)).data();
+      if (prior) {
+        const existing = (await tx.get(doc(db, 'procurement_requests', prior.id))).data();
+        check(existing && existing.manualDraftId === draft.id);
+        return existing;
+      }
+    }
     const last = Number((await tx.get(sequence)).data()?.last || 0);
-    let next = Math.max(153, last + 1, Number(draft.id.slice(3)));
+    let next = Math.max(153, last + 1, Number(receipt ? draft.manualNumberHint : draft.id.slice(3)));
     check(Number.isSafeInteger(next));
     for (let n = 0; n < 32; n++, next++) {
       const id = 'MO-' + String(next).padStart(4, '0');
@@ -89,6 +98,7 @@ export async function createManualRequest(db: Firestore, draft: Row) {
       const existing = await Promise.all(refs.map((ref) => tx.get(ref)));
       if (existing.some((s) => s.exists())) continue;
       const request = { ...draft, id, orderNo: id, buyerRequestNo: id, subOrderNo: id, _isLocalDraft: false };
+      if (receipt) tx.set(receipt, { id });
       tx.set(sequence, { last: next }, { merge: true });
       tx.set(refs[0], defined(request));
       return request;
