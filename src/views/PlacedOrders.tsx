@@ -1,3 +1,4 @@
+import { receiveOrder, publishReceipt } from '../lib/receiveOrder';
 import { fetchAdmin } from '../lib/auth';
 import {
   isOrderArrived, isOrderDelivered, isOrderDispatched, isOrderConfirmed,
@@ -60,7 +61,7 @@ import {
   ArrowUpDown
 } from 'lucide-react';
 import { cn, formatINR, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds, addDeletedPlacedOrderIds, removeDeletedPlacedOrderId, addDeletedProcurementIds, resolveBuyerProfile as resolveActiveBuyerProfile } from '../lib/utils';
-import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, markLedgerEntriesAsArrived, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, invalidateCollectionCache, db, runPlacedOrderTransaction, seedCollectionCache, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
+import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, invalidateCollectionCache, db, runPlacedOrderTransaction, seedCollectionCache, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard, applyWhatsAppFailureGuard } from '../utils/orderNotificationMerge';
 import {
@@ -3014,83 +3015,21 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         return;
       }
 
-      // Perform concurrency-safe Firestore transaction BEFORE finalizing local cache so stale state never overwrites other buyers
-      let canonicalUpdatedOrder = localOutcome.data;
-      try {
-        const txnRes = await runPlacedOrderTransaction(orderId, (currentDoc) => {
-          return applySubOrderArrivalUpdate(currentDoc, mergeOptions);
-        });
-        if (txnRes?.aborted) {
-          setToastMessage(txnRes.abortReason || 'Arrival update aborted to prevent overwriting conflicting order data.');
-          setTimeout(() => setToastMessage(null), 5000);
-          return;
-        }
-        if (txnRes?.data) {
-          canonicalUpdatedOrder = txnRes.data;
-        } else if (txnRes === null) {
-          // Order exists locally but not yet in Firestore; persist the validated update
-          await setCollectionDoc('placed_orders', orderId, canonicalUpdatedOrder).catch(() => {});
-        }
-      } catch (txnErr) {
-        console.warn('Firestore arrival transaction notice (falling back to validated local state):', txnErr);
-      }
-
-      const resolvedTargetSubId = specs.length === 1 && targetSubId
-        ? (specs[0].id || specs[0].supplierSubOrderNo || specs[0].targetKey || targetSubId)
-        : undefined;
-
-      // 1. Update React state with the reconciled transaction result
-      setCurrentPlacedOrders(prev => {
-        const exists = prev.some(o => {
-          const oId = String(o?.id || '').trim().toLowerCase().replace(/^#/, '');
-          const oPo = String(o?.purchaseOrderNo || o?.poNumber || '').trim().toLowerCase().replace(/^#/, '');
-          return oId === normOrderId || (oPo && oPo === normOrderId);
-        });
-        if (exists) {
-          return prev.map(o => {
-            const oId = String(o?.id || '').trim().toLowerCase().replace(/^#/, '');
-            const oPo = String(o?.purchaseOrderNo || o?.poNumber || '').trim().toLowerCase().replace(/^#/, '');
-            return (oId === normOrderId || (oPo && oPo === normOrderId)) ? canonicalUpdatedOrder : o;
-          });
-        }
-        return [canonicalUpdatedOrder, ...prev];
-      });
-
-      // 2. Update localStorage IMMEDIATELY with the reconciled order
-      const saved = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-      let matched = false;
-      const updatedSaved = saved.map((o: any) => {
-        const oId = String(o?.id || '').trim().toLowerCase().replace(/^#/, '');
-        const oPo = String(o?.purchaseOrderNo || o?.poNumber || '').trim().toLowerCase().replace(/^#/, '');
-        if (oId === normOrderId || (oPo && oPo === normOrderId)) {
-          matched = true;
-          return canonicalUpdatedOrder;
-        }
-        return o;
-      });
-      if (!matched) {
-        updatedSaved.unshift(canonicalUpdatedOrder);
-      }
-      localStorage.setItem('placed_orders', JSON.stringify(updatedSaved));
-
-      // 3. Ensure local Arrival Entry logs and sheets are updated with calculated L.H and sub-order bill numbers
-      await autoCreateArrivalEntryForIncomingLog(orderId, canonicalUpdatedOrder, customQtys, customRates, billMapToUse, lhRateToUse, resolvedTargetSubId).catch(err => {
-        console.error("Arrival Registry automatic auto-creation error:", err);
-      });
-
-      // 4. Sync ledger entries in background
-      markLedgerEntriesAsArrived(orderId, canonicalUpdatedOrder, customQtys, customRates, resolvedTargetSubId).catch(err => {
-        console.error("Ledger automatic arrival sync error:", err);
-      });
-
+      const receipt = await receiveOrder(db,targetOrder.id,mergeOptions);
+      for (const name of ['arrival_entries','arrival_sheets','placed_orders','ledgers']) invalidateCollectionCache(name);
+      publishReceipt(receipt);
+      setCurrentPlacedOrders(prev => prev.map(o=>o.id===targetOrder.id?receipt.order:o));
+      window.dispatchEvent(new Event('arrival-entry-updated'));
       // Invalidate operational orders cache and notify ledger views
       invalidateOperationalOrdersCache();
       window.dispatchEvent(new Event('storage'));
 
       setToastMessage(targetSubId ? "Arrival Entry recorded for sub-order!" : "Order marked as Arrived!");
       setTimeout(() => setToastMessage(null), 4000);
+      return true;
     } catch (err) {
-      console.error("Failed to mark order as arrived:", err);
+      window.alert("Arrival unconfirmed. Refresh the order and check references before retrying.");
+      return false;
     }
   };
 
@@ -5840,7 +5779,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                     onClick={async () => {
                       const orderId = arrivalConfirmOrder.id;
                       const lhRate = vehicleLhAccepted ? (parseFloat(vehicleLhRate) || 0) : 0;
-                      await handleMarkAsArrived(
+                      if (!await handleMarkAsArrived(
                         orderId, 
                         arrivalQuantities, 
                         arrivalRates, 
@@ -5848,7 +5787,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                         lhRate,
                         vehicleLhAccepted,
                         arrivalTargetSubId || undefined
-                      );
+                      )) return;
                       setArrivalConfirmOrder(null);
                       setArrivalTargetSubId(null);
                     }}
@@ -5862,7 +5801,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                     onClick={async () => {
                       const orderId = arrivalConfirmOrder.id;
                       const lhRate = vehicleLhAccepted ? (parseFloat(vehicleLhRate) || 0) : 0;
-                      await handleMarkAsArrived(
+                      if (!await handleMarkAsArrived(
                         orderId, 
                         arrivalQuantities, 
                         arrivalRates, 
@@ -5870,7 +5809,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                         lhRate,
                         vehicleLhAccepted,
                         arrivalTargetSubId || undefined
-                      );
+                      )) return;
                       const targetBill = (arrivalTargetSubId && (arrivalSupplierBillNos[arrivalTargetSubId] || ''))
                         ? arrivalSupplierBillNos[arrivalTargetSubId].trim()
                         : (Object.values(arrivalSupplierBillNos).find(b => b && b.trim()) || orderId || '').trim();

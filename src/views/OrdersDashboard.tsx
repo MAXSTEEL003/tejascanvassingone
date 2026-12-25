@@ -1,10 +1,11 @@
+import { createManualRequest, placeGroup } from '../lib/orderPlacement';
 import React, { useState, useEffect, useMemo, Suspense } from 'react';
 import { ShoppingCart, TrendingUp, Activity, ChevronRight, MoreVertical, Package, Truck, AlertCircle, Search, Filter, CheckCircle2, ChevronDown, ChevronUp, Plus, PlusCircle, X, Lock, CreditCard, RefreshCw, Trash2, Loader2, Clock, History, Eye, ArrowUpRight, Archive, Copy, MessageSquare, User, Inbox, Check, Edit3, Calendar } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR, getRegisteredSuppliers, getPrimaryRegisteredSupplier, sanitizeSupplierName, removeDeletedPlacedOrderId } from '../lib/utils';
 import { Link, useNavigate } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
-import { auth, getCollectionDocs, seedCollectionCache, setCollectionDoc, deleteCollectionDoc, createLedgerEntriesForOrder, db, runPlacedOrderTransaction, waitForAuthenticatedFirebaseUser, classifyFirestoreError } from '../lib/firebase';
+import { auth, getCollectionDocs, seedCollectionCache, setCollectionDoc, deleteCollectionDoc, invalidateCollectionCache, db, runPlacedOrderTransaction, waitForAuthenticatedFirebaseUser, classifyFirestoreError } from '../lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard } from '../utils/orderNotificationMerge';
 import { ensureOrderHasPermanentSubOrderIds } from '../utils/poLedgerLinkage';
@@ -2073,7 +2074,20 @@ export default function OrdersDashboard() {
       dispatchedBuyers: buyerProfiles,
     };
 
-    // 1. INSTANT LOCAL & CLOUD STORAGE UPDATE (Save placed order immediately!)
+    if (selected.length !== selectedNormSet.size) return alert('Refresh and check the selected requests.');
+    try {
+      const ledgers = await placeGroup(db,groupedOrder);
+      for (const name of ['placed_orders','procurement_requests','ledgers']) invalidateCollectionCache(name);
+      try {
+        const prior = JSON.parse(localStorage.getItem('ledgers') || '[]');
+        const ids = new Set(ledgers.map(l => l.id));
+        localStorage.setItem('ledgers',JSON.stringify([...ledgers,...prior.filter((l:any)=>!ids.has(l.id))]));
+      } catch { /* The cloud transaction is authoritative. */ }
+    } catch {
+      alert('PO placement unconfirmed. Check the approved requests, supplier and connection. Refresh before retrying.');
+      return;
+    }
+
     localStorage.removeItem('cleared_placed_orders');
     localStorage.removeItem('placed_orders_cleared_all');
     localStorage.removeItem('cached_operational_orders');
@@ -2085,12 +2099,7 @@ export default function OrdersDashboard() {
     });
 
     const existingPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-    // Clean up any premature individual entries for these selected orders
-    const filteredExisting = existingPlaced.filter((p: any) => {
-      const pNorm = String(p.id || '').trim().toLowerCase().replace(/^#/, '');
-      return !selectedNormSet.has(pNorm);
-    });
-    const newPlaced = [groupedOrder, ...filteredExisting];
+    const newPlaced = [groupedOrder, ...existingPlaced];
     localStorage.setItem('placed_orders', JSON.stringify(newPlaced));
     setPlacedOrdersList(reconcilePlacedOrdersWithCloud(cloudPlacedRef.current, newPlaced));
     window.dispatchEvent(new CustomEvent('placed-orders-updated'));
@@ -2116,15 +2125,8 @@ export default function OrdersDashboard() {
     // Clear selection immediately
     setSelectedOrders([]);
 
-    // 2. Persist complete PO to Firestore placed_orders BEFORE dispatching notifications
     addDeletedProcurementIds(selectedOrders);
     const validAuthToken = await getValidAuthToken();
-    try {
-      await Promise.race([
-        setCollectionDoc('placed_orders', batchId, groupedOrder),
-        new Promise((resolve) => setTimeout(resolve, 4000))
-      ]);
-    } catch {}
 
     // Trigger outbound API integration to Application B (Keshar Kali Supplier Portal)
     try {
@@ -2144,19 +2146,6 @@ export default function OrdersDashboard() {
     } catch (syncErr) {
       console.warn('[Supplier Portal Sync] Dispatch error:', syncErr);
     }
-
-    Promise.allSettled([
-      ...selectedOrders.map(async id => {
-        await setCollectionDoc('procurement_requests', id, { status: 'Approved', placedAt: officialPlacedAt }).catch(() => { });
-        await deleteCollectionDoc('procurement_requests', id).catch(() => { });
-      }),
-      ...selectedOrders.map(id => deleteCollectionDoc('placed_orders', id))
-    ]).catch(() => { });
-
-    // 3. Generate commercial ledger entries in background
-    createLedgerEntriesForOrder(groupedOrder).catch(err => {
-      console.error("Failed to automatically generate commercial ledger entries:", err);
-    });
 
     // 4. BACKEND-CONTROLLED DURABLE NOTIFICATION DISPATCH
     // Handed to the backend in a single durable request after PO save so Gmail & WhatsApp
@@ -2387,19 +2376,14 @@ export default function OrdersDashboard() {
     navigate('/placed-orders');
   };
 
-  const handleCreateOrder = () => {
+  const [savingManual,setSavingManual]=useState(false);
+  const handleCreateOrder = async () => {
+    if(savingManual) return;
     if (!newOrder.buyer.trim() || !newOrder.product.trim()
       || !Number.isFinite(Number(newOrder.qty)) || Number(newOrder.qty) <= 0
       || !Number.isFinite(Number(newOrder.rate)) || Number(newOrder.rate) <= 0) return;
 
-    const saved = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
-
-    // Generate sequential buyer request reference checking existing placed orders and active orders
-    const orderId = getNextManualOrderNumber(placedOrdersList);
-
-    // Purge new ID from deleted set and clear cleared flag
-    removeDeletedProcurementId(orderId);
-    localStorage.removeItem('cleared_procurement_requests');
+    const hint = getNextManualOrderNumber(placedOrdersList);
 
     const initials = newOrder.buyer.split(' ').filter(Boolean).map(n => n[0]).join('').toUpperCase().slice(0, 2) || 'TC';
 
@@ -2418,11 +2402,11 @@ export default function OrdersDashboard() {
     const buyerPhone = normalizeManualWhatsAppPhone(newOrder.phone);
 
     const loadingDaysNum = parseInt(String(newOrder.loadingDays), 10);
-    const orderToAdd = normalizeOrder({
-      id: orderId,
-      orderNo: orderId,
-      buyerRequestNo: orderId,
-      subOrderNo: orderId,
+    const draft = normalizeOrder({
+      id: hint,
+      orderNo: hint,
+      buyerRequestNo: hint,
+      subOrderNo: hint,
       orderType: 'manual',
       isManual: true,
       _isLocalDraft: true,
@@ -2443,8 +2427,20 @@ export default function OrdersDashboard() {
       remarks: (newOrder.remarks || '').trim()
     });
 
-    const updatedOrders = [orderToAdd, ...currentOrders.filter(o => o && String(o.id).toLowerCase() !== orderId.toLowerCase())];
-    setCurrentOrders(updatedOrders);
+    setSavingManual(true);
+    let orderToAdd;
+    try{
+      orderToAdd=await createManualRequest(db,draft);
+    }catch{
+      alert('Could not confirm the manual order. Your form is retained. Check the connection before retrying.');
+      return;
+    }finally{setSavingManual(false);}
+    const orderId=orderToAdd.id;
+    invalidateCollectionCache('procurement_requests');
+    const saved=JSON.parse(localStorage.getItem('procurement_requests')||'[]');
+    localStorage.removeItem('cleared_procurement_requests');
+
+    setCurrentOrders(prev=>[orderToAdd,...prev.filter(o=>o.id!==orderId)]);
 
     const updatedSaved = [orderToAdd, ...saved.filter((o: any) => o && String(o.id).toLowerCase() !== orderId.toLowerCase())];
     localStorage.setItem('procurement_requests', JSON.stringify(updatedSaved));
@@ -2455,12 +2451,7 @@ export default function OrdersDashboard() {
     setFilterOrderType('all');
     setSearchQuery('');
 
-    setManualOrderReceipt({ id: orderId, state: 'syncing' });
-    setCollectionDoc('procurement_requests', orderId, orderToAdd).then(synced => {
-      setManualOrderReceipt(current => current?.id === orderId ? { id: orderId, state: synced ? 'synced' : 'local' } : current);
-    }).catch(() => {
-      setManualOrderReceipt(current => current?.id === orderId ? { id: orderId, state: 'local' } : current);
-    });
+    setManualOrderReceipt({id:orderId,state:'synced'});
 
     window.dispatchEvent(new Event('storage'));
     window.dispatchEvent(new Event('procurement-updated'));
@@ -4184,6 +4175,7 @@ export default function OrdersDashboard() {
           inventoryProducts={inventoryProducts}
           handleSupplierChange={handleSupplierChange}
           onClose={() => setIsCreateModalOpen(false)}
+          busy={savingManual}
           onConfirm={handleCreateOrder}
         />
       )}

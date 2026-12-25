@@ -1,3 +1,4 @@
+import { receiveOrder, publishReceipt } from '../lib/receiveOrder';
 import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { 
@@ -41,11 +42,9 @@ import {
 } from '../utils/orderOperations';
 import { 
   getCollectionDocs, 
-  setCollectionDoc, 
-  markLedgerEntriesAsArrived,
-  runPlacedOrderTransaction
+  db, invalidateCollectionCache
 } from '../lib/firebase';
-import { applySubOrderArrivalUpdate, getSubOrderCompositeKey, type SubOrderArrivalSpec } from '../utils/arrivalOrderMerge';
+import { getSubOrderCompositeKey, type SubOrderArrivalSpec } from '../utils/arrivalOrderMerge';
 import { getSubOrderStableKey } from '../utils/orderNotificationMerge';
 import { 
   getMonthYearFromDate, 
@@ -497,6 +496,18 @@ export default function PendingLoadings() {
     });
   }, [existingArrivalRows, existingArrivalSearch]);
 
+  const saveReceipt = async (po: OperationalPO, spec: SubOrderArrivalSpec, existing?:any) => {
+    const raw=po.rawOrder||{};
+    const receipt=await receiveOrder(db,po.orderDocumentId || po.poNumber,{
+      updates:[{...spec,accumulatePartial:true,id:raw.id,targetKey:getSubOrderStableKey(raw)||po.subOrderId,
+        supplierSubOrderNo:raw.supplierSubOrderNo,subOrderNo:raw.subOrderNo,compositeKey:getSubOrderCompositeKey(raw)}],
+      defaultArrivedAt:spec.arrivedAt
+    },{existing,remarks:manualRemarks.trim()});
+    for (const name of ['arrival_entries','arrival_sheets','placed_orders','ledgers']) invalidateCollectionCache(name);
+    publishReceipt(receipt);
+    window.dispatchEvent(new Event('arrival-entry-updated'));
+  };
+
   const handleSaveManualArrival = async (shouldNavigate: boolean = false) => {
     if (!arrivalModalPo) return;
     const qtyNum = parseFloat(manualArrivedQty);
@@ -511,185 +522,8 @@ export default function PendingLoadings() {
       const arrivalDate = manualArrivalDate || new Date().toISOString().split('T')[0];
       const targetMonthYear = getMonthYearFromDate(arrivalDate) || getCurrentMonthYearSheetName();
       const expectedSheetId = `sheet-${targetMonthYear.toLowerCase().replace(/[^a-z0-9]/g, '-')}`;
-      const cleanBill = manualBillNo.trim().replace(/[^a-zA-Z0-9_-]/g, '');
-      const canonicalEntryId = cleanBill 
-        ? `row-${expectedSheetId}-${cleanBill}-${po.subOrderId || Date.now()}`
-        : `row-${expectedSheetId}-manual-${Date.now()}`;
-
-      // Untombstone any previous deletions so this explicit arrival entry is NEVER blocked or filtered out
-      removeDeletedArrivalId(canonicalEntryId);
-      removeDeletedArrivalId(po.poNumber);
-      removeDeletedArrivalId(po.poNumber.toLowerCase().replace(/^#/, ''));
-      if (manualBillNo.trim()) {
-        const cBill = manualBillNo.trim().toLowerCase();
-        removeDeletedArrivalId(cBill);
-        removeDeletedArrivalId(`${po.poNumber.toLowerCase().replace(/^#/, '')}_${cBill}`);
-      }
-      if (po.subOrderId) {
-        removeDeletedArrivalId(po.subOrderId);
-        removeDeletedArrivalId(`${po.poNumber.toLowerCase().replace(/^#/, '')}_${po.subOrderId.toLowerCase()}`);
-      }
-      removeDeletedSheetId(expectedSheetId);
-      removeDeletedSheetId(targetMonthYear);
-
-      const rateNum = parseFloat(manualRate) || po.rate || 0;
-      const amountVal = qtyNum * rateNum;
-
-      // 1. Prepare new arrival entry record
-      const newArrivalRecord: any = {
-        id: canonicalEntryId,
-        date: arrivalDate,
-        purchaseOrderNo: po.poNumber,
-        mainPoNo: po.poNumber,
-        subOrderId: po.subOrderId || undefined,
-        millerName: po.supplier,
-        seller: po.supplier,
-        place: 'MIRYALGUDA',
-        brand: po.brand,
-        partyName: po.buyer,
-        noOfDays: 0,
-        noOfDayRec: 'Not Cleared',
-        area: 'APMC Market Yard',
-        billNo: manualBillNo.trim(),
-        vehicleNo: manualVehicleNo.trim(),
-        truckNo: manualVehicleNo.trim(),
-        qty: qtyNum,
-        rate: rateNum,
-        amount: amountVal.toFixed(2),
-        lh: 0,
-        lhPerQtl: 0,
-        cc: 0,
-        tds: 0,
-        shortage: 0,
-        diffIn: 0,
-        netAmt: amountVal.toFixed(2),
-        chqAm: 0,
-        chqNo: '',
-        chqDt: '',
-        bank: '',
-        isLifted: false,
-        remarks: manualRemarks.trim() || 'Manual separate arrival entry for pending PO',
-        lastUpdated: new Date().toISOString()
-      };
-
-      // 2. Insert into arrival_entry_sheets_v4 in localStorage
-      try {
-        const rawSheets = localStorage.getItem('arrival_entry_sheets_v4') || localStorage.getItem('arrival_sheets');
-        let sheets: any[] = [];
-        if (rawSheets) {
-          try { sheets = JSON.parse(rawSheets); } catch { sheets = []; }
-        }
-        if (!Array.isArray(sheets) || sheets.length === 0) {
-          const localSingle = JSON.parse(localStorage.getItem('arrival_entry_data_v4') || '[]');
-          sheets = [{ id: expectedSheetId, name: targetMonthYear, data: Array.isArray(localSingle) ? localSingle : [] }];
-        }
-
-        let sheetIdx = sheets.findIndex(s => s && (s.name?.toLowerCase() === targetMonthYear.toLowerCase() || s.id === expectedSheetId));
-        if (sheetIdx === -1) {
-          sheets.push({ id: expectedSheetId, name: targetMonthYear, data: [] });
-          sheetIdx = sheets.length - 1;
-        }
-
-        const grid = Array.isArray(sheets[sheetIdx].data) ? [...sheets[sheetIdx].data] : [];
-        const blankIdx = grid.findIndex((r: any) => !r || (!r.purchaseOrderNo && !r.partyName && !r.millerName && (!r.qty || parseFloat(r.qty) === 0)));
-        if (blankIdx !== -1) {
-          grid[blankIdx] = newArrivalRecord;
-        } else {
-          grid.push(newArrivalRecord);
-        }
-        sheets[sheetIdx].data = grid;
-        localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(sheets));
-        localStorage.setItem('arrival_entry_data_v4', JSON.stringify(grid));
-      } catch (e) {
-        console.error('Failed to update local arrival sheets:', e);
-      }
-
-      // Also persist entry in Firestore
-      setCollectionDoc('arrival_entries', canonicalEntryId, {
-        ...newArrivalRecord,
-        sheetId: expectedSheetId,
-        sheetName: targetMonthYear
-      }).catch(err => {
-        console.error('Cloud arrival entry save error:', err);
-      });
-      setCollectionDoc('arrival_sheets', expectedSheetId, {
-        id: expectedSheetId,
-        name: targetMonthYear,
-        createdAt: Date.now()
-      }).catch(() => {});
-
-      // 3. Update placed_orders in localStorage & Firestore safely via transaction
-      let updatedTargetOrder: any = null;
-      try {
-        const localPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-        if (Array.isArray(localPlaced)) {
-          const normPo = po.poNumber.toUpperCase().replace(/^#/, '');
-          const matchedOrd = localPlaced.find((ord: any) => {
-            const normParent = (ord.purchaseOrderNo || ord.id || '').toUpperCase().replace(/^#/, '');
-            return normParent === normPo || ord.id === po.id || ord.id === (po.rawOrder?.parentOrderId || po.rawOrder?.id);
-          });
-
-          if (matchedOrd) {
-            const rawSub = po.rawOrder || {};
-            const spec: SubOrderArrivalSpec = {
-              targetKey: po.subOrderId || getSubOrderStableKey(rawSub),
-              id: rawSub.id,
-              supplierSubOrderNo: rawSub.supplierSubOrderNo || po.subOrderId,
-              subOrderNo: rawSub.subOrderNo,
-              buyerRequestNo: rawSub.buyerRequestNo,
-              orderNo: rawSub.orderNo,
-              compositeKey: getSubOrderCompositeKey(rawSub),
-              arrivedQty: qtyNum,
-              settledRate: rateNum,
-              billNo: manualBillNo.trim(),
-              vehicleNo: manualVehicleNo.trim() || undefined,
-              arrivedAt: arrivalDate,
-              accumulatePartial: true
-            };
-
-            const mergeOpts = {
-              updates: [spec],
-              fallbackOrderBillNo: manualBillNo.trim(),
-              defaultArrivedAt: arrivalDate
-            };
-
-            const localOutcome = applySubOrderArrivalUpdate(matchedOrd, mergeOpts);
-            if (!localOutcome.shouldAbort && localOutcome.data) {
-              let canonicalUpdated = localOutcome.data;
-              let aborted = false;
-              try {
-                const txnRes = await runPlacedOrderTransaction(matchedOrd.id, (currentDoc) => {
-                  return applySubOrderArrivalUpdate(currentDoc, mergeOpts);
-                });
-                if (txnRes?.aborted) {
-                  aborted = true;
-                } else if (txnRes?.data) {
-                  canonicalUpdated = txnRes.data;
-                } else if (txnRes === null) {
-                  await setCollectionDoc('placed_orders', matchedOrd.id, canonicalUpdated).catch(() => {});
-                }
-              } catch {}
-
-              if (!aborted) {
-                updatedTargetOrder = canonicalUpdated;
-                const updatedPlaced = localPlaced.map((ord: any) =>
-                  ord.id === matchedOrd.id ? canonicalUpdated : ord
-                );
-                localStorage.setItem('placed_orders', JSON.stringify(updatedPlaced));
-              }
-            }
-          }
-        }
-      } catch (e) {
-        console.error('Failed to update placed_orders:', e);
-      }
-
-      // 4. Mark ledgers as arrived
-      if (updatedTargetOrder) {
-        markLedgerEntriesAsArrived(po.poNumber, updatedTargetOrder, undefined, undefined, po.subOrderId).catch(err => {
-          console.error('Ledger arrival sync error:', err);
-        });
-      }
+      await saveReceipt(po,{arrivedQty:qtyNum,settledRate:Number(manualRate||po.rate),
+        billNo:manualBillNo.trim(),vehicleNo:manualVehicleNo.trim(),arrivedAt:arrivalDate});
 
       // 5. Invalidate cache & notify views
       invalidateOperationalOrdersCache();
@@ -734,148 +568,8 @@ export default function PendingLoadings() {
       const vehicleNo = String(selectedRow.vehicleNo || selectedRow.truckNo || '').trim();
       const arrivalDate = selectedRow.date || new Date().toISOString().split('T')[0];
 
-      // 1. Update this arrival row in sheets with poNumber and subOrderId
-      try {
-        const rawSheets = localStorage.getItem('arrival_entry_sheets_v4') || localStorage.getItem('arrival_sheets');
-        if (rawSheets) {
-          const sheets = JSON.parse(rawSheets);
-          if (Array.isArray(sheets)) {
-            let modified = false;
-            sheets.forEach(s => {
-              if (Array.isArray(s.data)) {
-                s.data.forEach((r: any, idx: number) => {
-                  if (r && (r.id === selectedRow.id || (r.billNo === selectedRow.billNo && r.partyName === selectedRow.partyName && r.qty === selectedRow.qty))) {
-                    s.data[idx] = {
-                      ...r,
-                      purchaseOrderNo: po.poNumber,
-                      mainPoNo: po.poNumber,
-                      subOrderId: po.subOrderId || undefined,
-                      partyName: po.buyer,
-                      millerName: po.supplier || r.millerName,
-                      brand: po.brand || r.brand,
-                      lastUpdated: new Date().toISOString()
-                    };
-                    modified = true;
-                  }
-                });
-              }
-            });
-            if (modified) {
-              localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(sheets));
-            }
-          }
-        }
-
-        // Also update in single table
-        const single = JSON.parse(localStorage.getItem('arrival_entry_data_v4') || '[]');
-        if (Array.isArray(single)) {
-          let singleMod = false;
-          single.forEach((r: any, idx: number) => {
-            if (r && (r.id === selectedRow.id || (r.billNo === selectedRow.billNo && r.partyName === selectedRow.partyName))) {
-              single[idx] = {
-                ...r,
-                purchaseOrderNo: po.poNumber,
-                mainPoNo: po.poNumber,
-                subOrderId: po.subOrderId || undefined,
-                partyName: po.buyer,
-                millerName: po.supplier || r.millerName,
-                brand: po.brand || r.brand,
-                lastUpdated: new Date().toISOString()
-              };
-              singleMod = true;
-            }
-          });
-          if (singleMod) {
-            localStorage.setItem('arrival_entry_data_v4', JSON.stringify(single));
-          }
-        }
-      } catch (e) {
-        console.error('Failed to update arrival sheet row:', e);
-      }
-
-      // Also update in Firestore arrival_entries
-      if (selectedRow.id) {
-        setCollectionDoc('arrival_entries', selectedRow.id, {
-          ...selectedRow,
-          purchaseOrderNo: po.poNumber,
-          mainPoNo: po.poNumber,
-          subOrderId: po.subOrderId || undefined,
-          partyName: po.buyer,
-          millerName: po.supplier || selectedRow.millerName,
-          brand: po.brand || selectedRow.brand,
-          lastUpdated: new Date().toISOString()
-        }).catch(() => {});
-      }
-
-      // 2. Update placed_orders with newly linked arrived qty safely via transaction
-      let updatedTargetOrder: any = null;
-      try {
-        const localPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-        if (Array.isArray(localPlaced)) {
-          const normPo = po.poNumber.toUpperCase().replace(/^#/, '');
-          const matchedOrd = localPlaced.find((ord: any) => {
-            const normParent = (ord.purchaseOrderNo || ord.id || '').toUpperCase().replace(/^#/, '');
-            return normParent === normPo || ord.id === po.id || ord.id === (po.rawOrder?.parentOrderId || po.rawOrder?.id);
-          });
-
-          if (matchedOrd) {
-            const rawSub = po.rawOrder || {};
-            const spec: SubOrderArrivalSpec = {
-              targetKey: po.subOrderId || getSubOrderStableKey(rawSub),
-              id: rawSub.id,
-              supplierSubOrderNo: rawSub.supplierSubOrderNo || po.subOrderId,
-              subOrderNo: rawSub.subOrderNo,
-              buyerRequestNo: rawSub.buyerRequestNo,
-              orderNo: rawSub.orderNo,
-              compositeKey: getSubOrderCompositeKey(rawSub),
-              arrivedQty,
-              billNo: billNo || undefined,
-              vehicleNo: vehicleNo || undefined,
-              arrivedAt: arrivalDate,
-              accumulatePartial: true
-            };
-
-            const mergeOpts = {
-              updates: [spec],
-              fallbackOrderBillNo: billNo,
-              defaultArrivedAt: arrivalDate
-            };
-
-            const localOutcome = applySubOrderArrivalUpdate(matchedOrd, mergeOpts);
-            if (!localOutcome.shouldAbort && localOutcome.data) {
-              let canonicalUpdated = localOutcome.data;
-              let aborted = false;
-              try {
-                const txnRes = await runPlacedOrderTransaction(matchedOrd.id, (currentDoc) => {
-                  return applySubOrderArrivalUpdate(currentDoc, mergeOpts);
-                });
-                if (txnRes?.aborted) {
-                  aborted = true;
-                } else if (txnRes?.data) {
-                  canonicalUpdated = txnRes.data;
-                } else if (txnRes === null) {
-                  await setCollectionDoc('placed_orders', matchedOrd.id, canonicalUpdated).catch(() => {});
-                }
-              } catch {}
-
-              if (!aborted) {
-                updatedTargetOrder = canonicalUpdated;
-                const updatedPlaced = localPlaced.map((ord: any) =>
-                  ord.id === matchedOrd.id ? canonicalUpdated : ord
-                );
-                localStorage.setItem('placed_orders', JSON.stringify(updatedPlaced));
-              }
-            }
-          }
-        }
-      } catch (e) {
-        console.error('Failed to update placed_orders for linked arrival:', e);
-      }
-
-      // 3. Mark ledgers as arrived
-      if (updatedTargetOrder) {
-        markLedgerEntriesAsArrived(po.poNumber, updatedTargetOrder, undefined, undefined, po.subOrderId).catch(() => {});
-      }
+      await saveReceipt(po,{arrivedQty,settledRate:Number(selectedRow.rate||po.rate),
+        billNo,vehicleNo,arrivedAt:arrivalDate},selectedRow);
 
       // 4. Invalidate cache & notify
       invalidateOperationalOrdersCache();

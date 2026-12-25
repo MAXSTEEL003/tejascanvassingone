@@ -1,4 +1,5 @@
 process.env.NODE_ENV = 'test';
+process.env.NOTIFICATION_DRY_RUN = 'true';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -151,7 +152,7 @@ async function runTests() {
   const testPoId = `TEST-PO-HTML-${Date.now()}`;
   const authReq: any = {
     body: {
-      to: 'bhagwatirice@gmail.com',
+      to: 'supplier@example.com',
       supplierName: 'BHAGWATHI RICE MILLS',
       subject: `Official Purchase Order ${testPoId}`,
       htmlContent: emailHtml,
@@ -183,7 +184,8 @@ async function runTests() {
   await dispatchLayer.route.stack[0].handle(authReq, mockRes);
   assert(testStatusCode === 200, `/api/dispatch-po returns HTTP 200 (Got: ${testStatusCode})`);
   assert(testResponseBody?.success === true, "dispatch-po returns success: true");
-  assert(testResponseBody?.status === 'Sent', "dispatch-po returns status: 'Sent'");
+  assert(testResponseBody?.status === 'Simulated' && testResponseBody?.dryRun === true && testResponseBody?.isLiveSent === false,
+    'Dry-run PO dispatch must explicitly report simulated delivery');
 
   // 6. Confirm Website PDF generation and download remains fully functional
   const webPdfDoc = buildPoPdfDocument(mockOrder, mockSubOrders);

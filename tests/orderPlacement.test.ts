@@ -1,0 +1,185 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
+import { initializeApp, deleteApp } from 'firebase-admin/app';
+import { getFirestore } from 'firebase-admin/firestore';
+import { collection, doc, getDocs, setDoc, getDoc, type Firestore } from 'firebase/firestore';
+import { checkout } from '../api/storeCheckout';
+import { createManualRequest, placeGroup } from '../src/lib/orderPlacement';
+import { receiveOrder } from '../src/lib/receiveOrder';
+
+async function test() {
+  const [host, port] = (process.env.FIRESTORE_EMULATOR_HOST || '').split(':');
+  assert.equal(host, '127.0.0.1');
+  const projectId = 'demo-tejas-placement';
+  const env = await initializeTestEnvironment({
+    projectId,
+    firestore: { host, port: Number(port), rules: readFileSync('firestore.rules', 'utf8') },
+  });
+  const app = initializeApp({ projectId });
+  const admin = getFirestore(app);
+  const db = env
+    .authenticatedContext('admin', { admin: true, role: 'admin' })
+    .firestore() as unknown as Firestore;
+  const read = async (name: string, id: string) => (await getDoc(doc(db, name, id))).data();
+  const all = async (name: string) => (await getDocs(collection(db, name))).docs.map((d) => d.data());
+  try {
+    const req = 'procurement_requests',
+      po = 'placed_orders';
+    const legacy = { id: 'SO-100000', status: 'Approved', notes: 'preserve' };
+    await setDoc(doc(db, req, legacy.id), legacy);
+    const line = {
+      productId: 'first',
+      product: 'rice',
+      supplier: 'Mill',
+      qty: 10,
+      rate: 4000,
+      address: 'test',
+    };
+    const body = {
+      key: randomUUID(),
+      buyer: 'Example',
+      loadingDays: 5,
+      lines: [line, { ...line, productId: 'second', qty: 20, rate: 4600 }],
+    };
+    for (const item of body.lines)
+      await admin
+        .collection('product_inventory')
+        .doc(item.productId)
+        .set({ name: item.product, price: item.rate });
+    const user = { uid: 'buyer1' };
+    await assert.rejects(checkout(admin, user, { ...body, lines: [{ ...line, rate: 4500 }] }));
+    assert.equal((await all(req)).length, 1);
+    const [a, b, c] = await Promise.all([
+      checkout(admin, user, body),
+      checkout(admin, user, body),
+      checkout(admin, { uid: 'buyer2' }, { ...body, key: randomUUID() }),
+    ]);
+    assert.deepEqual(a.orders, b.orders);
+    assert.notEqual(a.replayed, b.replayed);
+    assert.equal(new Set([...a.orders, ...c.orders].map((o) => o.id)).size, 4);
+    assert.equal(
+      a.orders.reduce((total, r) => total + r.totalAmount, 0),
+      132000,
+    );
+    assert.deepEqual(await read(req, legacy.id), legacy);
+    await assert.rejects(checkout(admin, { uid: 'buyer2' }, body));
+    await assert.rejects(
+      checkout(admin, user, { ...body, key: randomUUID(), lines: [{ ...line, rate: 0 }] }),
+    );
+    assert.equal((await all(req)).length, 5);
+    const draft = { id: 'MO-0153', buyer: 'Example', qty: 10, rate: 10, status: 'Pending Approval' };
+    const manual = await Promise.all([createManualRequest(db, draft), createManualRequest(db, draft)]);
+    assert.equal(new Set(manual.map((m) => m.id)).size, 2);
+    console.log('PASS checkout line values, counter collision, concurrent devices, replay and invalid rates');
+    const lines = a.orders.map((o, i) => ({
+      ...o,
+      status: 'Approved',
+      subOrderId: o.id,
+      supplierSubOrderNo: 'MIL-000' + (i + 1),
+    }));
+    const group = {
+      id: 'TC-ABC234',
+      supplier: 'Mill',
+      originalOrders: lines,
+      placedAt: '2026-01-01',
+      qty: 30,
+      status: 'Awaiting Settlement',
+    };
+    await assert.rejects(placeGroup(db, group));
+    assert.equal((await read(req, lines[0].id))?.status, 'Pending Approval');
+    assert.equal(await read(po, group.id), undefined);
+    for (const l of lines) await setDoc(doc(db, req, l.id), l);
+    const occupied = { ...group, id: 'TC-TAKEN2' };
+    await setDoc(doc(db, po, occupied.id), { notes: 'preserve' });
+    await assert.rejects(placeGroup(db, occupied));
+    assert.deepEqual(await read(po, occupied.id), { notes: 'preserve' });
+    const attempts = await Promise.allSettled([
+      placeGroup(db, group),
+      placeGroup(db, { ...group, id: 'TC-OTHER2' }),
+    ]);
+    assert.equal(attempts.filter((a) => a.status === 'fulfilled').length, 1);
+    const id = (await read(req, lines[0].id))!.convertedTo;
+    assert.equal((await read(req, lines[1].id))!.convertedTo, id);
+    assert.equal((await read(req, lines[1].id))!.rate, 4600);
+    assert.equal((await all('ledgers')).length, 4);
+    assert.equal((await all(po)).length, 2);
+    console.log('PASS group conflict, source retention, ledger creation and concurrent conversion');
+    const spec = {
+      targetKey: lines[0].id,
+      id: lines[0].id,
+      arrivedQty: 4,
+      settledRate: 4000,
+      billNo: '17',
+      accumulatePartial: true,
+    };
+    const options = { updates: [spec], defaultArrivedAt: '2026-01-02' };
+    const blocked = env.unauthenticatedContext().firestore() as unknown as Firestore;
+    await assert.rejects(receiveOrder(blocked, id, options));
+    assert.equal((await all('arrival_entries')).length, 0);
+    const receipts = await Promise.allSettled([receiveOrder(db, id, options), receiveOrder(db, id, options)]);
+    const success = receipts.filter((r) => r.status === 'fulfilled');
+    if (!success.length) throw (receipts[0] as PromiseRejectedResult).reason;
+    assert.equal(success.length, 1);
+    const partial = await read(po, id);
+    assert.equal(partial?.originalOrders[0].arrivedQty, 4);
+    assert.deepEqual(partial?.originalOrders[1], lines[1]);
+    assert.equal((await all('arrival_entries')).length, 1);
+    assert.equal((await all('ledgers')).filter((l) => l.status === 'Arrived').length, 2);
+    await receiveOrder(db, id, { ...options, updates: [{ ...spec, arrivedQty: 6, billNo: '18' }] });
+    const full = await read(po, id);
+    assert.equal(full?.originalOrders[0].arrivedQty, 10);
+    const external = {
+      id: 'external',
+      qty: 20,
+      rate: 4600,
+      billNo: '17',
+      partyName: 'Example',
+      notes: 'keep',
+    };
+    await setDoc(doc(db, 'arrival_entries', external.id), external);
+    const second = {
+      ...options,
+      updates: [{ ...spec, id: lines[1].id, targetKey: lines[1].id, arrivedQty: 20, settledRate: 4600 }],
+    };
+    await assert.rejects(receiveOrder(db, id, second, { existing: { ...external, id: 'missing' } }));
+    assert.deepEqual(await read(po, id), full);
+    await receiveOrder(db, id, second, { existing: external });
+    assert.equal((await read(po, id))?.status, 'Arrived');
+    assert.equal((await read('arrival_entries', 'external'))?.notes, 'keep');
+    assert.equal((await all('arrival_entries')).length, 3);
+    const ledgers = await all('ledgers');
+    assert.equal(
+      ledgers.filter((r) => r.partyType === 'Buyer').reduce((t, r) => t + r.amount, 0),
+      132000,
+    );
+    const simple = {
+      id: 'TC-SINGLE',
+      buyer: 'Single',
+      supplier: 'Mill',
+      qty: 10,
+      rate: 4000,
+      status: 'Approved',
+    };
+    await setDoc(doc(db, po, simple.id), simple);
+    const singleOptions = {
+      defaultArrivedAt: '2026-01-05T12:00:00.000Z',
+      updates: [{ targetKey: simple.id, arrivedQty: 10, settledRate: 4000, billNo: '17' }],
+    };
+    const single = await receiveOrder(db, simple.id, singleOptions);
+    assert.equal(single.rows[0].amount, '40000.00');
+    assert.equal(single.ledgers.length, 2);
+    assert.equal(single.order.status, 'Arrived');
+    console.log(
+      'PASS atomic arrivals, failed links, partial quantities, shared bills and preserved ledger totals',
+    );
+  } finally {
+    await env.cleanup();
+    await deleteApp(app);
+  }
+}
+test().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

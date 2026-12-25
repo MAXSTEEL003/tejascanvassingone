@@ -798,10 +798,8 @@ export default function ArrivalEntry() {
                     if (isSubArrived && subBill) {
                       const exists = organized.sheets.some(s => 
                         Array.isArray(s.data) && s.data.some(r => 
-                          isMeaningfulRow(r) && (
-                            (r.subOrderId && (String(r.subOrderId).toLowerCase() === subId || r.subOrderId === `sub-${sIdx}`)) ||
-                            (r.billNo && String(r.billNo).trim().toLowerCase() === subBill.toLowerCase())
-                          )
+                          isMeaningfulRow(r) && canonical(r.mainPoNo || r.purchaseOrderNo).toLowerCase() === poId &&
+                          !!r.subOrderId && String(r.subOrderId).toLowerCase() === subId
                         )
                       );
                       if (!exists) {
@@ -821,10 +819,7 @@ export default function ArrivalEntry() {
 
                   const exists = organized.sheets.some(s => 
                     Array.isArray(s.data) && s.data.some(r => 
-                      isMeaningfulRow(r) && (
-                        (r.purchaseOrderNo && String(r.purchaseOrderNo).trim().toUpperCase() === String(order.id).trim().toUpperCase().replace(/^#/, '')) ||
-                        (r.billNo && String(r.billNo).trim().toLowerCase() === bill.toLowerCase())
-                      )
+                      isMeaningfulRow(r) && canonical(r.mainPoNo || r.purchaseOrderNo).toLowerCase() === poId
                     )
                   );
                   if (!exists) {

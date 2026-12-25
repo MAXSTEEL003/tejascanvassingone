@@ -27,6 +27,7 @@ npm exec --yes --package=firebase-tools@15.40.0 -- firebase emulators:exec \
   'env -i PATH="$PATH" NODE_ENV=test FIRESTORE_EMULATOR_HOST="$FIRESTORE_EMULATOR_HOST" bash -ec "
     node_modules/.bin/tsx tests/firestoreRulesEmulator.test.ts
     node_modules/.bin/tsx tests/arrivalTransactions.test.ts
+    node_modules/.bin/tsx tests/orderPlacement.test.ts
     node_modules/.bin/tsx tests/credentialStore.test.ts
     node_modules/.bin/tsx tests/offlineReceipts.test.ts
     node_modules/.bin/tsx tests/buyerPrivacyAndMyOrders.test.ts

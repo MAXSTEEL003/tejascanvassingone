@@ -16,6 +16,7 @@ import {
 } from './orderChronology';
 
 export interface OperationalPO {
+  orderDocumentId?: string;
   id: string;                // Unique row key
   poNumber: string;          // Purchase Order No (e.g. TC-4398)
   subOrderId?: string;
@@ -454,66 +455,6 @@ export function getNextManualOrderNumber(extraOrders?: any[]): string {
     return `MO-${String(nextIdx).padStart(4, '0')}`;
   } catch {
     return 'MO-0153';
-  }
-}
-
-/**
- * Generates sequential buyer request numbering for online store orders starting from SO-0001
- * Intelligently scans active procurement requests, placed orders, and persistent counters.
- */
-export function getNextStoreOrderNumber(extraOrders?: any[]): string {
-  try {
-    let maxIdx = 0;
-
-    const scanOrder = (o: any) => {
-      if (!o) return;
-      const str = String(o.buyerRequestNo || o.orderNo || o.subOrderNo || o.id || '');
-      const m = str.match(/SO[-_\s]*0*(\d+)/i);
-      if (m && m[1]) {
-        const num = parseInt(m[1], 10);
-        if (num > maxIdx && num < 100000) maxIdx = num;
-      }
-      if (Array.isArray(o.originalOrders)) {
-        o.originalOrders.forEach(scanOrder);
-      }
-      if (Array.isArray(o.items)) {
-        o.items.forEach(scanOrder);
-      }
-    };
-
-    if (Array.isArray(extraOrders)) {
-      extraOrders.forEach(scanOrder);
-    }
-
-    const rawProc = localStorage.getItem('procurement_requests');
-    if (rawProc) {
-      try {
-        const procs = JSON.parse(rawProc);
-        if (Array.isArray(procs)) procs.forEach(scanOrder);
-      } catch {}
-    }
-
-    const rawPlaced = localStorage.getItem('placed_orders');
-    if (rawPlaced) {
-      try {
-        const placed = JSON.parse(rawPlaced);
-        if (Array.isArray(placed)) placed.forEach(scanOrder);
-      } catch {}
-    }
-
-    if (typeof window !== 'undefined') {
-      const winPlaced = (window as any).__placedOrders || (window as any).__latestPlacedOrders;
-      if (Array.isArray(winPlaced)) winPlaced.forEach(scanOrder);
-    }
-
-    const saved = parseInt(localStorage.getItem('so_sequence_counter') || '0', 10);
-    if (!isNaN(saved) && saved > maxIdx) maxIdx = saved;
-
-    const nextIdx = maxIdx + 1;
-    localStorage.setItem('so_sequence_counter', String(nextIdx));
-    return `SO-${String(nextIdx).padStart(4, '0')}`;
-  } catch {
-    return 'SO-0001';
   }
 }
 
@@ -1199,7 +1140,7 @@ export async function fetchOperationalOrders(forceFresh = false): Promise<Operat
     const allProc = [...cloudProc, ...localProc];
     allProc.forEach((proc: any) => {
       if (!proc || !proc.id) return;
-      if (proc.status === 'Rejected' || proc.status === 'Draft Order') return;
+      if (proc.convertedTo || proc.status === 'Converted' || proc.status === 'Rejected' || proc.status === 'Draft Order') return;
       if (String(proc.id).startsWith('#ORD-99') || String(proc.id).startsWith('TC-0000') || proc.id === 'ORD-TC-1024') return;
       
       const candidateKeys = [
@@ -1396,6 +1337,7 @@ export async function fetchOperationalOrders(forceFresh = false): Promise<Operat
             difference,
             status,
             billNo,
+            orderDocumentId: ord.id,
             rawOrder: sub
           });
         });
@@ -1490,6 +1432,7 @@ export async function fetchOperationalOrders(forceFresh = false): Promise<Operat
           difference,
           status,
           billNo,
+          orderDocumentId: ord.id,
           rawOrder: ord
         });
       }

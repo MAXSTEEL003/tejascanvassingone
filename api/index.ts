@@ -55,6 +55,7 @@ import {
   getFirebaseAdminApp,
   mintFirebaseCustomToken,
 } from "./firebaseTokenVerifier.js";
+import { checkout, CheckoutConflict, InvalidCheckout } from './storeCheckout';
 import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
 import {
@@ -3518,6 +3519,21 @@ app.post(["/api/orders/repair-ledger-links", "/orders/repair-ledger-links"], asy
       code: "SERVER_ERROR",
       error: err?.message || "Failed to execute legacy PO Ledger link repair.",
     });
+  }
+});
+
+app.post(['/api/buyer/checkout','/buyer/checkout'],async (req,res)=>{
+  const admin=getFirebaseAdminApp();
+  if(!admin) return res.status(503).json({success:false});
+  const token=req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+  if(!token) return res.status(401).json({success:false});
+  const user=await getAdminAuth(admin).verifyIdToken(token,true).catch(()=>null);
+  if(!user) return res.status(401).json({success:false});
+  try {
+    const result=await checkout(getAdminFirestore(admin),user,req.body);
+    return res.json({success:true,...result});
+  } catch(error){
+    return res.status(error instanceof InvalidCheckout?400:error instanceof CheckoutConflict?409:503).json({success:false});
   }
 });
 
