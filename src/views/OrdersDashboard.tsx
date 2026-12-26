@@ -1,5 +1,5 @@
 import { loadBuyerPayments } from '../lib/loadBuyerPayments';
-import { createManualRequest, placeGroup } from '../lib/orderPlacement';
+import { AlreadyPlacedError, createManualRequest, placeGroup } from '../lib/orderPlacement';
 import React, { useState, useEffect, useMemo, Suspense } from 'react';
 import { ShoppingCart, TrendingUp, Activity, ChevronRight, MoreVertical, Package, Truck, AlertCircle, Search, Filter, CheckCircle2, ChevronDown, ChevronUp, Plus, PlusCircle, X, Lock, CreditCard, RefreshCw, Trash2, Loader2, Clock, History, Eye, ArrowUpRight, Archive, Copy, MessageSquare, User, Inbox, Check, Edit3, Calendar } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -1987,7 +1987,8 @@ export default function OrdersDashboard() {
         const ids = new Set(ledgers.map(l => l.id));
         localStorage.setItem('ledgers',JSON.stringify([...ledgers,...prior.filter((l:any)=>!ids.has(l.id))]));
       } catch { /* The cloud transaction is authoritative. */ }
-    } catch {
+    } catch (error) {
+      if (error instanceof AlreadyPlacedError) return alert(error.message);
       alert('PO placement unconfirmed. Check the approved requests, supplier and connection. Refresh before retrying.');
       return;
     }

@@ -1,4 +1,4 @@
-import { doc, runTransaction, type Firestore } from 'firebase/firestore';
+import { collection, getDocsFromServer, doc, runTransaction, type Firestore } from 'firebase/firestore';
 import { buildAutoLinkedLedgerEntriesForOrder } from '../utils/poLedgerLinkage';
 
 type Row = Record<string, any>;
@@ -10,11 +10,31 @@ export function check(
   if (!condition) throw new Error(message);
 }
 
+export class AlreadyPlacedError extends Error {}
+
+// Historical POs lack a searchable array of request IDs. Check the server
+// before placing, even if the dashboard has stale or filtered orders.
+// Concurrent placements still serialize on the request documents below.
+async function rejectPlacedSources(db: Firestore, lines: Row[]) {
+  const normalize = (id: unknown) => String(id ?? '').trim().replace(/^#/, '').toLowerCase();
+  const ids = new Set(lines.map(line => normalize(line.id)));
+  check(!ids.has('') && ids.size === lines.length);
+  const existing = await getDocsFromServer(collection(db, 'placed_orders'));
+  for (const po of existing.docs) {
+    const originals = po.data().originalOrders ?? [];
+    check(Array.isArray(originals));
+    if (originals.some(line => ids.has(normalize(line?.id)))) {
+      throw new AlreadyPlacedError(`A selected request is already on PO ${po.id}. Review it before placing another order.`);
+    }
+  }
+}
+
 // Convert approved requests exactly once. A concurrent placement retries against
 // the converted source and cannot create a second PO or replace a ledger.
 export async function placeGroup(db: Firestore, order: Row) {
   const lines: Row[] = order.originalOrders;
   check(lines.length && new Set(lines.map((r) => r.id)).size === lines.length);
+  await rejectPlacedSources(db, lines);
   const { newEntries } = buildAutoLinkedLedgerEntriesForOrder(order, []);
   check(
     newEntries.length === 2 * lines.length && new Set(newEntries.map((r) => r.id)).size === newEntries.length,
@@ -35,7 +55,7 @@ export async function placeGroup(db: Firestore, order: Row) {
         line = lines[i];
       check(
         current &&
-          !current.convertedTo &&
+          !current.convertedTo && !current.isArchived &&
           ['Approved', 'Accepted', 'Awaiting Grouping'].includes(current.status),
       );
       check(!current.id || current.id === line.id);

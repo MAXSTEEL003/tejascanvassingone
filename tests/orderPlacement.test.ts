@@ -101,6 +101,17 @@ async function test() {
     await setDoc(doc(db, po, occupied.id), { notes: 'preserve' });
     await assert.rejects(placeGroup(db, occupied));
     assert.deepEqual(await read(po, occupied.id), { notes: 'preserve' });
+    const historical = { ...lines[0], id: 'legacy-source' };
+    await setDoc(doc(db, req, historical.id), historical);
+    await env.withSecurityRulesDisabled(async ctx => {
+      await ctx.firestore().collection(po).doc(occupied.id).update({
+        originalOrders: [{ ...historical, id: '#LEGACY-SOURCE' }],
+      });
+    });
+    await assert.rejects(placeGroup(db, { ...group, originalOrders: [historical, lines[1]] }), /already on PO/);
+    assert.deepEqual(await read(req, historical.id), historical);
+    assert.equal((await all('ledgers')).length, 0);
+    assert.equal(await read(po, group.id), undefined);
     const attempts = await Promise.allSettled([
       placeGroup(db, group),
       placeGroup(db, { ...group, id: 'TC-OTHER2' }),
