@@ -38,3 +38,23 @@ Grouped placement checks existing originalOrders IDs against the server before
 the normal atomic conversion. This incurs one collection read per attempt because
 older POs lack a queryable source-ID index. It protects this app path only.
 Concurrent placements through this path also contend on the same request document.
+
+## Private preflight in Cloud Shell
+
+Run `python3 scripts/ledger_preflight.py auto REVIEWED_DIGEST` where the previous
+Cloud Shell backup still exists. Use the SHA-256 of the exact reviewed audit JSON.
+The previous compressed file is checked against its saved checksum and its
+sanitized projection is compared with the reviewed audit. Keep an independent
+copy of both snapshots. Checksums alone do not establish authenticity.
+
+Type BACKUP for a fresh read-only export. Normal quota and time limits apply.
+After a successful resumed export, use `--fresh PATH_TO_NEW_BACKUP_FOLDER`
+to compare without reading Firestore again. This flag checks snapshot order,
+not age. Never treat these files as proof of current live versions at write time.
+
+This check compares all exported financial documents including update times,
+regenerates the line proposals and flags likely tests, missing parties and
+ambiguous ledger links. It is specific to the first reviewed batch. Names
+are not unique identifiers. Check the private HTML locally against original
+invoices or business records. Never share that report or the private backups.
+No check deploys, creates ledger entries or edits orders.
