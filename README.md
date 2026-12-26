@@ -1,3 +1,9 @@
+## Resume in Codex from either PC
+
+Select `release/tejas-production-readiness` when starting a new task. Say **Home** or **Office** to run the project startup check. To run it directly use `bash scripts/resume.sh` in the repository root.
+
+The check fetches branches and fast-forwards a clean development checkout. It stops for a different branch, local edits or unpushed commits. Keep unfinished sessions open until their intended changes are pushed. Compare the reported commit on both PCs. Stashes, ignored files, private backups and conversation history are outside this Git handoff.
+
 <div align="center">
 <img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
 </div>
