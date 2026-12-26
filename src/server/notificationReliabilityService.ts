@@ -269,6 +269,12 @@ export interface DispatchOrderNotificationsResult {
 export const DEFAULT_LEASE_MS = 45_000;
 export const MAX_WA_BATCH_CONCURRENCY = 2;
 export const MAX_AUTO_RECOVERY_ATTEMPTS = 3;
+export function recoverable(j:NotificationJobRecord,now:number) {
+  if((j.attemptCount||0)>=MAX_AUTO_RECOVERY_ATTEMPTS || j.uncertain || isOfflinePlacedOrder(undefined,j.orderId,j.poNumber)) return false;
+  if(j.status==='Sending') return !!j.leaseExpiresAt && Date.parse(j.leaseExpiresAt)<=now;
+  return (j.attemptCount||0)<MAX_AUTO_RECOVERY_ATTEMPTS &&
+    (j.status==='Queued'||(j.status==='Failed'&&j.retryable));
+}
 
 export class DurableStorageUnavailableError extends Error {
   readonly code = "DURABLE_STORAGE_UNAVAILABLE";
@@ -680,17 +686,7 @@ export function createInMemoryNotificationAdapter(
     listRecoverableJobs: async (nowIso, limit = 25) => {
       const nowMs = Date.parse(nowIso) || Date.now();
       return Array.from(state.jobs.values())
-        .filter((j) => {
-          if (j.uncertain || j.status === "Uncertain") return false;
-          if (j.status === "Queued") return true;
-          if (j.status === "Failed" && j.retryable && (j.attemptCount || 0) < MAX_AUTO_RECOVERY_ATTEMPTS) {
-            return true;
-          }
-          if (j.status === "Sending" && j.leaseExpiresAt) {
-            return (Date.parse(j.leaseExpiresAt) || 0) <= nowMs;
-          }
-          return false;
-        })
+        .filter(j=>recoverable(j,nowMs))
         .slice(0, limit);
     },
   };
@@ -710,8 +706,7 @@ function getAdminFirestoreDb() {
  * `notification_jobs`, and `notification_logs`.
  * Returns null if Firebase Admin credentials are not configured in this environment.
  */
-export function createFirebaseAdminNotificationAdapter(): NotificationPersistenceAdapter | null {
-  const adminDb = getAdminFirestoreDb();
+export function createFirebaseAdminNotificationAdapter(adminDb=getAdminFirestoreDb()): NotificationPersistenceAdapter | null {
   if (!adminDb) return null;
 
   return {
@@ -835,35 +830,26 @@ export function createFirebaseAdminNotificationAdapter(): NotificationPersistenc
     },
     listRecoverableJobs: async (nowIso, limit = 25) => {
       const nowMs = Date.parse(nowIso) || Date.now();
-      const [queuedSnap, sendingSnap, failedSnap] = await Promise.all([
-        adminDb.collection("notification_jobs").where("status", "==", "Queued").limit(limit).get(),
-        adminDb.collection("notification_jobs").where("status", "==", "Sending").limit(limit).get(),
-        adminDb.collection("notification_jobs").where("status", "==", "Failed").limit(limit).get(),
-      ]);
-      const seen = new Set<string>();
-      const results: NotificationJobRecord[] = [];
-      const pushUnique = (d: FirebaseFirestore.QueryDocumentSnapshot) => {
-        if (seen.has(d.id)) return;
-        const j = { id: d.id, ...d.data() } as NotificationJobRecord;
-        if (j.uncertain || j.status === "Uncertain") return;
-        seen.add(d.id);
-        results.push(j);
-      };
-
-      queuedSnap.docs.forEach(pushUnique);
-      sendingSnap.docs.forEach((d) => {
-        const j = { id: d.id, ...d.data() } as NotificationJobRecord;
-        if (!j.uncertain && j.leaseExpiresAt && (Date.parse(j.leaseExpiresAt) || 0) <= nowMs) {
-          pushUnique(d);
+      const pages = await Promise.all(['Queued','Sending','Failed'].map(async status=>{
+        const base=adminDb.collection('notification_jobs').where('status','==',status).limit(Math.max(25,limit));
+        const found:NotificationJobRecord[]=[];
+        let cursor:FirebaseFirestore.QueryDocumentSnapshot | undefined;
+        while(found.length<limit) {
+          const page=await (cursor?base.startAfter(cursor):base).get();
+          for(const d of page.docs) {
+            const job={...d.data(),id:d.id} as NotificationJobRecord;
+            if(!recoverable(job,nowMs)) continue;
+            const order = job.orderId ? (await adminDb.collection('placed_orders').doc(job.orderId).get()).data() : undefined;
+            if(!isOfflinePlacedOrder(order,job.orderId,job.poNumber)) found.push(job);
+            if(found.length===limit) break;
+          }
+          if(page.size<Math.max(25,limit)) break;
+          cursor=page.docs[page.size-1];
         }
-      });
-      failedSnap.docs.forEach((d) => {
-        const j = { id: d.id, ...d.data() } as NotificationJobRecord;
-        if (!j.uncertain && j.retryable && (j.attemptCount || 0) < MAX_AUTO_RECOVERY_ATTEMPTS) {
-          pushUnique(d);
-        }
-      });
-      return results.slice(0, limit);
+        return found;
+      }));
+      return [...new Map(pages.flat().map(j=>[j.id,j])).values()]
+        .sort((a,b)=>String(a.updatedAt||a.createdAt).localeCompare(String(b.updatedAt||b.createdAt))).slice(0,limit);
     },
   };
 }

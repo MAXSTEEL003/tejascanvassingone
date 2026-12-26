@@ -1,3 +1,5 @@
+import { acknowledgeDrafts, commitDrafts, type Draft } from '../lib/arrivalWrites';
+import { auth } from '../lib/firebase';
 import { SettlementError } from '../lib/settlement';
 import { cacheCommitted, changedRows, commitArrivals, uniqueArrival, linkedOrder, canonical } from '../lib/arrivalTransactions';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
@@ -49,7 +51,7 @@ import { useNavigate } from 'react-router-dom';
 import { getVerifiedUserRole } from '../lib/auth';
 import { cn, formatINR, getRegisteredSuppliers, getRegisteredBuyerNames, getRegisteredBuyers, sanitizeSupplierName, addDeletedSheetIds, getDeletedSheetIds } from '../lib/utils';
 import { getCollectionDocs, setCollectionDoc, deleteCollectionDoc, db, invalidateCollectionCache, autoCreateArrivalEntryForIncomingLog } from '../lib/firebase';
-import { doc, runTransaction, getDoc } from 'firebase/firestore';
+import { doc, getDoc } from 'firebase/firestore';
 import BillPhotoModal from '../components/BillPhotoModal';
 import ArrivalPaymentModal, { PaymentEntryData } from '../components/ArrivalPaymentModal';
 
@@ -410,7 +412,39 @@ export default function ArrivalEntry() {
   // Autosave and Firestore sync status
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'failed'>('saved');
   const [lastSavedTime, setLastSavedTime] = useState<string>('');
-  const dirtyRowIds = useRef<Set<string>>(new Set());
+  const [owner,setOwner]=useState(auth.currentUser?.uid);
+  useEffect(()=>auth.onAuthStateChanged(user=>setOwner(user?.uid)),[]);
+  const draftKey = owner ? 'arrival-drafts-v1:' + owner : '';
+  const drafts = useRef(new Map<string,Draft>());
+  const dirtyRowIds = useRef(new Set<string>());
+  const saving = useRef(false);
+  const [saveGeneration, scheduleSave] = React.useReducer((n:number)=>n+1,0);
+  const [saveError, setSaveError] = useState('');
+  const persistDrafts = useCallback(() => {
+    if (!draftKey) return;
+    try {
+      if (drafts.current.size) localStorage.setItem(draftKey,JSON.stringify([...drafts.current]));
+      else localStorage.removeItem(draftKey);
+    } catch { setSaveError('Local draft storage unavailable. Keep this page open.'); }
+  },[draftKey]);
+  useEffect(()=>{
+    drafts.current=new Map();
+    dirtyRowIds.current.clear();
+    if (!draftKey) return;
+    const raw=localStorage.getItem(draftKey);
+    if (!raw) return;
+    try {
+      drafts.current=new Map(JSON.parse(raw));
+      setSheets(prev=>prev.map(sheet=>{
+        const rows=sheet.data.map(r=>drafts.current.get(r?.id)?.row??r);
+        for(const draft of drafts.current.values()) if(draft.sheetId===sheet.id && !rows.some(r=>r.id===draft.row.id)) rows.push(draft.row);
+        return {...sheet,data:rows};
+      }));
+      dirtyRowIds.current=new Set(drafts.current.keys());
+      setSaveStatus('failed');
+      setSaveError('Unsaved drafts from your last session. Retry to check for conflicts.');
+    } catch { setSaveStatus('failed'); setSaveError('Draft recovery failed. Preserve this device for review.'); }
+  },[draftKey]);
 
   // Virtualization Scroll State
   const [scrollTop, setScrollTop] = useState(0);
@@ -651,6 +685,7 @@ export default function ArrivalEntry() {
       setStakeholdersVersion(v => v + 1);
     };
     const handleArrivalDataUpdated = () => {
+      if (drafts.current.size) return;
       try {
         const raw = localStorage.getItem('arrival_entry_sheets_v4');
         if (raw) {
@@ -689,7 +724,7 @@ export default function ArrivalEntry() {
           getCollectionDocs('arrival_sheets').catch(() => []),
           getDoc(doc(db, 'app_metadata', 'deleted_arrival_sheets')).catch(() => null)
         ]);
-        if (!isMounted) return;
+        if (!isMounted || drafts.current.size) return;
 
         // Sync tombstones from Firestore app_metadata if present
         if (deletedSheetsDoc && typeof deletedSheetsDoc.data === 'function') {
@@ -905,33 +940,30 @@ export default function ArrivalEntry() {
 
   // Set Data Helper (updates local state & marks dirty)
   const setData = useCallback((newDataOrFn: any[] | ((prev: any[]) => any[])) => {
-    setSheets(prevSheets => {
-      const updated = prevSheets.map(s => {
-        if (s.id === currentSheetId) {
-          const resolved = typeof newDataOrFn === 'function' ? newDataOrFn(s.data) : newDataOrFn;
-          return { ...s, data: resolved.map((r:any, i:number) => {
-            if (!r) return r;
-            if (!isMeaningfulRow(r)) {
-              const previous = s.data[i]?.id === r.id ? s.data[i] : undefined;
-              return previous && isMeaningfulRow(previous) ? previous : r;
-            }
-            if (!String(r.id).startsWith('row-empty-')) return r;
-            const id = 'row-' + crypto.randomUUID();
-            dirtyRowIds.current.delete(r.id);
-            dirtyRowIds.current.add(id);
-            return {...r,id,sheetId:s.id};
-          }) };
-        }
-        return s;
-      });
-      localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(updated));
-      const activeSheet = updated.find(s => s.id === currentSheetId);
-      if (activeSheet) {
-        localStorage.setItem('arrival_entry_data_v4', JSON.stringify(activeSheet.data));
-      }
-      return updated;
+    if (!owner || auth.currentUser?.uid!==owner) return alert('Wait for sign-in before editing.');
+    const previous = new Map(data.map(r=>[r?.id,r]));
+    const next = typeof newDataOrFn === 'function' ? newDataOrFn(data) : newDataOrFn;
+    const rows = next.map(r=>{
+      if (!r) return r;
+      const old = previous.get(r.id);
+      if (!isMeaningfulRow(r)) return old && isMeaningfulRow(old) ? old : r;
+      if (JSON.stringify(r) === JSON.stringify(old)) return r;
+      const blank = String(r.id).startsWith('row-empty-');
+      const id = blank ? 'row-'+crypto.randomUUID() : r.id;
+      const prior = drafts.current.get(id);
+      const before = prior ? prior.before : blank || !old || !isMeaningfulRow(old) ? null : old;
+      const row = {...r,id,sheetId:currentSheetId};
+      drafts.current.set(id,{before,row,sheetId:currentSheetId,sheetName:currentSheet.name});
+      return row;
     });
-  }, [currentSheetId]);
+    dirtyRowIds.current=new Set(drafts.current.keys());
+    setSheets(prev=>prev.map(s=>s.id===currentSheetId ? {...s,data:rows}:s));
+    if (drafts.current.size) {
+      persistDrafts();
+      setSaveStatus('saving');
+      scheduleSave();
+    }
+  }, [currentSheetId,currentSheet.name,data,persistDrafts]);
 
   // Undo / Redo actions
   const saveToHistory = useCallback(() => {
@@ -957,58 +989,48 @@ export default function ArrivalEntry() {
     }
   }, [redoStack, data, setData]);
 
-  // Debounced Autosave for Dirty Rows & Deletions
-  useEffect(() => {
-    if (dirtyRowIds.current.size === 0) return;
-
-    setSaveStatus('saving');
-    const timer = setTimeout(async () => {
+  // A single writer drains immutable snapshots across sheets. Later edits stay queued.
+  useEffect(()=>{
+    if (!saveGeneration || !drafts.current.size) return;
+    const timer=setTimeout(async()=>{
+      if (saving.current) return;
+      saving.current=true;
+      setSaveStatus('saving');
       try {
-        const dirtyIds = new Set(dirtyRowIds.current);
-        const rowsToSave = data.filter(r => r && r.id && dirtyIds.has(r.id));
-        const meaningfulRows = rowsToSave.filter(r => isMeaningfulRow(r));
-        // Clearing cells must never become an implicit cloud delete. The explicit
-        // Delete action checks the PO, ledger and arrival together.
-        if (meaningfulRows.length) {
-          await runTransaction(db, async tx => {
-            const refs = meaningfulRows.map(r => doc(db,'arrival_entries',canonical(r.id)));
-            const snaps = await Promise.all(refs.map(ref => tx.get(ref)));
-            snaps.forEach((snap,i) => {
-              const row = meaningfulRows[i];
-              const prior = snap.data();
-              if (prior?.paymentBaseline) {
-                const protectedFields = ['amount', 'netAmt', 'lh', 'cc', 'tds', 'shortage', 'diffIn', 'chqAm',
-                  'bank', 'chqDt', 'chqNo', 'noOfDayRec', 'billNo', 'purchaseOrderNo', 'mainPoNo', 'subOrderId'];
-                if (protectedFields.some(field => String(prior[field] ?? '') !== String(row[field] ?? ''))) {
-                  throw new SettlementError('Reverse the recorded payment before changing the bill or its deductions.');
-                }
-              }
-              if ((prior?.paymentRevision ?? 0) !== (row.paymentRevision ?? 0) ||
-                  (prior?.sheetId && prior.sheetId !== currentSheetId)) {
-                throw new Error('Arrival changed on another device. Refresh before editing.');
-              }
-              tx.set(refs[i],{...row,id:snap.id,sheetId:currentSheetId,sheetName:currentSheet.name,lastUpdated:Date.now()},{merge:true});
-            });
-          });
+        while (drafts.current.size) {
+          const sent=[...drafts.current.values()].slice(0,100);
+          if(!owner || auth.currentUser?.uid!==owner) throw new Error('Sign in as the draft owner before saving.');
+          const saved=await commitDrafts(db,sent);
+          if(auth.currentUser?.uid!==owner) return;
+          const results=acknowledgeDrafts(drafts.current,sent,saved);
+          dirtyRowIds.current=new Set(drafts.current.keys());
+          persistDrafts();
           invalidateCollectionCache('arrival_entries');
+          setSheets(prev=>prev.map(s=>({...s,data:s.data.map(r=>drafts.current.get(r?.id)?.row ?? results.get(r?.id) ?? r)})));
+          for (const name of ['arrival_entry_sheets_v4','arrival_sheets','arrival_entry_data_v4']) {
+            const raw=localStorage.getItem(name);
+            if (!raw) continue;
+            const items=JSON.parse(raw);
+            const merge=(rows:any[],id?:string)=>{
+              const byId=new Map(saved.filter(r=>r.sheetId===id).map(r=>[r.id,r]));
+              const next=rows.map(r=>{const updated=byId.get(r?.id);byId.delete(r?.id);return updated??r});
+              return [...next,...byId.values()];
+            };
+            const next=name==='arrival_entry_data_v4' ? items.map((r:any)=>saved.find(x=>x.id===r?.id)??r)
+              : items.map((s:any)=>({...s,data:merge(s.data??[],s.id)}));
+            localStorage.setItem(name,JSON.stringify(next));
+          }
         }
-
-        dirtyRowIds.current.clear();
         setSaveStatus('saved');
-        const now = new Date();
-        setLastSavedTime(`${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`);
-        try {
-          window.dispatchEvent(new CustomEvent('arrival-entry-updated'));
-        } catch (e) {}
+        setSaveError('');
+        setLastSavedTime(new Date().toLocaleTimeString());
       } catch (err) {
-        if (err instanceof SettlementError) alert(err.message);
-        console.error('Autosave batch commit error:', err);
+        setSaveError(err instanceof Error ? err.message : 'Save failed. Your draft is retained.');
         setSaveStatus('failed');
-      }
-    }, 1500);
-
-    return () => clearTimeout(timer);
-  }, [data, currentSheetId, currentSheet.name]);
+      } finally {saving.current=false}
+    },600);
+    return ()=>clearTimeout(timer);
+  },[saveGeneration,persistDrafts]);
 
   // Handle cell edit commit - supports rowId string or row index number
   const handleUpdateCell = useCallback((rowIdentifier: string | number, colId: string, val: any) => {
@@ -1118,7 +1140,6 @@ export default function ArrivalEntry() {
     row = recalculateRowBusinessLogic(row, colId);
 
     newData[idx] = row;
-    if (row.id) dirtyRowIds.current.add(row.id);
     setData(newData);
   }, [data, saveToHistory, setData]);
 
@@ -1728,7 +1749,6 @@ export default function ArrivalEntry() {
         const pasteColId = (minC === maxC && visibleColumns[minC]) ? visibleColumns[minC].id : undefined;
         rowObj = recalculateRowBusinessLogic(rowObj, pasteColId);
         nextData[r] = rowObj;
-        if (rowObj.id) dirtyRowIds.current.add(rowObj.id);
       }
       setData(nextData);
       setCopiedRange(null);
@@ -1765,7 +1785,6 @@ export default function ArrivalEntry() {
 
       rowObj = recalculateRowBusinessLogic(rowObj);
       nextData[targetR] = rowObj;
-      if (rowObj.id) dirtyRowIds.current.add(rowObj.id);
       pastedRows++;
     });
 
@@ -1829,7 +1848,6 @@ export default function ArrivalEntry() {
 
       rowObj = recalculateRowBusinessLogic(rowObj);
       nextData[targetR] = rowObj;
-      if (rowObj.id) dirtyRowIds.current.add(rowObj.id);
       modifiedCount++;
     }
 
@@ -1874,7 +1892,6 @@ export default function ArrivalEntry() {
 
       rowObj = recalculateRowBusinessLogic(rowObj);
       nextData[targetR] = rowObj;
-      if (rowObj.id) dirtyRowIds.current.add(rowObj.id);
       modifiedCount++;
     }
 
@@ -2332,7 +2349,6 @@ export default function ArrivalEntry() {
           const recalculated = recalculateRowBusinessLogic(updatedRow, deleteColId);
           nextData[realIdx] = recalculated;
           if (recalculated.id) {
-            dirtyRowIds.current.add(recalculated.id);
           }
         }
         setData(nextData);
@@ -2374,7 +2390,6 @@ export default function ArrivalEntry() {
 
     newData.splice(insertDataIdx, 0, newRow);
     setData(newData);
-    dirtyRowIds.current.add(newId);
 
     const targetViewIdx = Math.min(newData.length - 1, Math.max(0, insertDataIdx));
     const targetCol = activeCell ? activeCell.c : 0;
@@ -3241,7 +3256,7 @@ export default function ArrivalEntry() {
                 )}
                 {saveStatus === 'failed' && (
                   <span className="flex items-center gap-1 text-rose-600 border-rose-500/30 bg-rose-500/10 px-2 py-0.5 rounded-full">
-                    <AlertTriangle className="w-3 h-3" /> Save Failed
+                    <AlertTriangle className="w-3 h-3" /> {saveError} <button onClick={()=>scheduleSave()}>Retry</button>
                   </span>
                 )}
               </div>
@@ -4909,7 +4924,7 @@ export default function ArrivalEntry() {
       </AnimatePresence>
 
       {/* Excel / CSV Import Modal */}
-      <ExcelImportModal
+      <ExcelImportModal sheets={sheets}
         isOpen={isImportModalOpen}
         onClose={() => setIsImportModalOpen(false)}
         currentSheetId={currentSheetId}
@@ -4918,21 +4933,8 @@ export default function ArrivalEntry() {
           // Stable sort imported rows oldest to newest by Arrival Date
           const sortedImported = sortArrivalRowsOldestToNewest(importedRows).map(normalizeRowDaysAndStatus);
 
-          // Determine target sheet:
-          // 1. If targetSheetNameParam was explicitly provided from the Excel tab/sheet, prefer it.
-          // 2. Otherwise use the active currentSheet.
-          let resolvedTargetName = targetSheetNameParam || currentSheet.name;
-          let targetSheetIdToActivate = currentSheetId;
-
-          // Check if a sheet with this name already exists
-          const existingSheet = sheets.find(s => s.name.toLowerCase() === resolvedTargetName.toLowerCase());
-          if (existingSheet) {
-            resolvedTargetName = existingSheet.name;
-            targetSheetIdToActivate = existingSheet.id;
-          } else {
-            targetSheetIdToActivate = `sheet-${resolvedTargetName.toLowerCase().replace(/[^a-z0-9]/g, '-')}`;
-          }
-
+          const resolvedTargetName = sortedImported[0].sheetName || targetSheetNameParam || currentSheet.name;
+          const targetSheetIdToActivate = sortedImported[0].sheetId || currentSheetId;
           // Ensure every imported row is assigned to the target sheet
           const preparedImported = sortedImported.map((row, rIdx) => ({
             ...row,
@@ -4943,9 +4945,9 @@ export default function ArrivalEntry() {
 
           // Update sheets directly and preserve all rows without scattering or dropping!
           setSheets(prevSheets => {
-            const targetSheet = prevSheets.find(s => s.id === targetSheetIdToActivate || s.name.toLowerCase() === resolvedTargetName.toLowerCase());
+            const targetSheet = prevSheets.find(s => s.id === targetSheetIdToActivate);
             const currentNonEmpty = (targetSheet?.data || []).filter(r => isMeaningfulRow(r));
-            const baseCurrent = mode === 'overwrite' ? [] : currentNonEmpty;
+            const baseCurrent = currentNonEmpty.filter(r=>!preparedImported.some(item=>item.id===r.id));
 
             const finalMeaningful = [...baseCurrent, ...preparedImported];
             const emptyPaddingCount = Math.max(0, INITIAL_ROWS - finalMeaningful.length);
@@ -4962,7 +4964,7 @@ export default function ArrivalEntry() {
 
             let found = false;
             const nextSheets = prevSheets.map(s => {
-              if (s.id === targetSheetIdToActivate || s.name.toLowerCase() === resolvedTargetName.toLowerCase()) {
+              if (s.id === targetSheetIdToActivate) {
                 found = true;
                 return {
                   ...s,
@@ -4987,12 +4989,6 @@ export default function ArrivalEntry() {
             return nextSheets;
           });
 
-          // Persist target sheet definition to Firestore arrival_sheets
-          setCollectionDoc('arrival_sheets', targetSheetIdToActivate, {
-            id: targetSheetIdToActivate,
-            name: resolvedTargetName,
-            createdAt: Date.now()
-          }).catch(() => {});
           invalidateCollectionCache('arrival_sheets');
 
           // Switch active sheet to the one containing the imported rows

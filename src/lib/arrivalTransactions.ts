@@ -1,3 +1,5 @@
+import { markMembership, membershipKeys } from './arrivalWrites';
+import { getDocFromServer, serverTimestamp } from 'firebase/firestore';
 import { confirmed, settle, type Payment } from './settlement';
 import {
   collection,
@@ -120,9 +122,28 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
   // the complete membership of that sheet, including arrivals without a PO.
   const arrivals = collection(db, 'arrival_entries');
   const peers = new Map<string, QueryDocumentSnapshot>();
+  const tokens = await Promise.all(
+    [...new Set([...rows, ...(sheet ? [{ sheetId: sheet }] : [])].flatMap(membershipKeys))].map((id) =>
+      getDocFromServer(doc(db, 'arrival_membership', id)),
+    ),
+  );
   const aliases = new Set<string>();
   for (const [stored, id] of orderIds) {
-    for (const value of [stored, id, id.toUpperCase(), id.toLowerCase()]) {
+    let variants = ['', '#'];
+    for (const char of id) {
+      if (variants.length >= 32) {
+        for (const prefix of variants)
+          for (const field of ['purchaseOrderNo', 'mainPoNo']) {
+            const page = await getDocsFromServer(
+              query(arrivals, where(field, '>=', prefix), where(field, '<=', prefix + '\uf8ff')),
+            );
+            for (const d of page.docs) if (same(po(d.data()), id)) peers.set(d.id, d);
+          }
+        break;
+      }
+      variants = [...new Set(variants.flatMap((v) => [v + char.toUpperCase(), v + char.toLowerCase()]))];
+    }
+    for (const value of [stored, id, ...variants]) {
       aliases.add(value);
       aliases.add('#' + value);
     }
@@ -157,6 +178,9 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
     }
   }
   return runTransaction(db, async (tx) => {
+    for (const token of tokens)
+      requireMatch((await tx.get(token.ref)).data()?.version === token.data()?.version);
+    const archive = new Map<string, Row>();
     const orders = new Map<string, Row>();
     const patches = new Map<string, Row>();
     const updates = new Map<string, Row | null>();
@@ -169,11 +193,12 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
       requireMatch(!snap.data().id || canonical(snap.data().id) === id);
       return snap.data();
     };
-    if (sheet) await read('arrival_sheets', sheet);
+    const sheetRecord = sheet ? await read('arrival_sheets', sheet) : null;
     for (const selected of rows) {
       const id = key(selected.id);
       const row = await read('arrival_entries', id);
       verifyRow(selected, row);
+      if (deleting) archive.set(id, row);
       if (sheet) requireMatch(row.sheetId === sheet);
       if (
         deleting &&
@@ -232,6 +257,32 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
               if (grouped) Object.assign(patch.originalOrders[index], reset);
               else Object.assign(patch, reset);
             }
+          } else if (target.arrivedQty != null || siblings.some((s) => s.qty != null)) {
+            const arrivedQty = siblings.reduce((sum, s) => sum + Number(s.qty), 0);
+            requireMatch(siblings.every((s) => Number(s.qty) > 0) && Number.isFinite(arrivedQty));
+            const billNo = siblings.at(-1)?.billNo || '';
+            const partial = {
+              arrivedQty,
+              billNo,
+              lh: siblings.reduce((sum, s) => sum + Number(s.lh || 0), 0),
+              actualSupplierBillNo: billNo,
+              status: 'Partial Arrival',
+              isArrived: false,
+              progress: Math.max(
+                50,
+                Math.min(99, Math.round((100 * arrivedQty) / (Number(target.qty) || arrivedQty))),
+              ),
+            };
+            patch = grouped
+              ? {
+                  status: 'Partial Arrival',
+                  isArrived: false,
+                  progress: 50,
+                  originalOrders: order.originalOrders.map((s: Row, i: number) =>
+                    i === index ? { ...s, ...partial } : s,
+                  ),
+                }
+              : partial;
           }
           // Split deliveries may use a pending ledger ID instead of the original PO ID.
           const { canonicalOrder } = buildAutoLinkedLedgerEntriesForOrder({ ...order, id: orderId }, []);
@@ -281,7 +332,7 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
         }
         if (receipt || (siblings.length && target.arrivalPayments)) {
           const deliveries = [...siblings, ...(receipt ? [{ ...row, ...receipt, id }] : [])];
-          const received = target.status !== 'Partial Arrival' && deliveries.every(confirmed);
+          const received = !deleting && target.status !== 'Partial Arrival' && deliveries.every(confirmed);
           const paid = deliveries.reduce((sum, d) => sum + Math.round(Number(d.chqAm || 0) * 100), 0);
           requireMatch(Number.isSafeInteger(paid) && paid >= 0);
           const fields = {
@@ -305,11 +356,12 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
           };
           patch = grouped
             ? {
-                originalOrders: order.originalOrders.map((s: Row, i: number) =>
+                ...patch,
+                originalOrders: (patch.originalOrders || order.originalOrders).map((s: Row, i: number) =>
                   i === index ? { ...s, ...fields } : s,
                 ),
               }
-            : fields;
+            : { ...patch, ...fields };
         }
         orders.set(orderId, { ...order, ...patch, id: orderId });
         if (Object.keys(patch).length) patches.set(orderId, { ...patches.get(orderId), ...patch });
@@ -353,6 +405,34 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
             : null,
       );
     }
+    for (const [sourceId, record] of archive)
+      tx.set(doc(collection(db, 'financial_archive')), {
+        kind: 'arrival_entries',
+        sourceId,
+        record,
+        archivedAt: serverTimestamp(),
+      });
+    markMembership(db, tx, [...archive.values()]);
+    for (const [purchaseOrderNo, order] of orders) {
+      const closed = order.originalOrders?.length
+        ? order.originalOrders.every((s: Row) => s.paymentStatus === 'Received')
+        : order.paymentStatus === 'Received';
+      const closedLines = (order.originalOrders || [])
+        .filter((s: Row) => s.paymentStatus === 'Received')
+        .flatMap((s: Row) => [s.id, s.subOrderId, s.subOrderNo, s.supplierSubOrderNo])
+        .filter(Boolean)
+        .map((id: string) => canonical(id).toUpperCase());
+      tx.set(
+        doc(db, 'arrival_membership', membershipKeys({ purchaseOrderNo })[0]),
+        { closed, closedLines, version: crypto.randomUUID() },
+        { merge: true },
+      );
+    }
+    if (sheet)
+      tx.set(doc(db, 'arrival_membership', membershipKeys({ sheetId: sheet })[0]), {
+        archived: true,
+        version: crypto.randomUUID(),
+      });
     for (const id of ledgers) tx.update(doc(db, 'ledgers', id), { status: 'Placed' });
     for (const [id, patch] of patches) tx.update(doc(db, 'placed_orders', id), patch);
     for (const [id, patch] of updates) {
@@ -361,7 +441,15 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
       else tx.delete(ref);
     }
     for (const [id, item] of registry) if (item) tx.set(doc(db, 'patti_cleared_registry', id), item);
-    if (sheet) tx.delete(doc(db, 'arrival_sheets', sheet));
+    if (sheet) {
+      tx.set(doc(collection(db, 'financial_archive')), {
+        kind: 'arrival_sheets',
+        sourceId: sheet,
+        record: sheetRecord,
+        archivedAt: serverTimestamp(),
+      });
+      tx.delete(doc(db, 'arrival_sheets', sheet));
+    }
     return { updates, orders, registry, ledgers };
   });
 }

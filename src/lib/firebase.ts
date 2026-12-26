@@ -1,3 +1,5 @@
+import {parkFinancialCache,restoreFinancialCache} from './financialCache';
+import {checkMembership,markMembership} from './arrivalWrites';
 import { publicProfile, clearLegacyProfileSecrets } from '../utils/profilePrivacy';
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, connectAuthEmulator } from 'firebase/auth';
@@ -354,6 +356,7 @@ const CACHE_TTL_MS = 60000; // 60-second in-memory freshness window
 
 const CACHE_OWNER_STORAGE_KEY = 'tejas_cache_owner_v1';
 const USER_SCOPED_DATA_KEYS = [
+    'arrival_sheets', 'patti_export_history_v1', 'patti_cleared_registry_v1',
   'placed_orders',
   'ledgers',
   'arrival_entry_data_v4',
@@ -380,6 +383,8 @@ export function clearUserScopedDataCaches(): void {
   invalidateCollectionCache();
   if (typeof window === 'undefined') return;
   try {
+    const owner=localStorage.getItem(CACHE_OWNER_STORAGE_KEY);
+    parkFinancialCache(owner || '');
     USER_SCOPED_DATA_KEYS.forEach((k) => {
       try { localStorage.removeItem(k); } catch {}
     });
@@ -406,6 +411,7 @@ export function ensureSessionCacheOwner(explicitOwner?: string): void {
     if (prevOwner && prevOwner !== currentOwner) {
       clearUserScopedDataCaches();
     }
+    if(prevOwner!==currentOwner) restoreFinancialCache(currentOwner);
     localStorage.setItem(CACHE_OWNER_STORAGE_KEY, currentOwner);
   } catch {}
 }
@@ -1752,7 +1758,9 @@ export async function autoCreateArrivalEntryForIncomingLog(
         const snapshots = await Promise.all(refs.map(ref => tx.get(ref)));
         const sheetRef = doc(db,'arrival_sheets',targetSheetId);
         const metadata = await tx.get(sheetRef);
+        await checkMembership(db,tx,rows.filter((_,i)=>!snapshots[i].exists()).map(r=>({...r,sheetId:targetSheetId})));
         if (!metadata.exists()) tx.set(sheetRef,{id:targetSheetId,name:targetSheetName,createdAt:Date.now()});
+        markMembership(db,tx,rows.filter((_,i)=>!snapshots[i].exists()).map(r=>({...r,sheetId:targetSheetId})));
         snapshots.forEach((snap,i) => {
           if (!snap.exists()) tx.set(refs[i],JSON.parse(JSON.stringify({
             ...rows[i],sheetId:targetSheetId,sheetName:targetSheetName

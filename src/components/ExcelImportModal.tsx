@@ -29,6 +29,7 @@ import {
 interface ExcelImportModalProps {
   isOpen: boolean;
   onClose: () => void;
+  sheets?: {id:string;name:string}[];
   currentSheetId: string;
   currentSheetName: string;
   onImportComplete: (importedRows: any[], mode: 'overwrite' | 'append', targetSheetName?: string) => void;
@@ -37,7 +38,7 @@ interface ExcelImportModalProps {
 export default function ExcelImportModal({
   isOpen,
   onClose,
-  currentSheetId,
+  sheets=[],currentSheetId,
   currentSheetName,
   onImportComplete
 }: ExcelImportModalProps) {
@@ -50,7 +51,7 @@ export default function ExcelImportModal({
   const [rawHeaders, setRawHeaders] = useState<string[]>([]);
   const [detectedColumns, setDetectedColumns] = useState<DetectedColumn[]>([]);
   const [validationSummary, setValidationSummary] = useState<ImportValidationSummary | null>(null);
-  const [importMode, setImportMode] = useState<'overwrite' | 'append'>('append');
+  const [importMode, setImportMode] = useState<'copy' | 'append'>('append');
   
   // Progress tracking
   const [progress, setProgress] = useState<ImportProgress>({
@@ -221,10 +222,10 @@ export default function ExcelImportModal({
     });
 
     try {
-      const targetName = selectedSheet || currentSheetName;
-      const targetSheetId = targetName.toLowerCase() === currentSheetName.toLowerCase()
+      const targetName = (selectedSheet || currentSheetName) + (importMode === 'copy' ? ' copy' : '');
+      const targetSheetId = sheets.find(s=>s.name.toLowerCase()===targetName.toLowerCase())?.id || (targetName.toLowerCase() === currentSheetName.toLowerCase()
         ? currentSheetId
-        : `sheet-${targetName.toLowerCase().replace(/[^a-z0-9]/g, '-')}`;
+        : `sheet-${targetName.toLowerCase().replace(/[^a-z0-9]/g, '-')}`);
       const result = await executeChunkedBatchImport(
         targetSheetId,
         targetName,
@@ -234,7 +235,9 @@ export default function ExcelImportModal({
       );
 
       // Pass the fully normalized, payment-derived, and oldest-to-newest sorted records directly to onImportComplete
-      onImportComplete(result.structuredEntries, importMode, targetName);
+      setProgress(prev=>({...prev, status:'completed',total:result.expected,processed:result.expected,
+        successful:result.imported,rejected:result.rejected,errors:result.errors,percent:100}));
+      if (result.imported) onImportComplete(result.structuredEntries, 'append', targetName);
       setStep('completed');
     } catch (err: any) {
       setProgress(prev => ({
@@ -265,7 +268,7 @@ export default function ExcelImportModal({
                 {step === 'mapping' && 'Review column mappings & position-based disambiguation'}
                 {step === 'preview' && 'Review validation summary before committing to Firestore'}
                 {step === 'importing' && 'Writing batched records with concurrency control'}
-                {step === 'completed' && 'Import completed successfully'}
+                {step === 'completed' && 'Import results'}
               </p>
             </div>
           </div>
@@ -505,12 +508,12 @@ export default function ExcelImportModal({
                     <input
                       type="radio"
                       name="importMode"
-                      value="overwrite"
-                      checked={importMode === 'overwrite'}
-                      onChange={() => setImportMode('overwrite')}
+                      value="copy"
+                      checked={importMode === 'copy'}
+                      onChange={() => setImportMode('copy')}
                       className="text-primary focus:ring-primary"
                     />
-                    Overwrite sheet ({selectedSheet || currentSheetName})
+                    Append to separate sheet ({selectedSheet || currentSheetName} copy)
                   </label>
                 </div>
               </div>
@@ -581,9 +584,9 @@ export default function ExcelImportModal({
                 <CheckCircle2 className="w-8 h-8" />
               </div>
               <div>
-                <h3 className="text-lg font-black text-on-surface mb-1">Import Complete!</h3>
+                <h3 className="text-lg font-black text-on-surface mb-1">{progress.rejected ? 'Review skipped rows' : 'Import complete'}</h3>
                 <p className="text-xs text-secondary">
-                  Successfully imported ledger data with zero database exceeded errors.
+                  Only confirmed rows were added. Existing entries were preserved.
                 </p>
               </div>
 

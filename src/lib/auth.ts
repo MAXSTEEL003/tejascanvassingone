@@ -1,3 +1,4 @@
+import {parkFinancialCache,restoreFinancialCache} from './financialCache';
 // Client-side authentication service interfacing with secure server authentication
 import { perfStart, perfEnd } from '../utils/perfMonitor';
 
@@ -369,6 +370,7 @@ export function setAuthSession(token: string, user: AuthenticatedUser): void {
       const ownerKey = `${user.role}:${user.sub || user.username || resolvedEmail}`.toLowerCase();
       const prevOwner = (localStorage.getItem('tejas_cache_owner_v1') || '').trim().toLowerCase();
       if (prevOwner && prevOwner !== ownerKey) {
+        parkFinancialCache(prevOwner);
         const keysToPurge: string[] = [
           'placed_orders',
           'ledgers',
@@ -385,6 +387,7 @@ export function setAuthSession(token: string, user: AuthenticatedUser): void {
         }
         keysToPurge.forEach((k) => localStorage.removeItem(k));
       }
+      if(prevOwner!==ownerKey) restoreFinancialCache(ownerKey);
       localStorage.setItem('tejas_cache_owner_v1', ownerKey);
     } catch {}
     window.dispatchEvent(new Event('role-changed'));
@@ -426,6 +429,7 @@ export async function performSecureLogout(): Promise<void> {
   if (typeof window !== 'undefined') {
     // 3. Clear Admin & Staff Cached Business Data
     const adminStaffKeys = [
+    'arrival_sheets', 'patti_export_history_v1', 'patti_cleared_registry_v1',
       'placed_orders',
       'ledgers',
       'arrival_entry_data_v4',

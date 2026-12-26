@@ -4,7 +4,9 @@ import { buildDeterministicLedgerDocId } from '../src/utils/poLedgerLinkage';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
-import { doc, getDoc, setDoc, updateDoc, type Firestore } from 'firebase/firestore';
+import { appendImports, commitDrafts, importId } from '../src/lib/arrivalWrites';
+import { archiveOrders } from '../src/lib/orderArchive';
+import { collection, getDocs, doc, getDoc, setDoc, updateDoc, type Firestore } from 'firebase/firestore';
 import { commitArrivals, linkedOrder, uniqueArrival, changedRows } from '../src/lib/arrivalTransactions';
 
 async function test() {
@@ -72,9 +74,49 @@ async function test() {
     assert.equal((await getDoc(registry)).data()?.reversed, true);
     assert.equal((await read('PO-A'))?.paymentDetails, null);
     await setDoc(ref('C'), c);
+    const reversed = await read('A');
     const changes = await commitArrivals(db, [(await read('A'))!], { kind: 'delete' });
     assert.deepEqual(changedRows([a, b, c], changes), [b, c]);
     assert.equal(await read('A'), undefined);
+    const archived = (await getDocs(collection(db, 'financial_archive'))).docs.find(
+      (d) => d.data().sourceId === 'A',
+    )!;
+    assert.deepEqual(archived.data().record, reversed);
+    assert.ok(archived.data().record.paymentHistory.length >= 2);
+    await assert.rejects(updateDoc(archived.ref, { record: null }));
+    await setDoc(doc(db, 'test', 'restore'), archived.data().record);
+    assert.deepEqual((await getDoc(doc(db, 'test', 'restore'))).data(), reversed);
+    await assert.rejects(commitDrafts(db, [{ before: a, row: a, sheetId: 's', sheetName: 'demo' }]));
+    const demo = {
+      ...a,
+      sheetId: 'demo',
+      sheetName: 'demo',
+      purchaseOrderNo: 'PO-123',
+      billNo: 'A/1',
+      qty: 40,
+    };
+    const item = { ...demo, id: await importId(demo) };
+    const retry = await Promise.all([appendImports(db, [item]), appendImports(db, [item])]);
+    assert.equal(retry.flat().length, 1);
+    const sibling = { ...item, id: 'mixed', purchaseOrderNo: 'Po-123', billNo: 'A1', qty: 60 };
+    await appendImports(db, [sibling]);
+    const order = { ...oa, id: 'PO-123', billNo: 'A/1', qty: 100, arrivedQty: 100 };
+    await setDoc(ref(order.id), order);
+    const [edit] = await commitDrafts(db, [
+      { before: item, row: { ...item, notes: 'edit' }, sheetId: 'demo', sheetName: 'demo' },
+    ]);
+    await commitArrivals(db, [edit], { ...action, order });
+    assert.equal((await read(order.id))?.paymentStatus, 'Awaiting Settlement');
+    await assert.rejects(archiveOrders(db, [order.id]));
+    await commitArrivals(db, [sibling], { kind: 'delete' });
+    assert.equal((await read(order.id))?.arrivedQty, 40);
+    assert.equal((await read(order.id))?.status, 'Partial Arrival');
+    await setDoc(ref('PO-free'), { id: 'PO-free', status: 'Placed' });
+    await assert.rejects(archiveOrders(db, ['PO-free', order.id]));
+    assert.ok(await read('PO-free'));
+    await archiveOrders(db, ['PO-free']);
+    assert.equal(await read('PO-free'), undefined);
+    await assert.rejects(appendImports(db, [{ ...item, id: 'blocked', purchaseOrderNo: 'PO-free' }]));
     assert.deepEqual(await read('B'), b);
     assert.deepEqual(await read('C'), c);
     assert.equal((await read('PO-A'))?.status, 'Arrived');
@@ -96,6 +138,22 @@ async function test() {
     assert.equal(after?.originalOrders[0].paymentStatus, 'Received');
     assert.deepEqual(after?.originalOrders[1], group.originalOrders[1]);
     assert.equal(after?.paymentStatus, undefined);
+    await assert.rejects(appendImports(db, [{ ...g, id: 'late-group', billNo: 'extra', sheetName: 'demo' }]));
+    const racing = { ...oa, id: 'PO-race' };
+    const original = { ...a, id: 'original', purchaseOrderNo: racing.id };
+    const added = { ...original, id: 'other', billNo: '19', sheetName: 'demo' };
+    await setDoc(ref(racing.id), racing);
+    await setDoc(ref(original.id), original);
+    const race = await Promise.allSettled([
+      commitArrivals(db, [original], { ...action, order: racing }),
+      appendImports(db, [added]),
+    ]);
+    assert.ok(race.some((r) => r.status === 'fulfilled'));
+    if (await read(added.id)) assert.notEqual((await read(racing.id))?.paymentStatus, 'Received');
+    else assert.equal((await read(racing.id))?.paymentStatus, 'Received');
+    const preserved = await read(original.id);
+    assert.deepEqual(await appendImports(db, [{ ...original, amount: 9999 }]), []);
+    assert.deepEqual(await read(original.id), preserved);
     const first = { ...a, id: 'early', purchaseOrderNo: 'PO-S', amount: 1000 };
     const second = { ...first, id: 'late', billNo: '21', mainPoNo: '#po-s', purchaseOrderNo: '' };
     const split = { ...oa, id: 'PO-S', billNo: '21' };

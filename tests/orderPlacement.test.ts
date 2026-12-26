@@ -7,6 +7,7 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { collection, doc, getDocs, setDoc, getDoc, type Firestore } from 'firebase/firestore';
 import { checkout } from '../api/storeCheckout';
 import { createManualRequest, placeGroup } from '../src/lib/orderPlacement';
+import { commitArrivals } from '../src/lib/arrivalTransactions';
 import { receiveOrder } from '../src/lib/receiveOrder';
 
 async function test() {
@@ -132,6 +133,11 @@ async function test() {
     assert.deepEqual(partial?.originalOrders[1], lines[1]);
     assert.equal((await all('arrival_entries')).length, 1);
     assert.equal((await all('ledgers')).filter((l) => l.status === 'Arrived').length, 2);
+    const initial = (await all('arrival_entries'))[0];
+    await commitArrivals(db, [initial], { kind: 'delete' });
+    await receiveOrder(db, id, options);
+    assert.equal((await all('ledgers')).filter((l) => l.status === 'Arrived').length, 2);
+    assert.equal((await all('ledgers')).filter((l) => l.status === 'Placed').length, 4);
     await receiveOrder(db, id, { ...options, updates: [{ ...spec, arrivedQty: 6, billNo: '18' }] });
     const full = await read(po, id);
     assert.equal(full?.originalOrders[0].arrivedQty, 10);

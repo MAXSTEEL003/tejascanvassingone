@@ -67,15 +67,20 @@ async function main() {
       store.set('firestore_cache_arrival_sheets', JSON.stringify([{ id: 'sheet-1' }]));
       seedCollectionCache('placed_orders', [{ id: 'TC-SECRET-1', qty: 100 }]);
 
+      const scoped=['arrival_sheets','patti_export_history_v1','patti_cleared_registry_v1'];
+      scoped.forEach(k=>store.set(k,'draft'));
       // Switch authenticated user -> merchant
       store.set('userRole', 'merchant');
       store.set('userId', 'buyer-uid-999');
       ensureSessionCacheOwner('merchant:buyer-uid-999');
 
+      scoped.forEach(k=>assert.equal(store.get(k),undefined));
       assert.strictEqual(store.get('placed_orders'), undefined, 'placed_orders cache must be purged across user switch');
       assert.strictEqual(store.get('ledgers'), undefined, 'ledgers cache must be purged across user switch');
       assert.strictEqual(store.get('cached_operational_orders'), undefined, 'cached_operational_orders must be purged');
       assert.strictEqual(store.get('firestore_cache_arrival_sheets'), undefined, 'firestore_cache_* must be purged');
+      ensureSessionCacheOwner('admin:admin-tejas-01');
+      scoped.forEach(k=>assert.equal(store.get(k),'draft'));
     });
 
     await test('2. clearUserScopedDataCaches wipes all scoped storage and memory caches on logout', () => {

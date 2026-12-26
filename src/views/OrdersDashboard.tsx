@@ -1,3 +1,4 @@
+import { loadBuyerPayments } from '../lib/loadBuyerPayments';
 import { createManualRequest, placeGroup } from '../lib/orderPlacement';
 import React, { useState, useEffect, useMemo, Suspense } from 'react';
 import { ShoppingCart, TrendingUp, Activity, ChevronRight, MoreVertical, Package, Truck, AlertCircle, Search, Filter, CheckCircle2, ChevronDown, ChevronUp, Plus, PlusCircle, X, Lock, CreditCard, RefreshCw, Trash2, Loader2, Clock, History, Eye, ArrowUpRight, Archive, Copy, MessageSquare, User, Inbox, Check, Edit3, Calendar } from 'lucide-react';
@@ -274,6 +275,7 @@ export default function OrdersDashboard() {
   const [showArrivedOrdersOnly, setShowArrivedOrdersOnly] = useState(false);
   const [merchantHistory, setMerchantHistory] = useState<{
     orders: any[];
+    paymentError:boolean;
     payments: any[];
     profile: any;
   } | null>(null);
@@ -469,139 +471,19 @@ export default function OrdersDashboard() {
       o.buyer && o.buyer.trim().toUpperCase() === buyerName.trim().toUpperCase()
     );
 
-    let merchantPaymentsList: any[] = [];
+    let paymentError=false;
+      let merchantPaymentsList: any[] = [];
     try {
       // 1. Fetch physical cargo entries
-      const localArrivals = JSON.parse(localStorage.getItem('arrival_entry_data_v4') || '[]');
-      const cloudArrivals = await getCollectionDocs('arrival_entries').catch(() => []);
-
-      let finalArr = [...localArrivals];
-      if (cloudArrivals && cloudArrivals.length > 0) {
-        const grid = Array(Math.max(30, cloudArrivals.length, localArrivals.length)).fill(0).map((_, i) => {
-          return localArrivals[i] || {};
-        });
-        cloudArrivals.forEach(row => {
-          const idx = parseInt(row.id?.replace('row-', '') || '');
-          if (!isNaN(idx) && idx >= 0) {
-            const { id, ...cloudRow } = row;
-            const localRow = grid[idx];
-
-            const isCloudReal = !!(cloudRow.partyName || cloudRow.millerName || cloudRow.billNo);
-            const isLocalReal = !!(localRow && (localRow.partyName || localRow.millerName || localRow.billNo));
-
-            let shouldOverwrite = false;
-            if (!isLocalReal && isCloudReal) {
-              shouldOverwrite = true;
-            } else if (isLocalReal && isCloudReal) {
-              const localTime = localRow.lastUpdated ? new Date(localRow.lastUpdated).getTime() : 0;
-              const cloudTime = cloudRow.lastUpdated ? new Date(cloudRow.lastUpdated).getTime() : 0;
-              if (cloudTime > localTime || !localRow.lastUpdated) {
-                shouldOverwrite = true;
-              }
-            } else if (!isLocalReal && !isCloudReal) {
-              shouldOverwrite = true;
-            }
-
-            if (shouldOverwrite) {
-              grid[idx] = row;
-            }
-          }
-        });
-        finalArr = grid.filter(g => g && Object.keys(g).length > 0);
-      }
-
-      // 2. Fetch trade orders (placed_orders)
-      const localPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-      const cloudPlaced = await getCollectionDocs('placed_orders').catch(() => []);
-      const combinedPlaced = [...localPlaced, ...cloudPlaced];
-      const uniquePlaced = Array.from(new Map(combinedPlaced.map(item => [item.id, item])).values());
-
-      // Filter and map consolidated arrived orders/cargo
-      const activeArrivals = finalArr.filter(row => row && (row.partyName || row.millerName || row.billNo || row.qty));
-
-      const consolidatedPayments = activeArrivals.map((row, index) => {
-        // Find matching placed order
-        const matchingOrder = uniquePlaced.find((p: any) => {
-          if (!p) return false;
-          if (row.purchaseOrderNo && String(row.purchaseOrderNo).trim() === String(p.id).trim()) {
-            return true;
-          }
-          if (row.billNo && p.billNo && String(row.billNo).trim().toLowerCase() === String(p.billNo).trim().toLowerCase()) {
-            return true;
-          }
-          const rowParty = String(row.partyName || '').toLowerCase().trim();
-          const rowMiller = String(row.millerName || '').toLowerCase().trim();
-          const orderBuyer = String(p.buyer || '').toLowerCase().trim();
-          const orderSupplier = String(p.supplier || '').toLowerCase().trim();
-
-          if (rowParty && orderBuyer && rowMiller && orderSupplier) {
-            const partyMatch = rowParty.includes(orderBuyer) || orderBuyer.includes(rowParty);
-            const millerMatch = rowMiller.includes(orderSupplier) || orderSupplier.includes(rowMiller);
-            if (partyMatch && millerMatch) {
-              return true;
-            }
-          }
-          return false;
-        });
-
-        const buyer = row.partyName || matchingOrder?.buyer || 'Not Assigned';
-
-        // Check if this row is for the requested buyer
-        if (buyer.trim().toUpperCase() !== buyerName.trim().toUpperCase()) {
-          return null;
-        }
-
-        const calculatedNet = parseFloat(row.netAmt) || parseFloat(row.amount) || ((parseFloat(row.qty) || 0) * (parseFloat(row.rate) || 0)) || 0;
-        const isCleared = row.noOfDayRec === 'Cleared' || (matchingOrder && (matchingOrder.paymentStatus === 'Received' || matchingOrder.paymentStatus === 'Settled'));
-
-        let daysOld = 0;
-        if (row.date) {
-          const arrDate = new Date(row.date);
-          if (!isNaN(arrDate.getTime())) {
-            arrDate.setHours(0, 0, 0, 0);
-            if (isCleared && row.chqDt) {
-              const chqDate = new Date(row.chqDt);
-              if (!isNaN(chqDate.getTime())) {
-                chqDate.setHours(0, 0, 0, 0);
-                const diffTime = chqDate.getTime() - arrDate.getTime();
-                daysOld = Math.max(0, Math.floor(diffTime / (1000 * 60 * 60 * 24)));
-              }
-            } else {
-              const today = new Date();
-              today.setHours(0, 0, 0, 0);
-              const diffTime = today.getTime() - arrDate.getTime();
-              daysOld = Math.max(0, Math.floor(diffTime / (1000 * 60 * 60 * 24)));
-            }
-          }
-        }
-
-        const cleanId = row.billNo
-          ? String(row.billNo).trim().replace(/^(bill[-.\s]*|bil[-.\s]*|tc[-.\s]*|invoice[-.\s]*)/i, '')
-          : (matchingOrder?.billNo
-            ? String(matchingOrder.billNo).trim().replace(/^(bill[-.\s]*|bil[-.\s]*|tc[-.\s]*|invoice[-.\s]*)/i, '')
-            : (matchingOrder?.id || `PT-${index + 1001}`));
-
-        return {
-          id: cleanId,
-          date: row.date || matchingOrder?.date || 'N/A',
-          product: row.variety || row.brand || matchingOrder?.product || 'Premium Rice',
-          qty: parseFloat(row.qty) || 0,
-          rate: parseFloat(row.rate) || 0,
-          amount: calculatedNet,
-          status: isCleared ? 'Cleared' : 'Pending Settlement',
-          type: matchingOrder ? 'Trade Order' : 'Physical Cargo',
-          daysOld: daysOld
-        };
-      }).filter((txn): txn is any => txn !== null);
-
-      merchantPaymentsList = consolidatedPayments;
-    } catch (e) {
+      merchantPaymentsList = await loadBuyerPayments(buyerName,profile.buyerId || profile.id);
+      } catch (e) {
+      paymentError=true;
       console.warn("Failed to load payment history:", e);
     }
 
     setMerchantHistory({
       orders: merchantOrders,
-      payments: merchantPaymentsList,
+      paymentError, payments: merchantPaymentsList,
       profile
     });
     setMerchantHistoryLoading(false);
@@ -4259,13 +4141,13 @@ export default function OrdersDashboard() {
                     <div className="bg-surface-container-low border border-outline-variant/20 p-4 rounded-2xl text-center">
                       <p className="text-[9px] font-black uppercase tracking-widest text-secondary">Settled Payments</p>
                       <h4 className="text-xl font-black text-emerald-600 mt-1">
-                        ₹ {formatINR(merchantHistory?.payments.filter(p => p.status === 'Cleared').reduce((sum, p) => sum + p.amount, 0) || 0)}
+                        {merchantHistory?.paymentError ? "Unavailable" : "₹ "+formatINR(merchantHistory?.payments.reduce((sum, p) => sum + (p.paid || 0), 0) || 0)}
                       </h4>
                     </div>
                     <div className="bg-surface-container-low border border-outline-variant/20 p-4 rounded-2xl text-center">
                       <p className="text-[9px] font-black uppercase tracking-widest text-secondary">Outstanding Payments</p>
                       <h4 className="text-xl font-black text-orange-600 mt-1">
-                        ₹ {formatINR(merchantHistory?.payments.filter(p => p.status !== 'Cleared').reduce((sum, p) => sum + p.amount, 0) || 0)}
+                        {merchantHistory?.paymentError ? "Unavailable" : "₹ "+formatINR(merchantHistory?.payments.filter(p => p.status !== 'Cleared').reduce((sum, p) => sum + p.amount, 0) || 0)}
                       </h4>
                     </div>
                   </div>
@@ -4399,12 +4281,13 @@ export default function OrdersDashboard() {
                           <div className="flex items-center gap-2">
                             <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
                             <p className="text-xs font-bold text-red-800 dark:text-red-300">
-                              Outstanding payments pending collection for physically arrived cargo & completed trade orders
+                              Outstanding payments pending collection for delivered invoices
                             </p>
                           </div>
                         </div>
 
                         {(() => {
+                          if(merchantHistory?.paymentError) return <p role="alert">Payment history unavailable. Reopen to retry.</p>;
                           const list = merchantHistory?.payments || [];
                           const filtered = list.filter(p => p.status !== 'Cleared');
 

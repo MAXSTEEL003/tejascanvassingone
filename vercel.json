@@ -18,6 +18,8 @@
     }
   ],
   "rewrites": [
+    {"source": "/readyz", "destination": "/api?_path=/api/readyz"},
+    {"source": "/livez", "destination": "/api?_path=/api/health"},
     {
       "source": "/api",
       "destination": "/api"

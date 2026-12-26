@@ -5,7 +5,7 @@ import { jsPDF } from 'jspdf';
 import { normalizeDate } from './dateUtils';
 import { formatINR } from '../lib/utils';
 import { commitPattiExport, watchPattiExports } from '../lib/pattiExports';
-import { db, getSingleDoc, getCollectionDocs, setCollectionDoc, invalidateCollectionCache } from '../lib/firebase';
+import { auth, db, getSingleDoc, getCollectionDocs, setCollectionDoc, invalidateCollectionCache } from '../lib/firebase';
 
 export interface PattiRecordItem {
   reversed?: boolean;
@@ -209,7 +209,9 @@ function cacheExports(entries: Record<string, Partial<PattiRecordItem>>, incomin
 }
 
 export function subscribePattiExports(refresh: () => void, failed: (err: Error) => void) {
+  const owner=auth.currentUser?.uid;
   return watchPattiExports(db, (entries, history) => {
+    if(!owner || owner!==auth.currentUser?.uid) return;
     cacheExports(entries, history);
     refresh();
   }, failed);

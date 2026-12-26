@@ -1,3 +1,4 @@
+import {archiveOrders} from '../lib/orderArchive';
 import { receiveOrder, publishReceipt } from '../lib/receiveOrder';
 import { fetchAdmin } from '../lib/auth';
 import {
@@ -90,8 +91,6 @@ const PlacedOrderChangeLogsModal = lazy(() => import('../components/PlacedOrderC
 const OfflineOrderComposer = lazy(() => import('../components/OfflineOrderComposer'));
 import { motion, AnimatePresence } from 'motion/react';
 import {
-  purgeOperationalAndLedgerRecords, 
-  purgeAllOperationalAndLedgerRecords, 
   resolveSubOrderNumber, 
   resolveGroupedPoNumber, 
   normalizePlacedOrdersSequential, 
@@ -1841,110 +1840,29 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     return sortNewestFirst(mappedUnique);
   };
 
-  // Permanently delete a single placed order (both batch and constituent sub-orders)
-  const handleDeleteSinglePlacedOrder = async (order: any, e?: React.MouseEvent) => {
-    if (e) {
-      e.preventDefault();
-      e.stopPropagation();
-    }
-    if (!order || !order.id) return;
-
-    const displayId = String(order.id).trim().replace(/^#/, '');
-    const isConfirmed = window.confirm(
-      `Are you sure you want to permanently delete Placed Order #${displayId}?\n\nThis will remove it from Placed Orders and delete all associated records.`
-    );
-    if (!isConfirmed) return;
-
-    setIsLoading(true);
+  async function archiveSelected(selected:any[]) {
+    const ids=selected.map(o=>String(o.id||'').trim().replace(/^#/,''));
+    const ledgerIds=await archiveOrders(db,ids);
+    invalidateCollectionCache();
+    setCurrentPlacedOrders(prev=>prev.filter(o=>!ids.includes(String(o.id).replace(/^#/,''))));
     try {
-      // 1. Gather all associated IDs (the main order ID and any sub-order IDs)
-      const idsToDelete: string[] = [order.id, displayId, `#${displayId}`];
-      if (Array.isArray(order.originalOrders)) {
-        order.originalOrders.forEach((sub: any) => {
-          if (sub?.id) {
-            const subRaw = String(sub.id).trim();
-            const subNorm = subRaw.replace(/^#/, '');
-            idsToDelete.push(subRaw, subNorm, `#${subNorm}`);
-          }
-        });
+      addDeletedPlacedOrderIds(ids);
+      for(const [key,removed] of [['placed_orders',ids],['ledgers',ledgerIds]] as const) {
+        const raw=localStorage.getItem(key);
+        if(raw) localStorage.setItem(key,JSON.stringify(JSON.parse(raw).filter((r:any)=>!removed.includes(r.id))));
       }
-
-      const uniqueIdsToDelete = Array.from(new Set(idsToDelete.filter(Boolean)));
-
-      // 2. Mark permanently in deleted sets
-      addDeletedPlacedOrderIds(uniqueIdsToDelete);
-      addDeletedProcurementIds(uniqueIdsToDelete);
-
-      // 3. Delete from Firestore in placed_orders AND procurement_requests
-      const deletePromises: Promise<any>[] = [];
-      uniqueIdsToDelete.forEach(id => {
-        deletePromises.push(deleteCollectionDoc('placed_orders', id).catch(() => {}));
-        deletePromises.push(deleteCollectionDoc('procurement_requests', id).catch(() => {}));
-      });
-      await Promise.allSettled(deletePromises);
-
-      // Purge corresponding details in Pending Loadings and Ledger across Firestore & LocalStorage
-      await purgeOperationalAndLedgerRecords(uniqueIdsToDelete);
-
-      // 4. Purge from localStorage placed_orders
-      try {
-        const rawPlaced = localStorage.getItem('placed_orders');
-        if (rawPlaced) {
-          const parsed = JSON.parse(rawPlaced);
-          if (Array.isArray(parsed)) {
-            const normDelSet = new Set(uniqueIdsToDelete.map(id => String(id).trim().toLowerCase().replace(/^#/, '')));
-            const filtered = parsed.filter((item: any) => {
-              if (!item || !item.id) return false;
-              const itemNorm = String(item.id).trim().toLowerCase().replace(/^#/, '');
-              if (normDelSet.has(itemNorm)) return false;
-              if (Array.isArray(item.originalOrders)) {
-                item.originalOrders = item.originalOrders.filter((sub: any) => {
-                  const subNorm = String(sub?.id || '').trim().toLowerCase().replace(/^#/, '');
-                  return !normDelSet.has(subNorm);
-                });
-                if (item.originalOrders.length === 0 && (String(item.id).startsWith('TC-') || item.isGroupedBatch)) {
-                  return false;
-                }
-              }
-              return true;
-            });
-            localStorage.setItem('placed_orders', JSON.stringify(filtered));
-          }
-        }
-      } catch (e) {}
-
-      // 5. Purge from localStorage procurement_requests
-      try {
-        const rawProc = localStorage.getItem('procurement_requests');
-        if (rawProc) {
-          const parsed = JSON.parse(rawProc);
-          if (Array.isArray(parsed)) {
-            const normDelSet = new Set(uniqueIdsToDelete.map(id => String(id).trim().toLowerCase().replace(/^#/, '')));
-            const filtered = parsed.filter((item: any) => {
-              const itemNorm = String(item?.id || '').trim().toLowerCase().replace(/^#/, '');
-              return !normDelSet.has(itemNorm);
-            });
-            localStorage.setItem('procurement_requests', JSON.stringify(filtered));
-          }
-        }
-      } catch (e) {}
-
-      // 6. Update local state immediately
-      const normDelSet = new Set(uniqueIdsToDelete.map(id => String(id).trim().toLowerCase().replace(/^#/, '')));
-      setCurrentPlacedOrders(prev => prev.filter(o => {
-        const oNorm = String(o?.id || '').trim().toLowerCase().replace(/^#/, '');
-        return !normDelSet.has(oNorm);
-      }));
-
-      setToastMessage(`Placed order #${displayId} permanently deleted.`);
-      setTimeout(() => setToastMessage(null), 4000);
-    } catch (err) {
-      console.error(`Failed to delete placed order #${displayId}:`, err);
-      setToastMessage(`Error deleting order #${displayId}. Please try again.`);
-      setTimeout(() => setToastMessage(null), 4000);
-    } finally {
-      setIsLoading(false);
-    }
+      setToastMessage('Archived '+ids.length+' order(s).');
+    } catch {setToastMessage('Archived in cloud. Reload to refresh local records.')}
+    setTimeout(()=>setToastMessage(null),4000);
+  }
+  const handleDeleteSinglePlacedOrder = async (order:any,e?:React.MouseEvent)=>{
+    e?.preventDefault();
+    e?.stopPropagation();
+    if(!order?.id || !window.confirm('Archive order '+order.id+' and its unfulfilled ledger entries?')) return;
+    setIsLoading(true);
+    try {await archiveSelected([order])}
+    catch(err){setToastMessage(err instanceof Error?err.message:'Archive failed.')}
+    finally{setIsLoading(false)}
   };
 
   const handleDeleteWholePlacedOrders = async (e: React.FormEvent) => {
@@ -1960,107 +1878,12 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     }
 
     try {
-      // 1. Gather all order IDs and sub-order IDs currently present in state
-      const allIdsToDelete: string[] = [];
-      currentPlacedOrders.forEach(o => {
-        if (o?.id) allIdsToDelete.push(String(o.id).trim());
-        if (Array.isArray(o?.originalOrders)) {
-          o.originalOrders.forEach((sub: any) => {
-            if (sub?.id) allIdsToDelete.push(String(sub.id).trim());
-          });
-        }
-      });
-
-      // 2. Fetch all cloud placed orders and cloud procurement requests
-      const [cloudPlaced, cloudProcurements] = await Promise.all([
-        getCollectionDocs('placed_orders').catch(() => []),
-        getCollectionDocs('procurement_requests').catch(() => [])
-      ]);
-
-      (cloudPlaced || []).forEach((doc: any) => {
-        if (doc?.id) allIdsToDelete.push(String(doc.id).trim());
-        if (Array.isArray(doc?.originalOrders)) {
-          doc.originalOrders.forEach((sub: any) => {
-            if (sub?.id) allIdsToDelete.push(String(sub.id).trim());
-          });
-        }
-      });
-
-      const isApprovedStatus = (s: any) => {
-        const norm = String(s || '').trim().toLowerCase();
-        return (
-          norm === 'approved' ||
-          norm === 'accepted' ||
-          norm === 'awaiting settlement' ||
-          norm === 'confirmed' ||
-          norm === 'in transit' ||
-          norm === 'dispatched' ||
-          norm === 'arrived' ||
-          norm === 'unloaded' ||
-          norm === 'delivered' ||
-          norm === 'completed'
-        );
-      };
-
-      // Also gather approved procurement requests from Firestore
-      (cloudProcurements || []).forEach((p: any) => {
-        if (p && isApprovedStatus(p.status) && p.id) {
-          allIdsToDelete.push(String(p.id).trim());
-        }
-      });
-
-      const uniqueIdsToDelete = Array.from(new Set(allIdsToDelete.filter(Boolean)));
-
-      // 3. Persistently mark all IDs in deleted sets
-      addDeletedPlacedOrderIds(uniqueIdsToDelete);
-      addDeletedProcurementIds(uniqueIdsToDelete);
-
-      // 4. Delete all documents in placed_orders and matching procurement_requests in Firestore
-      const deletePromises: Promise<any>[] = [];
-      (cloudPlaced || []).forEach((doc: any) => {
-        if (doc?.id) deletePromises.push(deleteCollectionDoc('placed_orders', doc.id).catch(() => {}));
-      });
-      uniqueIdsToDelete.forEach(id => {
-        deletePromises.push(deleteCollectionDoc('placed_orders', id).catch(() => {}));
-        deletePromises.push(deleteCollectionDoc('procurement_requests', id).catch(() => {}));
-      });
-      await Promise.allSettled(deletePromises);
-
-      // Purge all corresponding details in Pending Loadings and Ledger
-      await purgeAllOperationalAndLedgerRecords();
-
-      // 5. Clear local storage records
-      localStorage.removeItem('placed_orders');
-      localStorage.setItem('placed_orders', '[]');
-      localStorage.setItem('placed_orders_cleared_all', 'true');
-      localStorage.setItem('cleared_placed_orders', 'true');
-      localStorage.removeItem('just_placed_order');
-
-      // Purge approved procurements from local procurement_requests
-      try {
-        const savedProc = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
-        const normDelSet = new Set(uniqueIdsToDelete.map(id => String(id).trim().toLowerCase().replace(/^#/, '')));
-        const remainingProc = savedProc.filter((p: any) => {
-          const normId = String(p?.id || '').trim().toLowerCase().replace(/^#/, '');
-          return !normDelSet.has(normId) && !isApprovedStatus(p?.status);
-        });
-        localStorage.setItem('procurement_requests', JSON.stringify(remainingProc));
-      } catch (e) {}
-
-      // Also mark pending loadings cleared flag so pending loadings reflects the wipe
-      localStorage.setItem('pending_loadings_cleared_all', 'true');
-      localStorage.setItem('cleared_pending_loadings', 'true');
-
-      // 6. Clear local state
-      setCurrentPlacedOrders([]);
+      await archiveSelected(ordersInView);
       setIsDeleteAllModalOpen(false);
       setDeletePassword('');
       setShowPassword(false);
-      setToastMessage('All placed orders have been permanently deleted.');
-      setTimeout(() => setToastMessage(null), 4000);
     } catch (err) {
-      console.error('Failed to wipe placed orders:', err);
-      setPasswordError('Error deleting records from server. Please try again.');
+      setPasswordError(err instanceof Error?err.message:'Archive failed.');
     } finally {
       setIsDeletingAll(false);
     }
@@ -3359,7 +3182,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
               </div>
               <div className="flex-1 min-w-0">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-lg font-black text-on-surface tracking-tight">Delete Whole Placed Orders</h3>
+                  <h3 className="text-lg font-black text-on-surface tracking-tight">Archive Orders in View</h3>
                   <button
                     onClick={() => {
                       setIsDeleteAllModalOpen(false);
@@ -3373,7 +3196,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                   </button>
                 </div>
                 <p className="text-xs text-secondary mt-1">
-                  Permanent action. Master authorization password verification is required to erase all placed order records.
+                  Enter the authorization password to archive eligible orders.
                 </p>
               </div>
             </div>
@@ -3383,7 +3206,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
               <div className="p-4 rounded-2xl bg-red-500/5 border border-red-500/20 space-y-3">
                 <div className="flex items-center gap-2 text-xs font-bold text-red-600 dark:text-red-400">
                   <AlertTriangle className="w-4 h-4 shrink-0" />
-                  <span>The following records will be permanently erased:</span>
+                  <span>Archive the orders in this view?</span>
                 </div>
                 <div className="grid grid-cols-3 gap-3 pt-1">
                   <div className="p-3 bg-surface rounded-xl border border-red-500/20 text-center">
@@ -3400,7 +3223,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                   </div>
                 </div>
                 <p className="text-[11px] text-secondary leading-relaxed font-medium">
-                  This will purge all placed order documents from both Cloud Firestore and browser storage. This operation cannot be reversed.
+                  Linked activity or settlement history will block the entire archive.
                 </p>
               </div>
 
@@ -3464,12 +3287,12 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                   {isDeletingAll ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Deleting Whole Placed Orders...</span>
+                      <span>Archiving orders...</span>
                     </>
                   ) : (
                     <>
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span>Permanently Delete All</span>
+                      <span>Archive Orders</span>
                     </>
                   )}
                 </button>
@@ -3551,10 +3374,10 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
               setShowPassword(false);
             }}
             className="flex items-center gap-2 px-4 py-2 bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 rounded-xl text-xs font-black transition-all border border-red-500/25 shadow-sm hover:border-red-500/40 cursor-pointer"
-            title="Delete Whole Placed Orders"
+            title="Archive Orders in View"
           >
             <Trash2 className="w-3.5 h-3.5 text-red-500" />
-            <span>Delete Whole Placed Orders</span>
+            <span>Archive Orders in View</span>
           </button>}
           <button 
             onClick={() => loadOrders(true)}
@@ -4356,7 +4179,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                           type="button"
                           onClick={(e) => handleDeleteSinglePlacedOrder(order, e)}
                           className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-500/10 hover:bg-red-600 text-red-600 dark:text-red-400 hover:text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all border border-red-500/20 shadow-2xs cursor-pointer"
-                          title={`Permanently delete placed order #${String(order.id).replace(/^#/, '')}`}
+                          title={`Archive placed order #${String(order.id).replace(/^#/, '')}`}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                           Delete

@@ -34,7 +34,7 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run build
-      - run: npm exec -- tsx --test tests/manualOrderNotification.test.ts
+      - run: npm exec -- tsx --test --test-concurrency=1 tests/{manualOrderNotification,phase5,phase4High,settlement,analyticsRevamp,performanceLoadingAndCacheIsolation}.test.ts
       - run: bash scripts/test-firebase-local.sh
       - name: Offline Orders browser checks
         run: |

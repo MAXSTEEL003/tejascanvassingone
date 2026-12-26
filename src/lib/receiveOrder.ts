@@ -1,5 +1,7 @@
+import { checkMembership, markMembership } from './arrivalWrites';
 import {
   collection,
+  serverTimestamp,
   doc,
   getDocsFromServer,
   query,
@@ -17,7 +19,7 @@ import { getMonthYearFromDate, normalizeDate } from '../utils/dateUtils';
 import { check, defined } from './orderPlacement';
 
 type Row = Record<string, any>;
-type Receipt = { order: Row; rows: Row[]; ledgers: Row[] };
+type Receipt = { order: Row; rows: Row[]; ledgers: Row[]; combined: string[] };
 type Extra = { existing?: Row; remarks?: string };
 const clean = (v: unknown) =>
   String(v ?? '')
@@ -53,6 +55,7 @@ export async function receiveOrder(
     const result = applySubOrderArrivalUpdate(order, options);
     check(!result.shouldAbort && result.updateFields && result.data);
     const { canonicalOrder, newEntries } = buildAutoLinkedLedgerEntriesForOrder({ ...order, id }, []);
+    const combined = new Map<string, Row>();
     const rows: Row[] = [],
       ledgers: Row[] = [];
     for (const spec of options.updates) {
@@ -118,6 +121,7 @@ export async function receiveOrder(
           amount: (qty * rate).toFixed(2),
           netAmt: (qty * rate - lh).toFixed(2),
           partyName: redirected || target.buyer || order.buyer,
+          ...(!redirected && target.buyerId ? { buyerId: target.buyerId } : {}),
           millerName,
           seller: millerName,
           isLifted: !!redirected,
@@ -152,7 +156,28 @@ export async function receiveOrder(
             (entry.subOrderId === ledgerKey || entry.subOrderId === subId || (!grouped && !entry.subOrderId))
           );
         });
-        check(candidates.length <= 1);
+        // Reversed split deliveries can return several portions to the same open balance.
+        let additionalQty = 0;
+        if (candidates.length > 1) {
+          candidates.sort((a, b) => Number(!!b.data().arrivalId) - Number(!!a.data().arrivalId));
+          check(candidates[0].data().arrivalId);
+          for (const candidate of candidates.slice(1)) {
+            const part = (await tx.get(candidate.ref)).data();
+            check(
+              part &&
+                part.status === 'Placed' &&
+                part.purchaseOrderNo === id &&
+                part.partyType === template.partyType &&
+                part.subOrderId === candidates[0].data().subOrderId &&
+                part.partyName === candidates[0].data().partyName &&
+                positive(Number(part.qty)) &&
+                !part.paymentDetails &&
+                !combined.has(candidate.id),
+            );
+            additionalQty += Number(part.qty);
+            combined.set(candidate.id, part);
+          }
+        }
         const ledgerId = candidates[0]?.id || template.id;
         const ledger = (await tx.get(doc(db, 'ledgers', ledgerId))).data();
         check(!candidates.length || ledger);
@@ -169,14 +194,17 @@ export async function receiveOrder(
               !known.docs.some((d) => d.data().partyType === template.partyType && !d.data().subOrderId),
           );
         const base = ledger || template;
-        const remaining = Number(base.qty) - qty;
+        const remaining = Number(base.qty) + additionalQty - qty;
+        if (candidates.length > 1)
+          check(Math.abs(Number(base.qty) + additionalQty + previous - Number(target.qty)) < 0.000001);
         ledgers.push({ ...base, id: ledgerId, status: 'Arrived', qty, amount: qty * rate, arrivalId: rowId });
         if (remaining > 0.000001) {
-          const pendingId = template.id + '-pending-' + String(previous + qty);
+          const pendingId = template.id + '-pending-' + String(previous + qty) + '-' + crypto.randomUUID();
           check(!(await tx.get(doc(db, 'ledgers', pendingId))).exists());
           ledgers.push({
             ...base,
             id: pendingId,
+            arrivalId: null,
             qty: remaining,
             amount: remaining * Number(target.rate),
             status: 'Placed',
@@ -185,12 +213,23 @@ export async function receiveOrder(
       }
     }
     check(new Set(ledgers.map((l) => l.id)).size === ledgers.length);
+    await checkMembership(db, tx, rows);
+    markMembership(db, tx, rows);
     tx.update(orderRef, defined(result.updateFields));
     if (!extra.existing && !sheet.exists())
       tx.set(sheetRef, { id: sheetId, name: sheetName, createdAt: Date.now() });
     for (const row of rows) tx.set(doc(db, 'arrival_entries', row.id), row);
     for (const ledger of ledgers) tx.set(doc(db, 'ledgers', ledger.id), ledger);
-    return { rows, ledgers, order: { ...result.data, id } };
+    for (const [sourceId, record] of combined) {
+      tx.set(doc(collection(db, 'financial_archive')), {
+        kind: 'ledgers',
+        sourceId,
+        record,
+        archivedAt: serverTimestamp(),
+      });
+      tx.delete(doc(db, 'ledgers', sourceId));
+    }
+    return { rows, ledgers, combined: [...combined.keys()], order: { ...result.data, id } };
   });
 }
 
@@ -199,7 +238,13 @@ export function publishReceipt(receipt: Receipt) {
     const merge = (key: string, updates: Row[]) => {
       const rows: Row[] = JSON.parse(localStorage.getItem(key) || '[]');
       const ids = new Set(updates.map((r) => r.id));
-      localStorage.setItem(key, JSON.stringify([...updates, ...rows.filter((r) => !ids.has(r.id))]));
+      localStorage.setItem(
+        key,
+        JSON.stringify([
+          ...updates,
+          ...rows.filter((r) => !ids.has(r.id) && !(key === 'ledgers' && receipt.combined.includes(r.id))),
+        ]),
+      );
     };
     merge('placed_orders', [receipt.order]);
     merge('ledgers', receipt.ledgers);

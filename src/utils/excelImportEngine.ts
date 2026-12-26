@@ -1,6 +1,7 @@
 import * as XLSX from 'xlsx';
 import { db, invalidateCollectionCache } from '../lib/firebase';
-import { writeBatch, doc } from 'firebase/firestore';
+import { collection, getDocsFromServer, query, where } from 'firebase/firestore';
+import { appendImports, importId, importIdentity } from '../lib/arrivalWrites';
 
 export interface ColumnDefinition {
   id: string;
@@ -574,14 +575,7 @@ export function validateImportDataset(
   };
 }
 
-/**
- * Executes a controlled, chunked Firestore batch import.
- * Eliminates "Database exceeded" quota errors by:
- * 1. Chunking into max 350 docs per writeBatch
- * 2. Throttled concurrency (1 batch at a time)
- * 3. Exponential backoff retry on RESOURCE_EXHAUSTED
- * 4. Idempotent document IDs to prevent duplicates on retry
- */
+// Read existing identities once, then transactionally create only absent rows.
 export async function executeChunkedBatchImport(
   sheetId: string,
   sheetName: string,
@@ -600,7 +594,7 @@ export async function executeChunkedBatchImport(
   // 1. Transform raw matrix into structured arrival entries
   const structuredEntries: any[] = [];
   const errors: Array<{ row: number; billNo?: string; error: string }> = [];
-  const seenDocIds = new Set<string>();
+  const positions = new Map<any, number>();
 
   rawRows.forEach((r, rIdx) => {
     const entry: Record<string, any> = {
@@ -667,14 +661,7 @@ export async function executeChunkedBatchImport(
     );
 
     if (isMeaningful) {
-      // Deterministic, completely collision-free Document ID with row index guarantee
-      const cleanBill = entry.billNo ? String(entry.billNo).trim().replace(/[^a-zA-Z0-9_-]/g, '') : '';
-      const docId = cleanBill
-        ? `row-${sheetId}-${cleanBill}-${rIdx + 1}`
-        : `row-${sheetId}-idx-${rIdx + 1}-${Date.now().toString(36)}`;
-      
-      seenDocIds.add(docId);
-      entry.id = docId;
+      positions.set(entry,rIdx+1);
       structuredEntries.push(entry);
     }
   });
@@ -684,85 +671,41 @@ export async function executeChunkedBatchImport(
     return { expected: 0, imported: 0, rejected: 0, errors: [], structuredEntries: [] };
   }
 
-  // Sort rows oldest first, newest last by Arrival Date (stable sort)
-  const sortedEntries = sortArrivalRowsOldestToNewest(structuredEntries);
-
-  // 2. Chunking parameters: 150 documents per batch ensures high reliability and zero rate limit spikes
-  const BATCH_SIZE = 150;
-  const chunks: any[][] = [];
-  for (let i = 0; i < total; i += BATCH_SIZE) {
-    chunks.push(sortedEntries.slice(i, i + BATCH_SIZE));
-  }
-
-  let processed = 0;
-  let successful = 0;
-  let rejected = 0;
-
-  // 3. Process batches sequentially with retries and delay to prevent rate limiting
-  for (let bIdx = 0; bIdx < chunks.length; bIdx++) {
-    const chunk = chunks[bIdx];
-    let attempts = 0;
-    let committed = false;
-
-    while (attempts < 5 && !committed) {
-      try {
-        const batch = writeBatch(db);
-        chunk.forEach(item => {
-          const docRef = doc(db, 'arrival_entries', item.id);
-          batch.set(docRef, item, { merge: true });
-        });
-
-        await batch.commit();
-        committed = true;
-        successful += chunk.length;
-        processed += chunk.length;
-
-        if (onProgress) {
-          onProgress({
-            total,
-            processed,
-            successful,
-            rejected,
-            currentBatch: bIdx + 1,
-            totalBatches: chunks.length,
-            percent: Math.round((processed / total) * 100),
-            status: 'importing',
-            errors
-          });
-        }
-
-        // Pacing delay between batches to respect Firestore rate limits
-        if (bIdx + 1 < chunks.length) {
-          await new Promise(res => setTimeout(res, 100));
-        }
-      } catch (err: any) {
-        attempts++;
-        console.warn(`Batch ${bIdx + 1} attempt ${attempts} warning:`, err);
-        if (attempts >= 5) {
-          rejected += chunk.length;
-          processed += chunk.length;
-          chunk.forEach((item, itemIdx) => {
-            errors.push({
-              row: bIdx * BATCH_SIZE + itemIdx + 1,
-              billNo: item.billNo,
-              error: err?.message || 'Firestore batch commit failed after 5 retries.'
-            });
-          });
-        } else {
-          // Exponential backoff wait (400ms, 800ms, 1600ms, 3200ms)
-          await new Promise(res => setTimeout(res, 400 * Math.pow(2, attempts - 1)));
-        }
-      }
+  const existing = await getDocsFromServer(query(collection(db,'arrival_entries'),where('sheetId','==',sheetId)));
+  const seen = new Set(existing.docs.map(d=>importIdentity(d.data())));
+  const invalid = new Set(errors.map(e=>e.row));
+  const accepted: any[] = [];
+  const candidates = sortArrivalRowsOldestToNewest(structuredEntries).filter(entry=>{
+    const row = positions.get(entry)!;
+    if (invalid.has(row)) return false;
+    const key = importIdentity(entry);
+    if (seen.has(key)) {
+      errors.push({row,billNo:entry.billNo,error:'Duplicate or conflicting arrival. Existing data preserved.'});
+      return false;
     }
+    seen.add(key);
+    return true;
+  });
+  const size = 100;
+  const batches = Math.ceil(candidates.length / size);
+  let processed = total - candidates.length;
+  for (let offset=0;offset<candidates.length;offset+=size) {
+    const chunk = candidates.slice(offset,offset+size);
+    await Promise.all(chunk.map(async row=>{row.id=await importId(row)}));
+    try {
+      const saved = await appendImports(db,chunk);
+      const ids = new Set(saved.map(row=>row.id));
+      accepted.push(...saved);
+      for (const row of chunk) if (!ids.has(row.id))
+        errors.push({row:positions.get(row)!,billNo:row.billNo,error:'Already imported. Review the existing entry.'});
+    } catch (err) {
+      for (const row of chunk) errors.push({row:positions.get(row)!,billNo:row.billNo,
+        error:'Write unconfirmed. Refresh before retrying.'});
+    }
+    processed += chunk.length;
+    onProgress?.({total,processed,successful:accepted.length,rejected:processed-accepted.length,
+      currentBatch:offset/size+1,totalBatches:batches,percent:Math.round(processed*100/total),status:'importing',errors});
   }
-
   invalidateCollectionCache('arrival_entries');
-
-  return {
-    expected: total,
-    imported: successful,
-    rejected,
-    errors,
-    structuredEntries: sortedEntries
-  };
+  return { expected:total, imported:accepted.length, rejected:total-accepted.length, errors, structuredEntries:accepted };
 }

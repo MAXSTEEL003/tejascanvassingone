@@ -266,6 +266,12 @@ service cloud.firestore {
       allow read, write: if isAdmin() || isStaff();
     }
 
+    match /arrival_membership/{id} {
+      allow read, create, update: if isAdmin() || isStaff();
+    }
+    match /financial_archive/{id} {
+      allow read, create: if isAdmin();
+    }
     match /arrival_entries/{entryId} {
       allow read, write: if isAdmin() || isStaff();
     }
