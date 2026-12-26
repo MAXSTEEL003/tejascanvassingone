@@ -1,13 +1,18 @@
+import {parkFinancialCache,restoreFinancialCache} from './financialCache';
+import {checkMembership,markMembership} from './arrivalWrites';
+import { publicProfile, clearLegacyProfileSecrets } from '../utils/profilePrivacy';
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import { getAuth, connectAuthEmulator } from 'firebase/auth';
 import { getAnalytics, isSupported, Analytics } from 'firebase/analytics';
 import { 
   getFirestore, 
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
+  connectFirestoreEmulator,
   collection,
   getDocs,
+  getDocsFromServer,
   query,
   where,
   setDoc,
@@ -23,10 +28,22 @@ import {
   onSnapshot
 } from 'firebase/firestore';
 import firebaseConfig from './firebaseAppletConfig';
-import { sanitizeSupplierName, getDeletedArrivalIds, removeDeletedArrivalId, removeDeletedSheetId } from './utils';
+import { sanitizeSupplierName, removeDeletedArrivalId, removeDeletedSheetId } from './utils';
 import { getMonthYearFromDate, normalizeDate } from '../utils/dateUtils';
-import { getCurrentMonthYearSheetName } from '../utils/arrivalSheetsManager';
+import { getCurrentMonthYearSheetName, isMeaningfulRow } from '../utils/arrivalSheetsManager';
 import { buildAutoLinkedLedgerEntriesForOrder } from '../utils/poLedgerLinkage';
+import { perfStart, perfEnd, perfRecordFirestoreOp } from '../utils/perfMonitor';
+
+const profileCollections = new Set(['stakeholders', 'buyer_registration_requests', 'suppliers']);
+function safeDocument(collectionName: string, data: any) {
+  return profileCollections.has(collectionName) ? publicProfile(data) : data;
+}
+if (typeof window !== 'undefined') {
+  try {
+    clearLegacyProfileSecrets(localStorage);
+    clearLegacyProfileSecrets(sessionStorage);
+  } catch { /* Storage can be unavailable in a private browsing session. */ }
+}
 
 // Initialize Firebase App safely (singleton)
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
@@ -82,8 +99,61 @@ export const db = firestoreInstance;
 
 export const auth = getAuth(app);
 
+// Connect local Firebase Auth & Firestore Emulators ONLY when explicitly configured in non-production environments
+let isViteProd = false;
+let viteAuthEmulatorHost = '';
+let viteFirestoreEmulatorHost = '';
+try {
+  // Keep literal import.meta.env.* member expressions so Vite statically replaces them in browser builds
+  // @ts-ignore
+  isViteProd = Boolean(import.meta.env.PROD);
+  // @ts-ignore
+  viteAuthEmulatorHost = String(import.meta.env.VITE_FIREBASE_AUTH_EMULATOR_HOST || '').trim();
+  // @ts-ignore
+  viteFirestoreEmulatorHost = String(import.meta.env.VITE_FIRESTORE_EMULATOR_HOST || '').trim();
+} catch {}
+
+const configuredAuthEmulatorHost = String(
+  (!isViteProd && viteAuthEmulatorHost) ||
+  (typeof process !== 'undefined' && process.env?.NODE_ENV !== 'production' && process.env?.VERCEL !== '1'
+    ? (process.env?.VITE_FIREBASE_AUTH_EMULATOR_HOST || process.env?.FIREBASE_AUTH_EMULATOR_HOST || '')
+    : '')
+).trim();
+if (configuredAuthEmulatorHost && !globalScope.__tejas_auth_emulator_connected__) {
+  try {
+    const authUrl = configuredAuthEmulatorHost.startsWith('http')
+      ? configuredAuthEmulatorHost
+      : `http://${configuredAuthEmulatorHost}`;
+    connectAuthEmulator(auth, authUrl, { disableWarnings: true });
+    globalScope.__tejas_auth_emulator_connected__ = true;
+  } catch (e: any) {
+    console.warn('Auth emulator connection notice:', e?.message || e);
+  }
+}
+
+const configuredFirestoreEmulatorHost = String(
+  (!isViteProd && viteFirestoreEmulatorHost) ||
+  (typeof process !== 'undefined' && process.env?.NODE_ENV !== 'production' && process.env?.VERCEL !== '1'
+    ? (process.env?.VITE_FIRESTORE_EMULATOR_HOST || process.env?.FIRESTORE_EMULATOR_HOST || '')
+    : '')
+).trim();
+if (configuredFirestoreEmulatorHost && !globalScope.__tejas_firestore_emulator_connected__) {
+  try {
+    const stripped = configuredFirestoreEmulatorHost.replace(/^https?:\/\//i, '');
+    const lastColon = stripped.lastIndexOf(':');
+    const host = lastColon > 0 ? stripped.slice(0, lastColon) : stripped;
+    const port = lastColon > 0 ? Number(stripped.slice(lastColon + 1)) : 8080;
+    if (host && Number.isFinite(port) && port > 0) {
+      connectFirestoreEmulator(db, host, port);
+      globalScope.__tejas_firestore_emulator_connected__ = true;
+    }
+  } catch (e: any) {
+    console.warn('Firestore emulator connection notice:', e?.message || e);
+  }
+}
+
 export let analytics: Analytics | null = null;
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && !configuredFirestoreEmulatorHost) {
   isSupported().then((supported) => {
     if (supported) {
       analytics = getAnalytics(app);
@@ -91,14 +161,17 @@ if (typeof window !== 'undefined') {
   }).catch(() => {});
 }
 
-// Background connection test (deferred to idle time so it doesn't block initial page load)
+// Background connection test (only runs when signed in as Admin so unauthenticated loads never trigger permission errors)
 async function testConnection() {
   if (typeof window !== 'undefined' && !navigator.onLine) {
     console.warn("Firebase connection status: Browser is currently offline. Will retry once connection is restored.");
     return;
   }
   try {
-    // Non-blocking connectivity probe
+    const fbAuth = await waitForAuthenticatedFirebaseUser(1500);
+    if (!fbAuth.authenticated || fbAuth.role !== 'admin') {
+      return;
+    }
     await getDoc(doc(db, 'test', 'connection'));
     console.log("Firebase connection established successfully.");
   } catch (error: any) {
@@ -106,7 +179,7 @@ async function testConnection() {
     const errCode = error?.code || '';
     if (errMsg.includes('the client is offline') || errCode === 'unavailable' || errMsg.includes('unavailable')) {
       console.warn("Firebase connection: Client is operating in offline/fallback mode until connection is restored.");
-    } else {
+    } else if (errCode !== 'permission-denied') {
       console.log("Firebase connection check completed:", errMsg);
     }
   }
@@ -238,7 +311,10 @@ export async function getSingleDoc(collectionName: string, docId: string): Promi
   }
 
   try {
-    await waitForFirebaseAuthIfSessionPresent();
+    const fbAuth = await waitForAuthenticatedFirebaseUser();
+    if (!PUBLIC_READ_COLLECTIONS.has(collectionName) && !fbAuth.authenticated) {
+      return null;
+    }
     const rawId = String(docId).trim().replace(/^#/, '');
     const docRef = doc(db, collectionName, rawId);
     let snap = await getDoc(docRef);
@@ -246,7 +322,7 @@ export async function getSingleDoc(collectionName: string, docId: string): Promi
       snap = await getDoc(doc(db, collectionName, `#${rawId}`));
     }
     if (snap.exists()) {
-      return { id: rawId, ...snap.data() };
+      return { id: rawId, ...safeDocument(collectionName, snap.data()) };
     }
   } catch (e) {
     console.warn(`Firestore getSingleDoc notice for ${collectionName}/${docId}:`, e);
@@ -278,6 +354,74 @@ const collectionCache = new Map<string, CollectionCacheEntry>();
 const inFlightQueries = new Map<string, Promise<any[]>>();
 const CACHE_TTL_MS = 60000; // 60-second in-memory freshness window
 
+const CACHE_OWNER_STORAGE_KEY = 'tejas_cache_owner_v1';
+const USER_SCOPED_DATA_KEYS = [
+    'arrival_sheets', 'patti_export_history_v1', 'patti_cleared_registry_v1',
+  'placed_orders',
+  'ledgers',
+  'arrival_entry_data_v4',
+  'arrival_entry_sheets_v4',
+  'procurement_requests',
+  'stakeholders_v2',
+  'cached_operational_orders',
+  'product_inventory',
+];
+
+function getActiveCacheOwnerKey(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const role = getCurrentCallerRole() || localStorage.getItem('userRole') || '';
+    const uid = auth.currentUser?.uid || localStorage.getItem('userId') || localStorage.getItem('userEmail') || '';
+    if (!role && !uid) return '';
+    return `${role}:${uid}`.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+export function clearUserScopedDataCaches(): void {
+  invalidateCollectionCache();
+  if (typeof window === 'undefined') return;
+  try {
+    const owner=localStorage.getItem(CACHE_OWNER_STORAGE_KEY);
+    parkFinancialCache(owner || '');
+    USER_SCOPED_DATA_KEYS.forEach((k) => {
+      try { localStorage.removeItem(k); } catch {}
+    });
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (k.startsWith('firestore_cache_') || k.startsWith('tejas_orders_cache_'))) {
+        toRemove.push(k);
+      }
+    }
+    toRemove.forEach((k) => {
+      try { localStorage.removeItem(k); } catch {}
+    });
+    localStorage.removeItem(CACHE_OWNER_STORAGE_KEY);
+  } catch {}
+}
+
+export function ensureSessionCacheOwner(explicitOwner?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const currentOwner = (explicitOwner || getActiveCacheOwnerKey()).trim().toLowerCase();
+    if (!currentOwner) return;
+    const prevOwner = (localStorage.getItem(CACHE_OWNER_STORAGE_KEY) || '').trim().toLowerCase();
+    if (prevOwner && prevOwner !== currentOwner) {
+      clearUserScopedDataCaches();
+    }
+    if(prevOwner!==currentOwner) restoreFinancialCache(currentOwner);
+    localStorage.setItem(CACHE_OWNER_STORAGE_KEY, currentOwner);
+  } catch {}
+}
+
+export function seedCollectionCache(collectionName: string, items: any[]): void {
+  if (!collectionName || !Array.isArray(items)) return;
+  ensureSessionCacheOwner();
+  collectionCache.set(collectionName, { data: items, timestamp: Date.now() });
+}
+
 export function invalidateCollectionCache(collectionName?: string) {
   if (collectionName) {
     collectionCache.delete(collectionName);
@@ -292,6 +436,7 @@ export function invalidateCollectionCache(collectionName?: string) {
 function getLocalBackup(collectionName: string): any[] | null {
   if (typeof window === 'undefined') return null;
   try {
+    ensureSessionCacheOwner();
     // 1. Honor explicit user wipes
     if (collectionName === 'placed_orders') {
       if (localStorage.getItem('cleared_placed_orders') === 'true' || localStorage.getItem('placed_orders_cleared_all') === 'true') {
@@ -436,23 +581,89 @@ function getLocalBackup(collectionName: string): any[] | null {
   return null;
 }
 
-// Ensure Firebase Auth IndexedDB persistence has initialized before Firestore calls when a signed-in role exists
-async function waitForFirebaseAuthIfSessionPresent(): Promise<void> {
+export const PUBLIC_READ_COLLECTIONS = new Set([
+  'product_inventory',
+  'store_config',
+  'broadcast_notifications',
+]);
+
+let missingFirebaseSessionNotifiedForRole: string | null = null;
+
+export interface FirebaseAuthReadinessResult {
+  authenticated: boolean;
+  uid: string | null;
+  role: ReturnType<typeof getCurrentCallerRole>;
+  expiredOrMissingFirebaseAuth: boolean;
+}
+
+export function resetFirebaseSessionNoticeState(): void {
+  missingFirebaseSessionNotifiedForRole = null;
+}
+
+/**
+ * Awaits Firebase Auth persistence hydration and returns whether an authenticated
+ * Firebase user is currently available before protected Firestore reads/listeners start.
+ */
+export async function waitForAuthenticatedFirebaseUser(maxWaitMs = 2500): Promise<FirebaseAuthReadinessResult> {
   try {
-    if (typeof window === 'undefined') return;
-    const callerRole = getCurrentCallerRole();
-    if (!callerRole || auth.currentUser) return;
-    if (typeof auth.authStateReady === 'function') {
+    if (!auth.currentUser && typeof auth.authStateReady === 'function') {
       await Promise.race([
         auth.authStateReady(),
-        new Promise((resolve) => setTimeout(resolve, 1500))
+        new Promise((resolve) => setTimeout(resolve, maxWaitMs)),
       ]).catch(() => {});
     }
   } catch {}
+
+  const role = getCurrentCallerRole();
+  const uid = auth.currentUser?.uid || null;
+  const authenticated = Boolean(uid);
+  const expiredOrMissingFirebaseAuth = Boolean(!authenticated && role);
+
+  if (expiredOrMissingFirebaseAuth && typeof window !== 'undefined' && missingFirebaseSessionNotifiedForRole !== role) {
+    missingFirebaseSessionNotifiedForRole = role || 'unknown';
+    window.dispatchEvent(new CustomEvent('firebase-session-missing', { detail: { role } }));
+  } else if (authenticated) {
+    missingFirebaseSessionNotifiedForRole = null;
+  }
+
+  return {
+    authenticated,
+    uid,
+    role,
+    expiredOrMissingFirebaseAuth,
+  };
+}
+
+export function classifyFirestoreError(err: any): {
+  kind: 'permission_denied' | 'blocked_or_unavailable' | 'offline' | 'other';
+  message: string;
+} {
+  const code = String(err?.code || '').toLowerCase();
+  const msg = String(err?.message || err || '');
+  const lower = msg.toLowerCase();
+
+  if (code === 'permission-denied' || lower.includes('missing or insufficient permissions')) {
+    return { kind: 'permission_denied', message: msg };
+  }
+  if (lower.includes('err_blocked_by_client') || lower.includes('failed to fetch')) {
+    return {
+      kind: 'blocked_or_unavailable',
+      message: 'Firestore real-time channel was blocked by browser privacy shields/extensions (ERR_BLOCKED_BY_CLIENT). Disable Shields/ad-blocker for firestore.googleapis.com if live sync is impacted.',
+    };
+  }
+  if (code === 'unavailable' || lower.includes('client is offline') || lower.includes('transport errored')) {
+    return { kind: 'offline', message: msg };
+  }
+  return { kind: 'other', message: msg };
+}
+
+// Legacy alias kept for internal callers
+async function waitForFirebaseAuthIfSessionPresent(): Promise<void> {
+  await waitForAuthenticatedFirebaseUser(1500);
 }
 
 // Fetch collection docs scoped by caller ownership for Buyers/Merchants so Firestore Rules never reject unscoped scans
-async function getScopedCollectionSnapshots(collectionName: string): Promise<any[]> {
+async function getScopedCollectionSnapshots(collectionName: string, fromServer = false): Promise<any[]> {
   const callerRole = getCurrentCallerRole();
   const uid = auth.currentUser?.uid || (typeof window !== 'undefined' ? localStorage.getItem('userId') : null);
   // Buyers must NEVER query placed_orders directly (grouped POs contain sibling buyer data);
@@ -489,25 +700,47 @@ async function getScopedCollectionSnapshots(collectionName: string): Promise<any
     return snap && snap.exists() ? [snap] : [];
   }
 
-  const querySnapshot = await getDocs(collection(db, collectionName));
+  const read = fromServer ? getDocsFromServer : getDocs;
+  const querySnapshot = await read(collection(db, collectionName));
   return querySnapshot.docs;
 }
 
 // Background fresh fetch & sync worker
-async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[]> {
-  const inFlight = inFlightQueries.get(collectionName);
+async function fetchAndSyncFreshCollection(collectionName: string, fromServer = false): Promise<any[]> {
+  const queryKey = fromServer ? `${collectionName}:server` : collectionName;
+  const inFlight = inFlightQueries.get(queryKey);
   if (inFlight) {
+    perfRecordFirestoreOp({
+      collection: collectionName,
+      op: 'getCollectionDocs',
+      outcome: 'deduped_inflight',
+      docCount: 0,
+      durationMs: 0,
+      forceFresh: false,
+    });
     return inFlight;
   }
 
+  const startedAt = perfStart();
   const queryPromise = (async () => {
     try {
-      await waitForFirebaseAuthIfSessionPresent();
-      const rawDocs = await getScopedCollectionSnapshots(collectionName);
+      const fbAuth = await waitForAuthenticatedFirebaseUser();
+      if (!PUBLIC_READ_COLLECTIONS.has(collectionName) && !fbAuth.authenticated) {
+        perfRecordFirestoreOp({
+          collection: collectionName,
+          op: 'getCollectionDocs',
+          outcome: 'skipped',
+          docCount: 0,
+          durationMs: perfEnd(`firestore:${collectionName}`, startedAt, { reason: 'unauthenticated' }),
+          forceFresh: false,
+        });
+        return [];
+      }
+      const rawDocs = await getScopedCollectionSnapshots(collectionName, fromServer);
       const itemsMap = new Map<string, any>();
 
       rawDocs.forEach((docSnap) => {
-        const docData = docSnap.data();
+        const docData = safeDocument(collectionName, docSnap.data());
         const rawId = docSnap.id.replace(/^#/, '');
         const canonicalKey = rawId.toLowerCase();
 
@@ -567,13 +800,31 @@ async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[
         }
       }
       collectionCache.set(collectionName, { data: items, timestamp: Date.now() });
+      perfRecordFirestoreOp({
+        collection: collectionName,
+        op: 'getCollectionDocs',
+        outcome: 'network',
+        docCount: items.length,
+        durationMs: perfEnd(`firestore:${collectionName}`, startedAt, { docCount: items.length }),
+        forceFresh: false,
+      });
 
-      // Save to localStorage for instant cold start on next refresh/launch
-      if (typeof window !== 'undefined') {
+      // The catalog view persists its formatted snapshot after a server-confirmed read.
+      if (typeof window !== 'undefined' && !fromServer) {
+        ensureSessionCacheOwner();
         try {
-          localStorage.setItem(`firestore_cache_${collectionName}`, JSON.stringify(items));
-          if (collectionName === 'placed_orders' && items.length > 0) {
-            localStorage.setItem('placed_orders', JSON.stringify(items));
+          if (collectionName === 'placed_orders') {
+            if (items.length > 0) {
+              localStorage.setItem('placed_orders', JSON.stringify(items));
+            }
+          } else if (collectionName === 'ledgers') {
+            localStorage.setItem('ledgers', JSON.stringify(items));
+          } else if (collectionName === 'procurement_requests') {
+            localStorage.setItem('procurement_requests', JSON.stringify(items));
+          } else if (collectionName === 'product_inventory') {
+            localStorage.setItem('product_inventory', JSON.stringify(items));
+          } else {
+            localStorage.setItem(`firestore_cache_${collectionName}`, JSON.stringify(items));
           }
 
           // When stakeholders are fetched from Firestore, seamlessly merge into stakeholders_v2 so all devices stay in sync
@@ -622,6 +873,7 @@ async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[
       return items;
     } catch (error: any) {
       console.warn(`Firestore getCollectionDocs notice for ${collectionName}:`, error?.message || error);
+      if (fromServer) throw error;
       if (typeof window !== 'undefined') {
         const localData = getLocalBackup(collectionName);
         if (localData) {
@@ -631,12 +883,17 @@ async function fetchAndSyncFreshCollection(collectionName: string): Promise<any[
       }
       return [];
     } finally {
-      inFlightQueries.delete(collectionName);
+      inFlightQueries.delete(queryKey);
     }
   })();
 
-  inFlightQueries.set(collectionName, queryPromise);
+  inFlightQueries.set(queryKey, queryPromise);
   return queryPromise;
+}
+
+// A server-confirmed result lets the catalog distinguish an outage from an empty inventory.
+export function getLiveCatalogProducts(): Promise<any[]> {
+  return fetchAndSyncFreshCollection('product_inventory', true);
 }
 
 // Helper: Get all documents from a collection with SWR (Stale-While-Revalidate) instant rendering & strict role boundary
@@ -666,6 +923,14 @@ export async function getCollectionDocs(collectionName: string, forceFresh = fal
   if (!forceFresh) {
     const cached = collectionCache.get(collectionName);
     if (cached && (Date.now() - cached.timestamp < CACHE_TTL_MS)) {
+      perfRecordFirestoreOp({
+        collection: collectionName,
+        op: 'getCollectionDocs',
+        outcome: 'hit_memory',
+        docCount: cached.data.length,
+        durationMs: 0,
+        forceFresh: false,
+      });
       return cached.data;
     }
 
@@ -674,6 +939,14 @@ export async function getCollectionDocs(collectionName: string, forceFresh = fal
     if (localData && localData.length > 0) {
       // Seed in-memory cache temporarily
       collectionCache.set(collectionName, { data: localData, timestamp: Date.now() });
+      perfRecordFirestoreOp({
+        collection: collectionName,
+        op: 'getCollectionDocs',
+        outcome: 'hit_local',
+        docCount: localData.length,
+        durationMs: 0,
+        forceFresh: false,
+      });
 
       // Silently revalidate fresh Firestore data in background
       fetchAndSyncFreshCollection(collectionName).catch(err => {
@@ -688,6 +961,15 @@ export async function getCollectionDocs(collectionName: string, forceFresh = fal
     if (inFlight) {
       return inFlight;
     }
+  } else {
+    perfRecordFirestoreOp({
+      collection: collectionName,
+      op: 'getCollectionDocs',
+      outcome: 'skipped',
+      docCount: 0,
+      durationMs: 0,
+      forceFresh: true,
+    });
   }
 
   // If forceFresh or no local data exists, await fresh fetch directly
@@ -695,21 +977,21 @@ export async function getCollectionDocs(collectionName: string, forceFresh = fal
 }
 
 // Helper: Set/Write a specific document by ID with strict role isolation
-export async function setCollectionDoc(collectionName: string, docId: string, data: any): Promise<void> {
+export async function setCollectionDoc(collectionName: string, docId: string, data: any): Promise<boolean> {
   const callerRole = getCurrentCallerRole();
 
   if (callerRole === 'merchant') {
     const forbiddenForMerchant = ['ledgers', 'patti', 'pending_loadings', 'arrival_entries', 'product_inventory', 'users'];
     if (forbiddenForMerchant.includes(collectionName)) {
       console.warn(`[Security Guard] Blocked unauthorized merchant write to collection: ${collectionName}`);
-      return;
+      return false;
     }
     if (collectionName === 'stakeholders') {
       const myUid = auth.currentUser?.uid || localStorage.getItem('userId');
       const cleanId = String(docId).replace(/^#/, '');
       if (myUid && cleanId !== myUid) {
         console.warn(`[Security Guard] Merchant blocked from writing to foreign stakeholder document: ${docId}`);
-        return;
+        return false;
       }
     }
   }
@@ -718,14 +1000,17 @@ export async function setCollectionDoc(collectionName: string, docId: string, da
     const forbiddenForEmployee = ['ledgers', 'patti', 'users'];
     if (forbiddenForEmployee.includes(collectionName)) {
       console.warn(`[Security Guard] Blocked unauthorized staff write to collection: ${collectionName}`);
-      return;
+      return false;
     }
   }
 
   try {
-    await waitForFirebaseAuthIfSessionPresent();
+    const fbAuth = await waitForAuthenticatedFirebaseUser();
+    if (!PUBLIC_READ_COLLECTIONS.has(collectionName) && !fbAuth.authenticated) {
+      return false;
+    }
     const rawId = String(docId).trim().replace(/^#/, '');
-    const cleanData = JSON.parse(JSON.stringify(data));
+    const cleanData = JSON.parse(JSON.stringify(safeDocument(collectionName, data)));
     if (cleanData && typeof cleanData === 'object' && cleanData.id) {
       cleanData.id = String(cleanData.id).trim().replace(/^#/, '');
     }
@@ -736,10 +1021,25 @@ export async function setCollectionDoc(collectionName: string, docId: string, da
     // Clean up any legacy duplicate '#rawId' document in Firestore
     deleteDoc(doc(db, collectionName, `#${rawId}`)).catch(() => {});
     invalidateCollectionCache(collectionName);
+    return true;
   } catch (error) {
     console.warn(`Firestore setDoc warning for ${collectionName}/${docId}:`, error);
     throw error;
   }
+}
+
+// Reserve both current and legacy IDs in the same transaction as the creation.
+export async function createOfflinePlacedOrder(order: Record<string, any>) {
+  if (!/^OFF-PO-[A-Z0-9-]+$/.test(order.id) || !order.isOfflineOrder) throw new Error('Invalid offline order.');
+  const ref = doc(db, 'placed_orders', order.id);
+  const legacy = doc(db, 'placed_orders', '#' + order.id);
+  await runTransaction(db, async tx => {
+    if ((await tx.get(ref)).exists() || (await tx.get(legacy)).exists()) {
+      throw new Error('This PO reference already exists. Please place the order again.');
+    }
+    tx.set(ref, JSON.parse(JSON.stringify(order)));
+  });
+  invalidateCollectionCache('placed_orders');
 }
 
 // Helper: Run an atomic Firestore transaction on a placed_orders document
@@ -802,7 +1102,7 @@ export function subscribeCollectionDocs(collectionName: string, callback: (docs:
     return onSnapshot(targetRef, (snapshot) => {
       const docs = snapshot.docs.map(d => {
         const rawId = d.id.replace(/^#/, '');
-        return { id: rawId, ...d.data() };
+        return { id: rawId, ...safeDocument(collectionName, d.data()) };
       });
       callback(docs);
     }, (err) => {
@@ -1415,68 +1715,29 @@ export async function autoCreateArrivalEntryForIncomingLog(
     const targetSheetId = sheets[targetSheetIndex]?.id || expectedSheetId;
     const targetSheetName = sheets[targetSheetIndex]?.name || targetMonthYear;
 
-    newItemsToInject.forEach((newItem, idx) => {
-      const cleanBill = newItem.billNo ? String(newItem.billNo).trim().replace(/[^a-zA-Z0-9_-]/g, '') : '';
-      const subSuffix = newItem.subOrderId ? `-${newItem.subOrderId}` : `-${idx + 1}`;
-      const canonicalDocId = cleanBill ? `row-${targetSheetId}-${cleanBill}${subSuffix}` : `row-${targetSheetId}-${Date.now()}${subSuffix}`;
+    const injected = new Set<any>();
+    newItemsToInject.forEach(newItem => {
+      // A bill is not an identity. Keep the original document on retries.
+      const targetPo = String(newItem.purchaseOrderNo).trim().toUpperCase();
+      const matches = currentGrid.map((r,i) => ({r,i})).filter(({r,i}) => r && !usedIndices.has(i)
+        && String(r.purchaseOrderNo || r.mainPoNo || '').trim().replace(/^#/, '').toUpperCase() === targetPo
+        && String(r.subOrderId || '') === String(newItem.subOrderId || '')
+        && String(r.billNo || '').trim() === String(newItem.billNo || '').trim());
+      if (matches.length > 1) throw new Error('Ambiguous arrival. Review existing deliveries.');
+      const existingIdx = matches[0]?.i ?? -1;
+      const canonicalDocId = matches[0]?.r.id || 'arrival-' + encodeURIComponent(JSON.stringify([
+        targetSheetId,targetPo,newItem.subOrderId || '',newItem.billNo || ''
+      ]));
       newItem.id = canonicalDocId;
-
-      const targetBill = newItem.billNo ? String(newItem.billNo).trim().toUpperCase() : '';
-      const targetPo = newItem.purchaseOrderNo ? String(newItem.purchaseOrderNo).trim().toUpperCase().replace(/^#/, '') : '';
-      const targetMainPo = newItem.mainPoNo ? String(newItem.mainPoNo).trim().toUpperCase().replace(/^#/, '') : '';
-      const targetSubId = newItem.subOrderId;
-      const targetParty = newItem.partyName ? String(newItem.partyName).trim().toUpperCase() : '';
-
-      // Look for existing row with matching billNo, or matching purchaseOrderNo + sub-order identity
-      const existingIdx = currentGrid.findIndex((r: any, rIdx: number) => {
-        if (!r || usedIndices.has(rIdx)) return false;
-
-        const rBill = r.billNo ? String(r.billNo).trim().toUpperCase() : '';
-        const rPo = r.purchaseOrderNo ? String(r.purchaseOrderNo).trim().toUpperCase().replace(/^#/, '') : '';
-        const rParty = r.partyName ? String(r.partyName).trim().toUpperCase() : '';
-        const rSubId = r.subOrderId;
-
-        // 1. Exact non-empty Bill No match
-        if (targetBill && rBill && targetBill === rBill) {
-          return true;
-        }
-
-        // 2. Sub-order ID match
-        if (targetSubId && rSubId && targetSubId === rSubId) {
-          return true;
-        }
-
-        // 3. Purchase Order match with sub-order disambiguation
-        if ((targetPo && rPo && targetPo === rPo) || (targetMainPo && rPo && targetMainPo === rPo)) {
-          if (targetSubId && rSubId) {
-            return targetSubId === rSubId;
-          }
-          if (newItem.subIndex !== undefined && r.subIndex !== undefined) {
-            return newItem.subIndex === r.subIndex;
-          }
-          if (targetParty && rParty && targetParty === rParty) {
-            return true;
-          }
-          // If neither has subOrderId or party info, only match if it's an unfilled placeholder
-          if (!targetSubId && !rSubId && !rParty && (!r.qty || parseFloat(r.qty) === 0)) {
-            return true;
-          }
-        }
-
-        return false;
-      });
-
       if (existingIdx !== -1) {
         usedIndices.add(existingIdx);
-        currentGrid[existingIdx] = {
-          ...currentGrid[existingIdx],
-          ...newItem,
-          id: canonicalDocId
-        };
-      } else {
+        return;
+      }
+      {
+        injected.add(newItem);
         // Find first blank row that has not been claimed in this run
         let blankIdx = currentGrid.findIndex((r: any, bIdx: number) => 
-          !usedIndices.has(bIdx) && (!r || (!r.purchaseOrderNo && !r.partyName && !r.millerName && (!r.qty || parseFloat(r.qty) === 0)))
+          !usedIndices.has(bIdx) && (!r || (!isMeaningfulRow(r) && String(r.id).startsWith("row-empty-")))
         );
         if (blankIdx !== -1) {
           usedIndices.add(blankIdx);
@@ -1488,7 +1749,34 @@ export async function autoCreateArrivalEntryForIncomingLog(
       }
     });
 
-    // 4. Save back to localStorage synchronously in the correct Month+Year sheet
+    // A retry must never replace an existing arrival or its payment details.
+    if (injected.size) {
+      const rows = [...injected];
+      if (new Set(rows.map(row => row.id)).size !== rows.length) throw new Error('Duplicate arrival identities.');
+      await runTransaction(db, async tx => {
+        const refs = rows.map(row => doc(db,'arrival_entries',row.id));
+        const snapshots = await Promise.all(refs.map(ref => tx.get(ref)));
+        const sheetRef = doc(db,'arrival_sheets',targetSheetId);
+        const metadata = await tx.get(sheetRef);
+        await checkMembership(db,tx,rows.filter((_,i)=>!snapshots[i].exists()).map(r=>({...r,sheetId:targetSheetId})));
+        if (!metadata.exists()) tx.set(sheetRef,{id:targetSheetId,name:targetSheetName,createdAt:Date.now()});
+        markMembership(db,tx,rows.filter((_,i)=>!snapshots[i].exists()).map(r=>({...r,sheetId:targetSheetId})));
+        snapshots.forEach((snap,i) => {
+          if (!snap.exists()) tx.set(refs[i],JSON.parse(JSON.stringify({
+            ...rows[i],sheetId:targetSheetId,sheetName:targetSheetName
+          })));
+        });
+        return snapshots;
+      }).then(snaps => {
+        for (const snap of snaps) {
+          const idx = currentGrid.findIndex(r => r.id === snap.id);
+          if (idx >= 0 && snap.exists()) currentGrid[idx] = {...snap.data(),id:snap.id};
+        }
+      });
+      invalidateCollectionCache('arrival_entries');
+    }
+
+    // Publish only after Firestore has confirmed creation.
     sheets[targetSheetIndex] = {
       ...sheets[targetSheetIndex],
       data: currentGrid
@@ -1498,33 +1786,6 @@ export async function autoCreateArrivalEntryForIncomingLog(
 
     // Save goto_arrival_bill so ArrivalEntry highlights it
     sessionStorage.setItem('goto_arrival_bill', firstBillNo || normPo || orderId);
-
-    // 5. Dual-write only the newly injected items to Cloud Firestore asynchronously
-    const cloudFormatted = newItemsToInject.map((row, idx) => {
-      const existingId = row.id && !String(row.id).startsWith('row-empty-') ? String(row.id).replace(/^#/, '') : null;
-      const cleanBill = row.billNo ? String(row.billNo).trim().replace(/[^a-zA-Z0-9_-]/g, '') : '';
-      const subSuffix = row.subOrderId ? `-${row.subOrderId}` : `-${idx + 1}`;
-      const docId = existingId || (cleanBill ? `row-${targetSheetId}-${cleanBill}${subSuffix}` : `row-${targetSheetId}-${Date.now()}${subSuffix}`);
-      return {
-        ...row,
-        id: docId,
-        sheetId: targetSheetId,
-        sheetName: targetSheetName
-      };
-    });
-    
-    // Explicitly write each document to ensure it immediately persists in Firestore
-    cloudFormatted.forEach(cf => {
-      setCollectionDoc('arrival_entries', cf.id, cf).catch(e => console.error('Cloud arrival entry set error:', e));
-    });
-    syncCollection('arrival_entries', cloudFormatted).catch(e => console.error('Cloud arrival entry sync error:', e));
-
-    // Register this month sheet in Firestore
-    setCollectionDoc('arrival_sheets', targetSheetId, {
-      id: targetSheetId,
-      name: targetSheetName,
-      createdAt: Date.now()
-    }).catch(() => {});
 
     // Notify all open tabs & components immediately
     window.dispatchEvent(new CustomEvent('arrival-entry-updated', { detail: { sheetId: targetSheetId, billNo: firstBillNo || normPo || orderId } }));
@@ -1583,144 +1844,3 @@ export async function updateLedgersForLifting(
     console.error("Error updating ledgers for lifting:", err);
   }
 }
-
-/**
- * Removes an arrival entry row for a specific sub-order or order from both
- * localStorage ('arrival_entry_sheets_v4', 'arrival_entry_data_v4') and Cloud Firestore ('arrival_entries').
- */
-export async function removeArrivalEntryForSubOrder(
-  orderId: string,
-  subOrderId?: string,
-  billNo?: string,
-  partyName?: string
-): Promise<boolean> {
-  if (typeof window === 'undefined') return false;
-
-  try {
-    const normPo = String(orderId || '').trim().toUpperCase().replace(/^#/, '');
-    const normSub = String(subOrderId || '').trim().toLowerCase();
-    const normBill = String(billNo || '').trim().toLowerCase();
-    const normParty = String(partyName || '').trim().toLowerCase();
-
-    // 1. Clean localStorage sheets
-    const rawSheets = localStorage.getItem('arrival_entry_sheets_v4');
-    let sheets: any[] = [];
-    if (rawSheets) {
-      try { sheets = JSON.parse(rawSheets); } catch (e) { sheets = []; }
-    }
-
-    let modified = false;
-    const removedDocIds: string[] = [];
-
-    sheets.forEach((sheet: any) => {
-      if (!sheet || !Array.isArray(sheet.data)) return;
-      sheet.data = sheet.data.map((row: any, idx: number) => {
-        if (!row) return row;
-        const rPo = String(row.purchaseOrderNo || row.mainPoNo || '').trim().toUpperCase().replace(/^#/, '');
-        const rSub = String(row.subOrderId || '').trim().toLowerCase();
-        const rBill = String(row.billNo || '').trim().toLowerCase();
-        const rParty = String(row.partyName || row.buyer || '').trim().toLowerCase();
-
-        let match = false;
-        if (normSub && rSub && normSub === rSub) {
-          match = true;
-        } else if (normPo && rPo && normPo === rPo) {
-          if (normParty && rParty && normParty === rParty) match = true;
-          else if (normBill && rBill && normBill === rBill && normParty && rParty === normParty) match = true;
-        } else if (normParty && rParty && normParty === rParty && normBill && rBill && normBill === rBill) {
-          match = true;
-        }
-
-        if (match) {
-          modified = true;
-          if (row.id) removedDocIds.push(row.id);
-          // Preserve grid structure by replacing with empty row placeholder
-          return { id: `row-empty-${Date.now()}-${idx}`, date: row.date || '' };
-        }
-        return row;
-      });
-    });
-
-    if (modified) {
-      localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(sheets));
-      if (sheets[0]?.data) {
-        localStorage.setItem('arrival_entry_data_v4', JSON.stringify(sheets[0].data));
-      }
-    }
-
-    // Also clean standalone arrival_entry_data_v4
-    const rawData = localStorage.getItem('arrival_entry_data_v4');
-    if (rawData) {
-      try {
-        const grid = JSON.parse(rawData);
-        if (Array.isArray(grid)) {
-          let gMod = false;
-          const cleanedGrid = grid.map((row: any, idx: number) => {
-            if (!row) return row;
-            const rPo = String(row.purchaseOrderNo || row.mainPoNo || '').trim().toUpperCase().replace(/^#/, '');
-            const rSub = String(row.subOrderId || '').trim().toLowerCase();
-            const rBill = String(row.billNo || '').trim().toLowerCase();
-            const rParty = String(row.partyName || row.buyer || '').trim().toLowerCase();
-
-            let match = false;
-            if (normSub && rSub && normSub === rSub) match = true;
-            else if (normPo && rPo && normPo === rPo && normParty && rParty === normParty) match = true;
-            else if (normParty && rParty && normParty === rParty && normBill && rBill && normBill === rBill) match = true;
-
-            if (match) {
-              gMod = true;
-              return { id: `row-empty-${Date.now()}-${idx}`, date: row.date || '' };
-            }
-            return row;
-          });
-          if (gMod) {
-            localStorage.setItem('arrival_entry_data_v4', JSON.stringify(cleanedGrid));
-          }
-        }
-      } catch (e) {}
-    }
-
-    // 2. Remove from Firestore 'arrival_entries' collection asynchronously
-    (async () => {
-      try {
-        const docs = await getCollectionDocs('arrival_entries').catch(() => []);
-        if (Array.isArray(docs) && docs.length > 0) {
-          const deletePromises: Promise<any>[] = [];
-          docs.forEach((doc: any) => {
-            if (!doc || !doc.id) return;
-            const dPo = String(doc.purchaseOrderNo || doc.mainPoNo || '').trim().toUpperCase().replace(/^#/, '');
-            const dSub = String(doc.subOrderId || '').trim().toLowerCase();
-            const dBill = String(doc.billNo || '').trim().toLowerCase();
-            const dParty = String(doc.partyName || doc.buyer || '').trim().toLowerCase();
-
-            let match = false;
-            if (normSub && dSub && normSub === dSub) match = true;
-            else if (normPo && dPo && normPo === dPo && normParty && dParty && normParty === dParty) match = true;
-            else if (normParty && dParty && normParty === dParty && normBill && dBill && normBill === dBill) match = true;
-            else if (removedDocIds.includes(doc.id)) match = true;
-
-            if (match) {
-              deletePromises.push(deleteCollectionDoc('arrival_entries', doc.id).catch(() => {}));
-            }
-          });
-          if (deletePromises.length > 0) {
-            await Promise.allSettled(deletePromises);
-          }
-        }
-      } catch (err) {
-        console.warn("Error removing cloud arrival entry:", err);
-      }
-    })();
-
-    // 3. Dispatch events so other tabs and views update immediately
-    window.dispatchEvent(new Event('storage'));
-    window.dispatchEvent(new CustomEvent('arrival-entry-updated', { detail: { orderId, subOrderId, billNo, partyName } }));
-
-    return true;
-  } catch (error) {
-    console.error("Failed to remove arrival entry:", error);
-    return false;
-  }
-}
-
-

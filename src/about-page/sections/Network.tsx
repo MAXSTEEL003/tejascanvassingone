@@ -4,7 +4,7 @@ import { SUPPLY_HUBS, NETWORK_STATS, StateHub } from "../data/networkData"
 import Button from "../components/Button"
 import SplitText from "../components/SplitText"
 import SectionLabel from "../components/SectionLabel"
-import Reveal, { CountUp } from "../components/Reveal"
+import Reveal from "../components/Reveal"
 
 const REGIONS = ["All", "North", "West", "South", "East & Central"] as const
 type RegionFilter = typeof REGIONS[number]
@@ -103,8 +103,8 @@ export default function Network() {
                   i % 2 ? "border-l border-gold/15 pl-3.5 sm:pl-6" : ""
                 } ${i > 0 ? "lg:border-l lg:border-gold/15 lg:pl-8" : ""}`}
               >
-                <dd className="font-display text-3xl sm:text-5xl md:text-6xl italic text-gold font-normal flex flex-wrap items-baseline">
-                  <CountUp to={n as number} suffix={sx as string} />
+                <dd className="font-display tabular-nums text-3xl sm:text-5xl md:text-6xl italic text-gold font-normal flex flex-wrap items-baseline">
+                  {n}{sx}
                 </dd>
                 <dt className="eyebrow mt-2 sm:mt-3 text-xs sm:text-sm text-ivory/90 font-medium leading-tight">{l}</dt>
                 <p className="mt-1 font-mono text-[10px] sm:text-[11px] text-sand/60 leading-snug">{sub}</p>

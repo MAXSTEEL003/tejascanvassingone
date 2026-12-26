@@ -1,3 +1,5 @@
+import { isIsolatedFirebaseProject } from '../lib/firebaseAppletConfig';
+import { fetchOperations } from '../lib/auth';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
@@ -128,6 +130,7 @@ function resolveBillDocumentUrl(url?: string): string {
   ) {
     return trimmed;
   }
+  if (isIsolatedFirebaseProject) return "";
   const appBBase = 'https://kesharkali.vercel.app';
   return `${appBBase}${trimmed.startsWith('/') ? '' : '/'}${trimmed}`;
 }
@@ -412,7 +415,7 @@ export default function MillerUpdatesView() {
   // Fetch updates from backend API & local cache
   const fetchBackendUpdates = async () => {
     try {
-      const res = await fetch('/api/integration/miller-updates');
+      const res = await fetchOperations('/api/integration/miller-updates');
       if (res.ok) {
         const data = await res.json();
         if (data && Array.isArray(data.updates)) {
@@ -446,6 +449,7 @@ export default function MillerUpdatesView() {
   // Sync accepted orders, loadings, and bills from App B (Keshar Kali Supplier Portal)
   // Implements dual-channel sync (Server endpoint + Direct CORS client fallback)
   const triggerAppBSync = async (isManual = false) => {
+    if (isIsolatedFirebaseProject) return;
     try {
       if (isManual) setIsSyncingAppB(true);
 
@@ -455,7 +459,7 @@ export default function MillerUpdatesView() {
 
       // 1. Attempt backend proxy sync first
       try {
-        const res = await fetch('/api/integration/sync-app-b', { method: 'POST' });
+        const res = await fetchOperations('/api/integration/sync-app-b', { method: 'POST' });
         if (res.ok) {
           const data = await res.json();
           if (data && data.success) {
@@ -877,7 +881,7 @@ export default function MillerUpdatesView() {
   // Action: Mark all updates as read
   const handleMarkAllRead = async () => {
     try {
-      await fetch('/api/integration/miller-updates/mark-all-read', { method: 'POST' });
+      await fetchOperations('/api/integration/miller-updates/mark-all-read', { method: 'POST' });
       setRawUpdates(prev => prev.map(u => ({ ...u, read: true })));
       localStorage.setItem('miller_updates_unread_count', '0');
       window.dispatchEvent(new CustomEvent('miller-updates-changed'));
@@ -1282,9 +1286,9 @@ export default function MillerUpdatesView() {
           <button
             type="button"
             onClick={() => triggerAppBSync(true)}
-            disabled={isSyncingAppB}
+            disabled={isSyncingAppB || isIsolatedFirebaseProject}
             className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-all shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-            title="Sync accepted purchase orders, attached bills, and lorry dispatches from App B"
+            title={isIsolatedFirebaseProject ? "Supplier sync disabled in Preview" : "Sync accepted purchase orders, attached bills, and lorry dispatches from App B"}
           >
             <RefreshCw className={cn("w-3.5 h-3.5", isSyncingAppB && "animate-spin")} />
             <span>{isSyncingAppB ? "Syncing App B..." : "Sync App B"}</span>

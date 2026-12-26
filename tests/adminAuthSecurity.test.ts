@@ -1,3 +1,5 @@
+import { testAdminPassword } from './isolatedLoginFixture';
+import { withAcceptedMetaMessage } from './metaProviderFixture';
 process.env.NODE_ENV = 'test';
 import assert from 'assert';
 import crypto from 'crypto';
@@ -220,10 +222,10 @@ async function runSecurityTests() {
     assert.strictEqual(resPo.statusCode, 200, `dispatch-po returns 200 for HMAC admin token (got ${resPo.statusCode})`);
     assert.strictEqual(resPo.body.success, true);
 
-    const resWa = await executeRoute(dispatchWaHandler, {
+    const resWa = await withAcceptedMetaMessage(() => executeRoute(dispatchWaHandler, {
       headers: { authorization: `Bearer ${adminToken}` },
       body: { to: "919945351166" }
-    });
+    }));
     assert.strictEqual(resWa.statusCode, 200, `dispatch-whatsapp returns 200 for HMAC admin token (got ${resWa.statusCode})`);
     assert.strictEqual(resWa.body.success, true);
   });
@@ -231,12 +233,12 @@ async function runSecurityTests() {
   // 9. Admin password in request body alone is REJECTED on dispatch endpoints (401), but ACCEPTED on admin config routes
   await test("9. Admin password in request body alone is REJECTED on dispatch endpoints (401), but ACCEPTED on admin config routes", async () => {
     const resPo = await executeRoute(dispatchPoHandler, {
-      body: { adminPassword: "adinarayan1977" }
+      body: { adminPassword: testAdminPassword }
     });
     assert.strictEqual(resPo.statusCode, 401, `dispatch-po must reject body password alone (got ${resPo.statusCode})`);
 
     const resWa = await executeRoute(dispatchWaHandler, {
-      body: { adminPassword: "adinarayan1977", to: "919945351166" }
+      body: { adminPassword: testAdminPassword, to: "919945351166" }
     });
     assert.strictEqual(resWa.statusCode, 401, `dispatch-whatsapp must reject body password alone (got ${resWa.statusCode})`);
 
@@ -245,7 +247,7 @@ async function runSecurityTests() {
     if (configHandler) {
       let configStatus = 200;
       const configReq: any = {
-        body: { adminPassword: "adinarayan1977", clientId: "c", clientSecret: "s", refreshToken: "r" },
+        body: { adminPassword: testAdminPassword, clientId: "c", clientSecret: "s", refreshToken: "r" },
         headers: {}
       };
       const configRes: any = {

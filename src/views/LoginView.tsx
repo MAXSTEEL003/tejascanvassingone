@@ -28,6 +28,7 @@ import {
   signInWithEmailAndPassword, 
   createUserWithEmailAndPassword,
   signInWithPopup,
+  sendPasswordResetEmail,
   GoogleAuthProvider,
   RecaptchaVerifier,
   ConfirmationResult
@@ -42,6 +43,7 @@ import {
   isAuthorizedAdminGoogleAccount,
   setAuthSession,
 } from '../lib/auth';
+import { perfMark } from '../utils/perfMonitor';
 
 declare global {
   interface Window {
@@ -91,6 +93,74 @@ interface LoginViewProps {
   defaultTab?: 'signin' | 'signup';
   secretRole?: 'admin' | 'employee' | 'miller';
   defaultPortal?: 'merchant' | 'employee' | 'admin' | 'miller';
+}
+
+function MerchantPasswordRecovery({ identifier, onBack }: { identifier: string; onBack: () => void }) {
+  const [email, setEmail] = useState(identifier.includes('@') ? identifier.trim() : '');
+  const [status, setStatus] = useState<'idle' | 'sending' | 'requested' | 'error' | 'broker'>('idle');
+  const canRequestEmail = import.meta.env.FORCE_PREVIEW_ISOLATION !== 'true' || Boolean(auth.emulatorConfig);
+
+  const requestReset = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const address = email.trim();
+    if (address.toLowerCase().endsWith('@tejasc.in')) {
+      setStatus('broker');
+      return;
+    }
+    setStatus('sending');
+    try {
+      await sendPasswordResetEmail(auth, address);
+      setStatus('requested');
+    } catch (error) {
+      // Keep the same response for an unknown email and an accepted request.
+      setStatus((error as { code?: string })?.code === 'auth/user-not-found' ? 'requested' : 'error');
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      {canRequestEmail && (
+        <form onSubmit={requestReset} className="space-y-3">
+          <div className="space-y-1.5">
+            <label htmlFor="merchant-reset-email" className="block text-xs font-semibold text-sand">Registered email</label>
+            <input
+              id="merchant-reset-email"
+              type="email"
+              autoComplete="email"
+              autoFocus
+              required
+              value={email}
+              onChange={event => { setEmail(event.target.value); setStatus('idle'); }}
+              disabled={status === 'sending'}
+              className="w-full rounded-xl border border-white/20 bg-[#16120d] px-3.5 py-2.5 text-base text-ivory focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={status === 'sending'}
+            className="w-full rounded-full bg-gold px-4 py-3 text-sm font-semibold text-ink hover:bg-gold-light focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold disabled:opacity-60"
+          >
+            {status === 'sending' ? 'Requesting link…' : 'Request reset link'}
+          </button>
+          <div role="status" className="text-sm leading-relaxed text-sand empty:hidden">
+            {status === 'requested' && 'If this email is eligible for a reset, look for a link in your inbox or spam folder.'}
+            {status === 'broker' && 'Call the Broker Desk to reset a password for this account.'}
+          </div>
+          {status === 'error' && (
+            <p role="alert" className="text-sm text-rose-300">We couldn’t request a reset link. Try again or call the Broker Desk.</p>
+          )}
+        </form>
+      )}
+      <p className="text-sm leading-relaxed text-sand">
+        {canRequestEmail ? 'If you sign in by phone or firm name and have no registered email, or the Broker Desk issued your password, call for help.' : 'Email reset is unavailable in this preview. The Broker Desk handles account recovery.'}
+        {' '}<a href="tel:+919916416995" className="font-semibold text-gold underline underline-offset-4">Call the Broker Desk</a>
+      </p>
+      <button type="button" onClick={onBack} className="inline-flex min-h-11 items-center gap-2 rounded-lg text-sm font-semibold text-ivory underline underline-offset-4">
+        <ArrowLeft className="size-4" aria-hidden="true" />
+        Back to sign in
+      </button>
+    </div>
+  );
 }
 
 export default function LoginView({ defaultTab = 'signin', secretRole, defaultPortal }: LoginViewProps) {
@@ -170,7 +240,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
   const staffRole = activePortal === 'admin' ? 'admin' : 'employee';
 
   // Input states
-  const [merchantAuthTab, setMerchantAuthTab] = useState<'signin' | 'signup'>(() => {
+  const [merchantAuthTab, setMerchantAuthTab] = useState<'signin' | 'signup' | 'reset'>(() => {
     const tabParam = searchParams.get('tab');
     if (tabParam === 'signup' || tabParam === 'signin') return tabParam;
     return defaultTab;
@@ -267,15 +337,23 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       }
 
       // Authenticate securely with Express backend first for Admin-assigned Buyer accounts
-      let serverAuth = await loginWithServer(resolvedEmail, cleanPass, 'merchant');
+      let serverAuth = await loginWithServer(resolvedEmail, cleanPass, 'merchant', undefined, { deferSessionCommit: true });
       let fbSession: { success: boolean; uid?: string; idToken?: string; code?: string; error?: string };
 
       if (serverAuth.success) {
+        if (!serverAuth.firebaseCustomToken) {
+          clearAuthSession();
+          setErrorMsg(
+            serverAuth.firebaseAuthMessage ||
+              'Server verified buyer credentials, but Firebase Admin SDK custom tokens are not configured on this backend.'
+          );
+          setLoading(false);
+          return;
+        }
         fbSession = await establishFirebaseSession({
           customToken: serverAuth.firebaseCustomToken,
-          email: resolvedEmail,
-          password: cleanPass,
           allowCreateAccount: false,
+          requireCustomToken: true,
         });
       } else if (serverAuth.code === 'INVALID_CREDENTIALS') {
         // Fallback ONLY for buyers whose password resides in Firebase Auth (Sign-Up users);
@@ -291,7 +369,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           setLoading(false);
           return;
         }
-        serverAuth = await loginWithServer(resolvedEmail, cleanPass, 'merchant', fbSession.idToken);
+        serverAuth = await loginWithServer(resolvedEmail, cleanPass, 'merchant', fbSession.idToken, { deferSessionCommit: true });
         if (!serverAuth.success) {
           clearAuthSession();
           setErrorMsg(serverAuth.error || 'Unable to verify merchant session. Access Denied.');
@@ -299,6 +377,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           return;
         }
       } else {
+        clearAuthSession();
         setErrorMsg(serverAuth.error || 'Invalid credentials.');
         setLoading(false);
         return;
@@ -309,6 +388,10 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
         setErrorMsg(fbSession.error || 'Unable to verify Firebase account credentials. Access Denied.');
         setLoading(false);
         return;
+      }
+
+      if (serverAuth.token && serverAuth.user) {
+        setAuthSession(serverAuth.token, serverAuth.user);
       }
 
       localStorage.setItem('userId', fbSession.uid);
@@ -337,9 +420,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
       setSuccessMsg(`Welcome back, ${resolvedName}!`);
       const target = redirectTarget || '/store';
-      setTimeout(() => {
-        navigate(target, { replace: true });
-      }, 500);
+      navigate(target, { replace: true });
     } catch (err: any) {
       setErrorMsg(err.message || 'Unable to sign in. Please check credentials.');
     } finally {
@@ -415,15 +496,12 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
       const cleanPhoneDigits = phone.replace(/\D/g, '');
       const defaultUsername = cleanPhoneDigits || name.toLowerCase().replace(/\s+/g, '_');
-      const safeBuyerPass = (passVal.trim() === 'adinarayan1977' || !passVal.trim()) ? '' : passVal.trim();
       const newStakeholder = {
         id: userUid,
         name: name,
         type: 'buyers',
         phone: phone,
         username: defaultUsername,
-        password: safeBuyerPass,
-        assignedPassword: safeBuyerPass,
         email: emailVal,
         gstin: gstinVal,
         address: 'APMC Yard, Yeshwanthpur, Bangalore, Karnataka - 560022',
@@ -457,8 +535,6 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
             name: existing.name || name,
             phone: existing.phone || phone,
             username: existing.username || defaultUsername,
-            password: safeBuyerPass || existing.password || '',
-            assignedPassword: safeBuyerPass || existing.assignedPassword || '',
             email: existing.email || emailVal,
             gstin: existing.gstin || gstinVal,
             lastLoginAt: new Date().toISOString()
@@ -498,9 +574,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
       setSuccessMsg(`Merchant registration received for ${name}! Account is awaiting verification.`);
       const target = redirectTarget || '/store';
-      setTimeout(() => {
-        navigate(target, { replace: true });
-      }, 500);
+      navigate(target, { replace: true });
     } catch (err: any) {
       setErrorMsg(err.message || 'Registration failed. Please try again.');
     } finally {
@@ -578,10 +652,8 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       const target = (redirectTarget && !redirectTarget.includes('admintejas1679') && redirectTarget.startsWith('/')) 
         ? redirectTarget 
         : '/admin';
-      setTimeout(() => {
-        setLoading(false);
-        navigate(target, { replace: true });
-      }, 400);
+      setLoading(false);
+      navigate(target, { replace: true });
     } catch (err: any) {
       console.error("Admin Google Sign-in error:", err);
       if (err?.code === 'auth/popup-closed-by-user') {
@@ -688,9 +760,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
       setSuccessMsg(`Welcome, ${finalName}`);
       const target = redirectTarget || '/store';
-      setTimeout(() => {
-        navigate(target, { replace: true });
-      }, 500);
+      navigate(target, { replace: true });
     } catch (err: any) {
       clearAuthSession();
       if (err?.code === 'auth/popup-closed-by-user') {
@@ -707,6 +777,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
   // Staff / Admin / Employee Sign-In
   const handleStaffSignIn = async (e: React.FormEvent, roleToSign: 'admin' | 'employee') => {
     e.preventDefault();
+    perfMark('login:submit');
     setLoading(true);
     setErrorMsg(null);
     setSuccessMsg(null);
@@ -721,15 +792,23 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
     }
 
     try {
-      const result = await loginWithServer(inputUser, inputPass, roleToSign);
+      // Defer persisting app session until BOTH backend verification AND Firebase Auth session succeed
+      const result = await loginWithServer(inputUser, inputPass, roleToSign, undefined, { deferSessionCommit: true });
 
-      if (result.success && result.user) {
-        const firebaseEmail = result.user.email || `${inputUser.toLowerCase()}@tejasc.in`;
+      if (result.success && result.user && result.token) {
+        if (!result.firebaseCustomToken) {
+          clearAuthSession();
+          setLoading(false);
+          setErrorMsg(
+            result.firebaseAuthMessage ||
+              'Server verified your username/password, but Firebase Admin SDK credentials are not configured on this backend, so Firestore cannot authenticate this session. On localhost, use "Sign in with Google" or configure FIREBASE_SERVICE_ACCOUNT_KEY / Firebase Auth Emulator.'
+          );
+          return;
+        }
+
         const fbSession = await establishFirebaseSession({
           customToken: result.firebaseCustomToken,
-          email: firebaseEmail,
-          password: inputPass,
-          allowCreateAccount: true,
+          requireCustomToken: true,
         });
         if (!fbSession.success || !fbSession.uid) {
           clearAuthSession();
@@ -741,6 +820,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           return;
         }
 
+        setAuthSession(result.token, result.user);
         localStorage.setItem('tejas_intro_viewed', 'true');
 
         if (roleToSign === 'admin') {
@@ -755,10 +835,8 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           const target = (redirectTarget && !redirectTarget.includes('admintejas1679') && redirectTarget.startsWith('/')) 
             ? redirectTarget 
             : '/admin';
-          setTimeout(() => {
-            setLoading(false);
-            navigate(target, { replace: true });
-          }, 400);
+          setLoading(false);
+          navigate(target, { replace: true });
         } else {
           localStorage.setItem('userRole', 'employee');
           localStorage.setItem('userName', result.user.name || 'Operations Staff');
@@ -772,10 +850,8 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
           const target = (redirectTarget && !redirectTarget.includes('employee1977') && redirectTarget.startsWith('/'))
             ? redirectTarget
             : '/employee/dashboard';
-          setTimeout(() => {
-            setLoading(false);
-            navigate(target, { replace: true });
-          }, 400);
+          setLoading(false);
+          navigate(target, { replace: true });
         }
       } else {
         setLoading(false);
@@ -810,10 +886,8 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
       if (result.success && result.user) {
         setSuccessMsg(`Welcome, ${result.user.name || rawInput}! Launching Miller Portal...`);
         const target = redirectTarget && redirectTarget.startsWith('/') ? redirectTarget : '/miller';
-        setTimeout(() => {
-          setLoading(false);
-          navigate(target, { replace: true });
-        }, 400);
+        setLoading(false);
+        navigate(target, { replace: true });
       } else {
         setLoading(false);
         setErrorMsg(result.error || 'Failed to authenticate miller credentials. Please check mill name or code.');
@@ -984,7 +1058,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                   onClick={() => { setMerchantAuthTab('signin'); setErrorMsg(null); setSuccessMsg(null); }}
                   className={cn(
                     "py-1.5 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer",
-                    merchantAuthTab === 'signin'
+                    merchantAuthTab !== 'signup'
                       ? "bg-gold/20 text-gold border border-gold/40 shadow-2xs font-bold"
                       : "text-sand hover:text-ivory"
                   )}
@@ -1008,10 +1082,12 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
               {/* Headline */}
               <div>
                 <h2 className="text-base font-bold text-white tracking-tight">
-                  {merchantAuthTab === 'signin' ? 'Merchant Sign In' : 'Register Account'}
+                  {merchantAuthTab === 'reset' ? 'Reset your password' : merchantAuthTab === 'signin' ? 'Merchant Sign In' : 'Register Account'}
                 </h2>
                 <p className="text-xs text-sand/80 mt-0.5">
-                  {merchantAuthTab === 'signin'
+                  {merchantAuthTab === 'reset'
+                    ? 'Use your registered email or contact the Broker Desk.'
+                    : merchantAuthTab === 'signin'
                     ? 'Enter your registered phone, email, or firm name.'
                     : 'Create a wholesale account to order rice and view live rates.'}
                 </p>
@@ -1021,20 +1097,22 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
               {merchantAuthTab === 'signin' && (
                 <form onSubmit={handleMerchantSignIn} className="space-y-3">
                   <div className="space-y-1">
-                    <label className="text-[10.5px] font-mono tracking-wider uppercase text-sand flex items-center justify-between">
-                      <span>Phone, Email, or Firm Name</span>
-                      <span className="text-[10px] text-gold font-mono">
+                    <div className="flex items-center justify-between font-mono uppercase tracking-wider">
+                      <label htmlFor="merchant-identifier" className="text-[10.5px] text-sand">Phone, Email, or Firm Name</label>
+                      <span aria-hidden="true" className="text-[10px] text-gold font-mono">
                         {/^[0-9+\s-]{8,15}$/.test(identifier) ? '📱 Mobile' : identifier.includes('@') ? '✉️ Email' : '🏢 Firm'}
                       </span>
-                    </label>
+                    </div>
                     <div className="relative flex items-center">
                       <input
+                        id="merchant-identifier"
                         type="text"
+                        autoComplete="username"
                         required
                         value={identifier}
                         onChange={(e) => setIdentifier(e.target.value)}
                         placeholder="e.g. 9945351166 or Firm Name"
-                        className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                        className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                       />
                       <div className="absolute left-3 text-gold/70 pointer-events-none">
                         {/^[0-9+\s-]{8,15}$/.test(identifier) ? (
@@ -1050,30 +1128,33 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
 
                   <div className="space-y-1">
                     <div className="flex items-center justify-between">
-                      <label className="text-[10.5px] font-mono tracking-wider uppercase text-sand">
+                      <label htmlFor="merchant-password" className="text-[10.5px] font-mono tracking-wider uppercase text-sand">
                         Password
                       </label>
                       <button
                         type="button"
-                        onClick={() => alert("Password reset instructions will be sent to your registered contact.")}
-                        className="text-[10px] font-mono text-sand/70 hover:text-gold cursor-pointer"
+                        onClick={() => { setErrorMsg(null); setSuccessMsg(null); setMerchantAuthTab('reset'); }}
+                        className="rounded text-xs text-sand underline underline-offset-4 hover:text-gold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold"
                       >
                         Forgot password?
                       </button>
                     </div>
                     <div className="relative flex items-center">
                       <input
+                        id="merchant-password"
                         type={showPassword ? "text" : "password"}
+                        autoComplete="current-password"
                         required
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="••••••••"
-                        className="w-full pl-3.5 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                        className="w-full pl-3.5 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                       />
                       <button
                         type="button"
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
                         onClick={() => setShowPassword(!showPassword)}
-                        className="absolute right-3 text-sand/60 hover:text-gold cursor-pointer"
+                        className="absolute right-0 grid size-10 place-items-center rounded-lg text-sand hover:text-gold focus-visible:outline-2 focus-visible:outline-gold"
                       >
                         {showPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                       </button>
@@ -1095,6 +1176,10 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                 </form>
               )}
 
+              {merchantAuthTab === 'reset' && (
+                <MerchantPasswordRecovery identifier={identifier} onBack={() => setMerchantAuthTab('signin')} />
+              )}
+
               {/* MERCHANT SIGN UP FORM */}
               {merchantAuthTab === 'signup' && (
                 <form onSubmit={handleMerchantSignUp} className="space-y-2.5">
@@ -1110,7 +1195,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                         value={signupName}
                         onChange={(e) => setSignupName(e.target.value)}
                         placeholder="e.g. BALAJI RICE TRADERS"
-                        className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 font-medium placeholder:text-sand/40"
+                        className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 font-medium placeholder:text-sand"
                       />
                     </div>
                   </div>
@@ -1127,7 +1212,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                         value={signupPhone}
                         onChange={(e) => setSignupPhone(e.target.value)}
                         placeholder="10-digit mobile number"
-                        className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 font-medium placeholder:text-sand/40"
+                        className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 font-medium placeholder:text-sand"
                       />
                     </div>
                   </div>
@@ -1142,7 +1227,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                         value={signupEmail}
                         onChange={(e) => setSignupEmail(e.target.value)}
                         placeholder="firm@trade.com"
-                        className="w-full px-3 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand/40"
+                        className="w-full px-3 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand"
                       />
                     </div>
                     <div className="space-y-1">
@@ -1154,7 +1239,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                         value={signupGstin}
                         onChange={(e) => setSignupGstin(e.target.value.toUpperCase())}
                         placeholder="29AAAAA0000A1Z5"
-                        className="w-full px-3 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 uppercase placeholder:text-sand/40"
+                        className="w-full px-3 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 uppercase placeholder:text-sand"
                       />
                     </div>
                   </div>
@@ -1170,7 +1255,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         placeholder="••••••••"
-                        className="w-full pl-3.5 pr-9 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand/40"
+                        className="w-full pl-3.5 pr-9 py-2 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand"
                       />
                       <button
                         type="button"
@@ -1246,7 +1331,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                       value={staffUsername}
                       onChange={(e) => setStaffUsername(e.target.value)}
                       placeholder="e.g. employee"
-                      className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                      className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                     />
                   </div>
                 </div>
@@ -1263,7 +1348,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                       value={staffPassword}
                       onChange={(e) => setStaffPassword(e.target.value)}
                       placeholder="••••••••"
-                      className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                      className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                     />
                     <button
                       type="button"
@@ -1351,7 +1436,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                       value={staffUsername}
                       onChange={(e) => setStaffUsername(e.target.value)}
                       placeholder="Username"
-                      className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                      className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                     />
                   </div>
                 </div>
@@ -1368,7 +1453,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                       value={staffPassword}
                       onChange={(e) => setStaffPassword(e.target.value)}
                       placeholder="••••••••"
-                      className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                      className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                     />
                     <button
                       type="button"
@@ -1424,7 +1509,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                       value={millerInput}
                       onChange={(e) => setMillerInput(e.target.value)}
                       placeholder="Username assigned by Admin"
-                      className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-semibold"
+                      className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-semibold"
                     />
                   </div>
                 </div>
@@ -1442,7 +1527,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                       value={millerPassword}
                       onChange={(e) => setMillerPassword(e.target.value)}
                       placeholder="••••••••"
-                      className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand/40 font-medium"
+                      className="w-full pl-9 pr-9 py-2.5 rounded-xl bg-[#16120d] border border-white/15 text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 transition-all placeholder:text-sand font-medium"
                     />
                     <button
                       type="button"
@@ -1558,7 +1643,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                     value={empRequestName}
                     onChange={(e) => setEmpRequestName(e.target.value)}
                     placeholder="e.g. Ramesh Kumar"
-                    className="w-full px-3.5 py-2.5 bg-[#16120d] border border-white/15 rounded-xl text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand/40 font-medium"
+                    className="w-full px-3.5 py-2.5 bg-[#16120d] border border-white/15 rounded-xl text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand font-medium"
                   />
                 </div>
 
@@ -1572,7 +1657,7 @@ export default function LoginView({ defaultTab = 'signin', secretRole, defaultPo
                     value={empRequestPhone}
                     onChange={(e) => setEmpRequestPhone(e.target.value)}
                     placeholder="e.g. 9945351166"
-                    className="w-full px-3.5 py-2.5 bg-[#16120d] border border-white/15 rounded-xl text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand/40 font-medium"
+                    className="w-full px-3.5 py-2.5 bg-[#16120d] border border-white/15 rounded-xl text-xs text-ivory outline-none focus:border-gold focus:ring-1 focus:ring-gold/30 placeholder:text-sand font-medium"
                   />
                 </div>
 

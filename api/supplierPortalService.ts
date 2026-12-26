@@ -1,3 +1,4 @@
+import { isPreviewEnvironment } from '../src/utils/previewIsolation';
 import crypto from "crypto";
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getFirestore, doc, getDoc, setDoc, updateDoc } from "firebase/firestore";
@@ -179,6 +180,7 @@ export async function syncPoToSupplierPortal(
   error?: string;
   record?: SupplierPortalSyncRecord;
 }> {
+  if (isPreviewEnvironment()) return { success: false, status: "Failed", poNumber, error: "Supplier sync disabled in Preview." };
   const normPo = (poNumber || "").trim().toUpperCase();
   if (!normPo) {
     return { success: false, status: "Failed", poNumber: "", error: "Missing PO number" };

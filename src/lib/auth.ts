@@ -1,4 +1,6 @@
+import {parkFinancialCache,restoreFinancialCache} from './financialCache';
 // Client-side authentication service interfacing with secure server authentication
+import { perfStart, perfEnd } from '../utils/perfMonitor';
 
 export interface AuthenticatedUser {
   sub?: string;
@@ -357,10 +359,37 @@ export function setAuthSession(token: string, user: AuthenticatedUser): void {
     // Also set display variables for UI headers while role verification is strictly checked against token
     localStorage.setItem('userRole', user.role);
     localStorage.setItem('userName', user.name);
+    if (user.sub) {
+      localStorage.setItem('userId', user.sub);
+    }
     const resolvedEmail = (user.role === 'admin' || user.username === 'tejasadinarayan')
       ? (user.email && !user.email.includes('riceaggregator.com') ? user.email : 'nani@tejasc.in')
       : (user.email?.replace(/@riceaggregator\.com$/i, '@tejasc.in') || user.email);
     localStorage.setItem('userEmail', resolvedEmail);
+    try {
+      const ownerKey = `${user.role}:${user.sub || user.username || resolvedEmail}`.toLowerCase();
+      const prevOwner = (localStorage.getItem('tejas_cache_owner_v1') || '').trim().toLowerCase();
+      if (prevOwner && prevOwner !== ownerKey) {
+        parkFinancialCache(prevOwner);
+        const keysToPurge: string[] = [
+          'placed_orders',
+          'ledgers',
+          'arrival_entry_data_v4',
+          'arrival_entry_sheets_v4',
+          'procurement_requests',
+          'stakeholders_v2',
+          'cached_operational_orders',
+          'product_inventory',
+        ];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith('firestore_cache_')) keysToPurge.push(k);
+        }
+        keysToPurge.forEach((k) => localStorage.removeItem(k));
+      }
+      if(prevOwner!==ownerKey) restoreFinancialCache(ownerKey);
+      localStorage.setItem('tejas_cache_owner_v1', ownerKey);
+    } catch {}
     window.dispatchEvent(new Event('role-changed'));
   } catch (e) {
     console.warn('Error setting auth session:', e);
@@ -386,10 +415,11 @@ export function clearAuthSession(): void {
 
 // Perform complete secure logout resetting all role-specific state and caches
 export async function performSecureLogout(): Promise<void> {
-  // 1. Firebase Auth Sign-Out
+  // 1. Firebase Auth Sign-Out & Clear In-Memory Firestore Caches
   try {
-    const { auth } = await import('./firebase');
+    const { auth, clearUserScopedDataCaches } = await import('./firebase');
     const { signOut } = await import('firebase/auth');
+    clearUserScopedDataCaches();
     await signOut(auth).catch(() => {});
   } catch {}
 
@@ -399,6 +429,7 @@ export async function performSecureLogout(): Promise<void> {
   if (typeof window !== 'undefined') {
     // 3. Clear Admin & Staff Cached Business Data
     const adminStaffKeys = [
+    'arrival_sheets', 'patti_export_history_v1', 'patti_cleared_registry_v1',
       'placed_orders',
       'ledgers',
       'arrival_entry_data_v4',
@@ -424,13 +455,27 @@ export async function performSecureLogout(): Promise<void> {
       'tejas_ticker_messages',
       'tejas_rate_list_graphic',
       'tejas_hero_product_id',
-      'tejas_employee_credentials_v1'
+      'tejas_employee_credentials_v1',
+      'cached_operational_orders',
+      'patti_book_registry_v1',
+      'tejas_cache_owner_v1',
+      'product_inventory'
     ];
     adminStaffKeys.forEach(k => {
       try {
         localStorage.removeItem(k);
       } catch {}
     });
+    try {
+      const dynamicCacheKeys: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && (k.startsWith('firestore_cache_') || k.startsWith('tejas_orders_cache_'))) {
+          dynamicCacheKeys.push(k);
+        }
+      }
+      dynamicCacheKeys.forEach((k) => localStorage.removeItem(k));
+    } catch {}
 
     // 4. Clear Merchant Cached Shopping & Profile Data
     const merchantKeys = [
@@ -520,12 +565,13 @@ export function getCurrentMillerName(): string {
   return '';
 }
 
-// Server Login Call with bulletproof response parsing and graceful fallback
+// Server Login Call with fail-closed backend verification (never fakes offline login success)
 export async function loginWithServer(
   username: string,
   password: string,
   roleHint?: 'admin' | 'employee' | 'merchant' | 'miller',
-  firebaseIdToken?: string
+  firebaseIdToken?: string,
+  options?: { deferSessionCommit?: boolean }
 ): Promise<{
   success: boolean;
   code?: string;
@@ -533,11 +579,13 @@ export async function loginWithServer(
   firebaseCustomToken?: string;
   firebaseAuthAvailable?: boolean;
   firebaseAuthError?: string;
+  firebaseAuthMessage?: string;
   user?: AuthenticatedUser;
   error?: string;
 }> {
   const cleanUser = String(username || '').trim();
   const cleanPass = String(password || '').trim();
+  const deferSessionCommit = Boolean(options?.deferSessionCommit);
 
   if (roleHint === 'miller' && !ENABLE_MILLER_PORTAL) {
     return {
@@ -546,96 +594,8 @@ export async function loginWithServer(
     };
   }
 
-  // Helper to check locally assigned employee credentials
-  const checkAssignedEmployeeLocal = (): AuthenticatedUser | null => {
-    try {
-      const lowerInput = cleanUser.toLowerCase();
-      const digitsInput = cleanUser.replace(/\D/g, '');
-
-      // 1. Check tejas_employee_credentials_v1
-      const existingCredsStr = localStorage.getItem('tejas_employee_credentials_v1');
-      if (existingCredsStr) {
-        const creds: Record<string, any> = JSON.parse(existingCredsStr);
-        for (const c of Object.values(creds)) {
-          if (!c) continue;
-          const uMatch = c.username && c.username.toLowerCase() === lowerInput;
-          const eMatch = c.email && c.email.toLowerCase() === lowerInput;
-          const iMatch = c.id && c.id.toLowerCase() === lowerInput;
-          const nMatch = c.name && c.name.toLowerCase() === lowerInput;
-          const pDigits = (c.phone || '').replace(/\D/g, '');
-          const phMatch = digitsInput.length >= 7 && pDigits.includes(digitsInput);
-
-          if (uMatch || eMatch || iMatch || nMatch || phMatch) {
-            const expectedPass = String(c.password || c.assignedPassword || '').trim();
-            if (expectedPass && expectedPass === cleanPass) {
-              return {
-                sub: c.id || `emp-${c.username || lowerInput}`,
-                username: c.username || lowerInput,
-                role: 'employee',
-                name: c.name || `${(c.username || cleanUser).toUpperCase()} (Operations Staff)`,
-                email: c.email || `${(c.username || lowerInput)}@tejasc.in`,
-              };
-            }
-          }
-        }
-      }
-
-      // 2. Check stakeholders_v2
-      const stakeholdersStr = localStorage.getItem('stakeholders_v2');
-      if (stakeholdersStr) {
-        const parsed = JSON.parse(stakeholdersStr);
-        const employees = Array.isArray(parsed.employees) ? parsed.employees : [];
-        for (const emp of employees) {
-          if (!emp) continue;
-          const uMatch = emp.username && emp.username.toLowerCase() === lowerInput;
-          const eMatch = emp.email && emp.email.toLowerCase() === lowerInput;
-          const iMatch = emp.id && emp.id.toLowerCase() === lowerInput;
-          const nMatch = emp.name && emp.name.toLowerCase() === lowerInput;
-          const pDigits = (emp.phone || '').replace(/\D/g, '');
-          const phMatch = digitsInput.length >= 7 && pDigits.includes(digitsInput);
-
-          if (uMatch || eMatch || iMatch || nMatch || phMatch) {
-            const expectedPass = String(emp.password || emp.assignedPassword || '').trim();
-            if (expectedPass && expectedPass === cleanPass) {
-              return {
-                sub: emp.id || `emp-${emp.username || lowerInput}`,
-                username: emp.username || lowerInput,
-                role: 'employee',
-                name: emp.name || `${(emp.username || cleanUser).toUpperCase()} (Operations Staff)`,
-                email: emp.email || `${(emp.username || lowerInput)}@tejasc.in`,
-              };
-            }
-          }
-        }
-      }
-
-      // 3. Fallback to default operations staff accounts when offline or static deployment
-      const defaultStaffAccounts = [
-        { id: "EMP-01", name: "Operations Employee", username: "employee", pass: "adinarayan1977", email: "employee@tejasc.in" },
-        { id: "EMP-02", name: "Senior Operations Staff", username: "employee1", pass: "employee1977", email: "employee1@tejasc.in" },
-        { id: "EMP-03", name: "Mandi Sortex Incharge", username: "sortex", pass: "sortex2026", email: "sortex@tejasc.in" },
-        { id: "EMP-04", name: "Weighbridge Weighmaster", username: "staff", pass: "emp1977", email: "staff@tejasc.in" },
-      ];
-      for (const st of defaultStaffAccounts) {
-        if (st.username.toLowerCase() === lowerInput || st.email.toLowerCase() === lowerInput || st.id.toLowerCase() === lowerInput) {
-          if (cleanPass === st.pass) {
-            return {
-              sub: st.id,
-              username: st.username,
-              role: 'employee',
-              name: st.name,
-              email: st.email,
-            };
-          }
-        }
-      }
-    } catch (err) {
-      console.warn('Error checking assigned employee local credentials:', err);
-    }
-    return null;
-  };
-
   try {
+    const loginStartedAt = perfStart();
     const res = await fetch('/api/auth/login', {
       method: 'POST',
       headers: {
@@ -663,265 +623,97 @@ export async function loginWithServer(
     }
 
     if (res.ok && data && data.success && data.token) {
-      setAuthSession(data.token, data.user);
+      perfEnd('api:auth_login', loginStartedAt, { roleHint: roleHint || 'unknown' });
+      // When LoginView still needs to exchange firebaseCustomToken, defer setAuthSession until
+      // Firebase Auth succeeds so role-changed does not mount dashboard views with auth.currentUser === null.
+      if (!deferSessionCommit) {
+        setAuthSession(data.token, data.user);
+      }
       return {
         success: true,
         token: data.token,
         firebaseCustomToken: data.firebaseCustomToken,
         firebaseAuthAvailable: data.firebaseAuthAvailable,
         firebaseAuthError: data.firebaseAuthError,
+        firebaseAuthMessage: data.firebaseAuthMessage,
         user: data.user,
       };
     }
 
-    if (data && data.error && res.status !== 502 && res.status !== 503 && res.status !== 404) {
+    if (data && data.error) {
       return { success: false, code: data.code, error: data.error };
     }
+
+    return {
+      success: false,
+      code: `HTTP_${res.status}`,
+      error:
+        res.status === 404 || res.status === 502 || res.status === 503
+          ? 'Authentication backend endpoint (/api/auth/login) is unavailable. Start the full Express + Vite server (npm run dev) rather than Vite alone.'
+          : `Authentication failed (HTTP ${res.status}).`,
+    };
   } catch (err: any) {
-    console.warn('Network error reaching /api/auth/login, using client fallback:', err);
+    console.warn('Network error reaching /api/auth/login:', err?.message || err);
+    return {
+      success: false,
+      code: 'BACKEND_UNAVAILABLE',
+      error:
+        'Unable to reach the authentication backend (/api/auth/login). Ensure the local Express + Vite server (npm run dev) is running.',
+    };
   }
-
-  // Check local assigned employee credentials only on network hiccup or offline
-  const matchedEmpOffline = checkAssignedEmployeeLocal();
-  if (matchedEmpOffline) {
-    const token = createClientAuthToken(matchedEmpOffline);
-    setAuthSession(token, matchedEmpOffline);
-    return { success: true, token, user: matchedEmpOffline };
-  }
-
-  // Admin fallback when server route is unreachable (offline, static hosting, or server process inactive)
-  const validAdminUsers = [
-    'tejasadinarayan',
-    'admin',
-    'admintejas',
-    'admintejas1679',
-    'owner',
-    'adinarayan',
-    'nani@tejasc.in',
-    'nani@tejasc.in',
-    'nani'
-  ];
-  const lowerUser = cleanUser.toLowerCase();
-  const isAdminTarget = roleHint === 'admin' || validAdminUsers.includes(lowerUser);
-
-  if (isAdminTarget) {
-    const validAdminOfflinePasswords = [
-      'adinarayan1977',
-      'tejas1679'
-    ];
-    if (validAdminOfflinePasswords.includes(cleanPass)) {
-      const adminUser: AuthenticatedUser = {
-        sub: 'admin-tejas-01',
-        username: cleanUser || 'admintejas1679',
-        role: 'admin',
-        name: 'Tejas Adinarayan (Admin)',
-        email: 'nani@tejasc.in',
-      };
-      const token = createClientAuthToken(adminUser);
-      setAuthSession(token, adminUser);
-      return { success: true, token, user: adminUser };
-    }
-    return { success: false, error: 'Invalid Admin Password. Access Denied.' };
-  }
-
-  if (roleHint === 'employee') {
-    return { success: false, error: 'Invalid Employee credentials or cannot reach authentication server.' };
-  }
-
-  // Handle Miller (Supplier) Authentication only when feature flag is enabled
-  if (roleHint === 'miller') {
-    if (!ENABLE_MILLER_PORTAL) {
-      return {
-        success: false,
-        error: 'Miller Portal is temporarily disabled for security maintenance.',
-      };
-    }
-    try {
-      const { getRegisteredSuppliers } = await import('./utils');
-      let suppliers = getRegisteredSuppliers();
-      try {
-        const stakeholdersStr = localStorage.getItem('stakeholders_v2');
-        if (stakeholdersStr) {
-          const parsed = JSON.parse(stakeholdersStr);
-          if (Array.isArray(parsed.suppliers)) {
-            // Merge with registered suppliers
-            const combined = [...parsed.suppliers, ...suppliers];
-            const dedup = new Map();
-            combined.forEach(s => {
-              if (s && (s.id || s.name)) dedup.set(s.id || s.name, s);
-            });
-            suppliers = Array.from(dedup.values());
-          }
-        }
-      } catch {}
-
-      const lower = cleanUser.toLowerCase();
-      const digits = cleanUser.replace(/\D/g, '');
-
-      const matched: any = suppliers.find((s: any) => {
-        if (!s) return false;
-        const sUser = (s.username || '').toLowerCase();
-        const sName = (s.name || '').toLowerCase();
-        const sId = (s.id || '').toLowerCase();
-        const sCode = (s.code || '').toLowerCase();
-        const sPhone = (s.phone || '').replace(/\D/g, '');
-        const sEmail = (s.email || '').toLowerCase();
-        return (sUser && sUser === lower) ||
-               (sCode && sCode === lower) ||
-               (sId && sId === lower) ||
-               (sName && (sName === lower || sName.includes(lower) || lower.includes(sName))) ||
-               (digits.length >= 7 && sPhone.includes(digits)) ||
-               (sEmail && sEmail === lower);
-      });
-
-      if (!matched) {
-        return { 
-          success: false, 
-          error: `Miller username or code "${cleanUser}" not recognized. Please verify the credentials assigned in your User Profile.` 
-        };
-      }
-
-      // Verify assigned password if set in profile
-      const expectedPass = String(matched.password || matched.assignedPassword || '').trim();
-      if (expectedPass) {
-        if (!cleanPass) {
-          return { success: false, error: 'Please enter your Miller account password.' };
-        }
-        if (cleanPass !== expectedPass) {
-          return { success: false, error: 'Incorrect password for this Miller account. Access Denied.' };
-        }
-      }
-
-      const effectiveName = matched.name || cleanUser.toUpperCase();
-      const effectiveId = matched.id || `SUP-${Date.now()}`;
-      const effectiveCode = matched.code || '';
-      const effectivePhone = matched.phone || '';
-
-      const millerUser: AuthenticatedUser = {
-        sub: effectiveId,
-        username: matched.username || effectiveCode || effectiveName,
-        role: 'miller',
-        name: effectiveName,
-        millerName: effectiveName,
-        millerCode: effectiveCode,
-        email: matched.email || `${effectiveId.toLowerCase()}@mill.tejasc.in`,
-        phone: effectivePhone,
-      };
-
-      localStorage.setItem('userRole', 'miller');
-      localStorage.setItem('userName', effectiveName);
-      localStorage.setItem('millerName', effectiveName);
-      if (effectiveCode) localStorage.setItem('millerCode', effectiveCode);
-      if (effectivePhone) localStorage.setItem('userPhone', effectivePhone);
-
-      const token = createClientAuthToken(millerUser);
-      setAuthSession(token, millerUser);
-      return { success: true, token, user: millerUser };
-    } catch (err: any) {
-      console.warn('Miller sign-in notice:', err);
-      return { success: false, error: err?.message || 'Miller portal authentication error.' };
-    }
-  }
-
-  // Check if credentials match any assigned buyer profile in stakeholders_v2
-  try {
-    const lowerInput = cleanUser.toLowerCase();
-    const prefixInput = cleanUser.includes('@') ? cleanUser.split('@')[0].toLowerCase() : lowerInput;
-    const digitsInput = cleanUser.replace(/\D/g, '');
-
-    const stakeholdersStr = localStorage.getItem('stakeholders_v2');
-    if (stakeholdersStr) {
-      const parsed = JSON.parse(stakeholdersStr);
-      const buyers = Array.isArray(parsed.buyers) ? parsed.buyers : [];
-
-      const matchedBuyer = buyers.find((b: any) => {
-        if (!b) return false;
-        const bUser = (b.username || '').toLowerCase();
-        const bEmail = (b.email || '').toLowerCase();
-        const bId = (b.id || '').toLowerCase();
-        const bName = (b.name || '').toLowerCase();
-        const pDigits = (b.phone || '').replace(/\D/g, '');
-
-        const uMatch = bUser && (bUser === lowerInput || bUser === prefixInput);
-        const eMatch = bEmail && (bEmail === lowerInput || bEmail === prefixInput);
-        const iMatch = bId && (bId === lowerInput || bId === prefixInput);
-        const nMatch = bName && (bName === lowerInput || bName === prefixInput || (prefixInput.length >= 4 && bName.includes(prefixInput)) || (lowerInput.length >= 4 && prefixInput.includes(bName)));
-        const phMatch = digitsInput.length >= 7 && pDigits.length >= 7 && (pDigits.includes(digitsInput) || digitsInput.includes(pDigits));
-        return uMatch || eMatch || iMatch || nMatch || phMatch;
-      });
-
-      if (matchedBuyer) {
-        const rawPass = String(matchedBuyer.password || matchedBuyer.assignedPassword || '').trim();
-        const expectedPass = rawPass === 'adinarayan1977' ? '' : rawPass;
-        // Require verified matching password; never accept passwordless or nonexistent buyer logins
-        if (expectedPass && expectedPass === cleanPass) {
-          const resolvedBuyerUser: AuthenticatedUser = {
-            sub: matchedBuyer.id,
-            username: matchedBuyer.username || prefixInput,
-            role: 'merchant',
-            name: matchedBuyer.name, // The exact official Buyer Name saved in Users!
-            email: matchedBuyer.email || `${(matchedBuyer.phone || prefixInput).replace(/\D/g, '') || prefixInput}@tejasc.in`,
-          };
-          localStorage.setItem('userName', matchedBuyer.name);
-          if (matchedBuyer.phone) localStorage.setItem('userPhone', matchedBuyer.phone);
-          if (matchedBuyer.gstin) localStorage.setItem('userGstin', matchedBuyer.gstin);
-          if (matchedBuyer.address) localStorage.setItem('userAddress', matchedBuyer.address);
-          if (matchedBuyer.id) localStorage.setItem('userId', matchedBuyer.id);
-          localStorage.setItem('profileLocked', matchedBuyer.profileLocked ? 'true' : 'false');
-
-          const token = createClientAuthToken(resolvedBuyerUser);
-          setAuthSession(token, resolvedBuyerUser);
-          return { success: true, token, user: resolvedBuyerUser };
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('Error checking assigned buyer credentials:', err);
-  }
-
-  return {
-    success: false,
-    code: 'INVALID_CREDENTIALS',
-    error: 'Invalid merchant credentials or authentication server unreachable.',
-  };
 }
 
 /**
  * Establishes a real Firebase Auth session for non-Google logins so all client-side
  * Firestore reads and writes carry a verified `request.auth` identity and role claims.
- * Never silently ignores total Firebase authentication failure.
+ * Never silently ignores total Firebase authentication failure and never auto-creates
+ * accounts during sign-in.
  */
 export async function establishFirebaseSession(options: {
   customToken?: string;
   email?: string;
   password?: string;
   allowCreateAccount?: boolean;
+  requireCustomToken?: boolean;
 }): Promise<{ success: boolean; uid?: string; idToken?: string; code?: string; error?: string }> {
   try {
     const { auth } = await import('./firebase');
     const {
       signInWithCustomToken,
       signInWithEmailAndPassword,
-      createUserWithEmailAndPassword,
     } = await import('firebase/auth');
 
     if (options.customToken) {
       try {
+        const customStartedAt = perfStart();
         const cred = await signInWithCustomToken(auth, options.customToken);
-        const idToken = await cred.user.getIdToken(true);
+        // signInWithCustomToken already exchanges the custom token for a fresh ID token with claims;
+        // avoid an unnecessary duplicate getIdToken(true) roundtrip during login.
+        let idToken = await cred.user.getIdToken(false).catch(() => '');
+        if (!idToken) {
+          idToken = await cred.user.getIdToken(true);
+        }
+        perfEnd('login:firebase_custom_token', customStartedAt);
         return { success: true, uid: cred.user.uid, idToken };
       } catch (customErr: any) {
         console.warn('[Firebase Auth] Custom token sign-in failed:', customErr?.code || customErr?.message);
-        if (!options.email || !options.password) {
-          return {
-            success: false,
-            code: customErr?.code,
-            error: customErr?.message || 'Failed to verify server Firebase session token.',
-          };
-        }
+        return {
+          success: false,
+          code: customErr?.code || 'CUSTOM_TOKEN_SIGNIN_FAILED',
+          error: customErr?.message || 'Failed to verify server Firebase session token.',
+        };
       }
     }
 
+    if (options.requireCustomToken) {
+      return {
+        success: false,
+        code: 'FIREBASE_CUSTOM_TOKEN_REQUIRED',
+        error: 'Server did not issue a Firebase session token. Username/password Firebase login requires Admin SDK custom tokens.',
+      };
+    }
+
+    // Password sign-in is reserved ONLY for self-registered Firebase email/password Buyers (allowCreateAccount is never honored on sign-in).
     if (options.email && options.password) {
       try {
         const cred = await signInWithEmailAndPassword(auth, options.email, options.password);
@@ -929,37 +721,12 @@ export async function establishFirebaseSession(options: {
         return { success: true, uid: cred.user.uid, idToken };
       } catch (signInErr: any) {
         const errCode = signInErr?.code || '';
-        const shouldAttemptProvision =
-          options.allowCreateAccount &&
-          (errCode === 'auth/user-not-found' || errCode === 'auth/invalid-credential');
-
-        if (shouldAttemptProvision) {
-          try {
-            const created = await createUserWithEmailAndPassword(auth, options.email, options.password);
-            const idToken = await created.user.getIdToken(true);
-            return { success: true, uid: created.user.uid, idToken };
-          } catch (createErr: any) {
-            if (createErr?.code === 'auth/email-already-in-use') {
-              return {
-                success: false,
-                code: 'auth/wrong-password',
-                error: 'Incorrect Firebase account password for this email/account.',
-              };
-            }
-            return {
-              success: false,
-              code: createErr?.code,
-              error: createErr?.message || 'Unable to create Firebase authentication session.',
-            };
-          }
-        }
-
         return {
           success: false,
           code: errCode,
           error:
             errCode === 'auth/wrong-password' || errCode === 'auth/invalid-credential'
-              ? 'Invalid account password. Access Denied.'
+              ? 'Invalid account password or unregistered account. Access Denied.'
               : signInErr?.message || 'Firebase sign-in failed.',
         };
       }
@@ -1017,61 +784,72 @@ export async function verifyActionWithServer(
     }
     return { success: false, error: data.error || 'Action unauthorized. Incorrect admin password.' };
   } catch (err: any) {
-    const user = getAuthUser();
-    if (user?.role === 'admin') {
-      const clean = String(password || '').trim();
-      const validAdminOfflinePasswords = ['adinarayan1977', 'tejas1679'];
-      if (!clean || validAdminOfflinePasswords.includes(clean)) {
-        return { success: true };
-      }
-    }
-    return { success: false, error: err.message || 'Network error during authorization check.' };
+    return { success: false, error: err?.message || 'Network error during authorization check.' };
   }
 }
 
-// Manage employee server-side and locally
+// Manage employee server-side through the authenticated Admin backend (never stores hardcoded defaults in browser storage)
 export async function manageEmployeeServer(action: 'create' | 'update' | 'delete', employee: any): Promise<any> {
-  // 1. Immediately store in local credential store so login works even before server round-trip or if offline
+  // Remove any legacy plaintext local credential cache entries
   try {
-    const existingCredsStr = localStorage.getItem('tejas_employee_credentials_v1');
-    const existingCreds: Record<string, any> = existingCredsStr ? JSON.parse(existingCredsStr) : {};
-    const key = String(employee.username || employee.email || employee.id || '').toLowerCase().trim();
-    if (key) {
-      if (action === 'delete') {
-        delete existingCreds[key];
-      } else {
-        existingCreds[key] = {
-          id: employee.id,
-          name: employee.name,
-          username: employee.username || key,
-          password: employee.password || 'emp1977',
-          assignedPassword: employee.password || 'emp1977',
-          role: employee.role || 'Operations Staff',
-          email: employee.email || `${key}@tejasc.in`,
-          phone: employee.phone || '',
-          updatedAt: new Date().toISOString()
-        };
-      }
-      localStorage.setItem('tejas_employee_credentials_v1', JSON.stringify(existingCreds));
-      window.dispatchEvent(new Event('storage'));
-    }
-  } catch (localErr) {
-    console.warn('Error saving local employee credentials cache:', localErr);
-  }
+    localStorage.removeItem('tejas_employee_credentials_v1');
+  } catch {}
 
-  // 2. Sync to server backend
   try {
-    const token = getAuthToken();
+    const token = await getValidAuthToken();
+    if (!token) {
+      return { success: false, error: 'Admin authentication required to manage employee credentials.' };
+    }
+    const sanitizedEmployee = action === 'delete'
+      ? { id: employee?.id, username: employee?.username, name: employee?.name }
+      : {
+          id: employee?.id,
+          name: employee?.name,
+          username: employee?.username,
+          role: employee?.role || 'Operations Staff',
+          email: employee?.email,
+          phone: employee?.phone || '',
+          status: employee?.status,
+          disabled: employee?.disabled,
+          ...(typeof employee?.password === 'string' && employee.password.trim()
+            ? { password: employee.password.trim() }
+            : {}),
+        };
+
     const res = await fetch('/api/auth/manage-employee', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+        Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ action, employee }),
+      body: JSON.stringify({ action, employee: sanitizedEmployee }),
     });
-    return await res.json().catch(() => ({ success: true }));
-  } catch {
-    return { success: true };
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      return { success: false, error: data?.error || `Failed to ${action} employee credentials.` };
+    }
+    return data || { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error while managing employee credentials.' };
   }
+}
+
+// Keep administrative requests same-origin and never send an empty bearer token.
+export async function fetchAdmin(path: string, init: RequestInit = {}) {
+  if (!path.startsWith('/api/')) throw new Error('Invalid API path.');
+  const token = await getValidAuthToken(false);
+  if (!token) throw new Error('Administrator sign-in required.');
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', 'Bearer ' + token);
+  return fetch(path, { ...init, headers, redirect: 'error', cache: 'no-store' });
+}
+
+export async function fetchOperations(path: string, init: RequestInit = {}) {
+  if (!path.startsWith('/api/integration/')) throw new Error('Invalid integration path.');
+  if (getVerifiedUserRole() !== 'employee') return fetchAdmin(path, init);
+  const token = getAuthToken();
+  if (!token) throw new Error('Operations sign-in required.');
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', 'Bearer ' + token);
+  return fetch(path, { ...init, headers, redirect: 'error', cache: 'no-store' });
 }

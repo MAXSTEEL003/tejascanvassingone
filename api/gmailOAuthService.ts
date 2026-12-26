@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64.js";
+import { isNotificationDryRunMode, validatePreviewRecipient } from "../src/utils/previewIsolation.js";
 
 // Load local environment files if present (inner project .env only; never parent ../.env)
 const currentDir = typeof __dirname !== "undefined" ? __dirname : process.cwd();
@@ -37,8 +38,10 @@ export interface GmailOAuthCredentials {
   updatedAt?: string;
 }
 
-// In-memory cache of token
+// In-memory cache of token and single-flight OAuth refresh mutex
 let cachedCreds: GmailOAuthCredentials | null = null;
+let refreshAccessTokenInFlight: Promise<string> | null = null;
+const GMAIL_HTTP_TIMEOUT_MS = 8500;
 
 function ensureDataDir() {
   try {
@@ -79,14 +82,12 @@ export function getStoredOAuthCredentials(): GmailOAuthCredentials {
   const CLIENT_SECRET_KEYS = [
     "GMAIL_OAUTH_CLIENT_SECRET", "GMAIL_CLIENT_SECRET",
     "GOOGLE_OAUTH_CLIENT_SECRET", "GOOGLE_CLIENT_SECRET",
-    "VITE_GMAIL_OAUTH_CLIENT_SECRET", "VITE_GMAIL_CLIENT_SECRET",
-    "VITE_GOOGLE_CLIENT_SECRET", "CLIENT_SECRET"
+    "CLIENT_SECRET"
   ];
   const REFRESH_TOKEN_KEYS = [
     "GMAIL_OAUTH_REFRESH_TOKEN", "GMAIL_REFRESH_TOKEN",
     "GOOGLE_OAUTH_REFRESH_TOKEN", "GOOGLE_REFRESH_TOKEN",
     "GMAIL_TOKEN", "GOOGLE_TOKEN", "REFRESH_TOKEN",
-    "VITE_GMAIL_REFRESH_TOKEN", "VITE_GOOGLE_REFRESH_TOKEN"
   ];
   const REDIRECT_URI_KEYS = [
     "GMAIL_OAUTH_REDIRECT_URI", "GMAIL_REDIRECT_URI",
@@ -102,7 +103,7 @@ export function getStoredOAuthCredentials(): GmailOAuthCredentials {
   let envClientId = getEnvValue(CLIENT_ID_KEYS);
   let envClientSecret = getEnvValue(CLIENT_SECRET_KEYS);
   let envRefreshToken = getEnvValue(REFRESH_TOKEN_KEYS);
-  let envRedirectUri = getEnvValue(REDIRECT_URI_KEYS) || "https://app.tejasc.in/api/auth/gmail/callback";
+  let envRedirectUri = getEnvValue(REDIRECT_URI_KEYS) || "https://www.tejascanvassing.com/api/auth/gmail/callback";
   let envSender = getEnvValue(SENDER_KEYS);
 
   // 2. Check local .env candidates with dotenv.parse if any key is still empty
@@ -142,7 +143,7 @@ export function getStoredOAuthCredentials(): GmailOAuthCredentials {
   let fileCreds: Partial<GmailOAuthCredentials> = {};
   try {
     ensureDataDir();
-    if (fs.existsSync(OAUTH_FILE)) {
+    if (process.env.NODE_ENV !== "test" && fs.existsSync(OAUTH_FILE)) {
       const raw = fs.readFileSync(OAUTH_FILE, "utf-8");
       fileCreds = JSON.parse(raw);
     }
@@ -157,7 +158,7 @@ export function getStoredOAuthCredentials(): GmailOAuthCredentials {
     accessToken: fileCreds.accessToken || "",
     tokenExpiry: fileCreds.tokenExpiry || 0,
     authorizedEmail: fileCreds.authorizedEmail || envSender || GMAIL_SENDER,
-    redirectUri: envRedirectUri || fileCreds.redirectUri || "https://app.tejasc.in/api/auth/gmail/callback",
+    redirectUri: envRedirectUri || fileCreds.redirectUri || "https://www.tejascanvassing.com/api/auth/gmail/callback",
     updatedAt: fileCreds.updatedAt || new Date().toISOString(),
   };
 
@@ -180,7 +181,7 @@ export function saveOAuthCredentials(creds: Partial<GmailOAuthCredentials>): Gma
 
   // Persist to disk
   try {
-    fs.writeFileSync(OAUTH_FILE, JSON.stringify(updated, null, 2), "utf-8");
+    if (process.env.NODE_ENV !== "test") fs.writeFileSync(OAUTH_FILE, JSON.stringify(updated, null, 2), "utf-8");
   } catch (err) {
     console.warn("Could not write gmail_oauth.json to disk:", err);
   }
@@ -203,7 +204,7 @@ export function saveOAuthCredentials(creds: Partial<GmailOAuthCredentials>): Gma
   }
 
   // If local development (not serverless), also update local .env file
-  if (!process.env.VERCEL) {
+  if (!process.env.VERCEL && process.env.NODE_ENV !== "test") {
     try {
       const envPath = path.join(process.cwd(), ".env");
       if (fs.existsSync(envPath)) {
@@ -334,47 +335,71 @@ export async function exchangeCodeForTokens(code: string, redirectUri?: string):
   };
 }
 
+export async function invalidateCachedAccessToken(): Promise<void> {
+  if (cachedCreds) {
+    cachedCreds = {
+      ...cachedCreds,
+      accessToken: "",
+      tokenExpiry: 0,
+    };
+  }
+}
+
 /**
  * Retrieves a fresh, verified access token using the stored refresh token
+ * with single-flight concurrency protection and bounded HTTP timeout.
  */
-export async function getVerifiedAccessToken(): Promise<string> {
+export async function getVerifiedAccessToken(forceRefresh = false): Promise<string> {
   const creds = getStoredOAuthCredentials();
 
   if (!creds.clientId || !creds.clientSecret || !creds.refreshToken) {
     throw new Error("Gmail API OAuth 2.0 is not configured. Missing Client ID, Client Secret, or Refresh Token.");
   }
 
-  // Return cached token if valid for more than 2 minutes
-  if (creds.accessToken && creds.tokenExpiry && creds.tokenExpiry > Date.now() + 120000) {
+  // Return cached token if valid for more than 2 minutes and not force-refreshing
+  if (!forceRefresh && creds.accessToken && creds.tokenExpiry && creds.tokenExpiry > Date.now() + 120000) {
     return creds.accessToken;
   }
 
-  // Refresh token from Google OAuth endpoint
-  const response = await fetch("https://oauth2.googleapis.com/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      client_id: creds.clientId,
-      client_secret: creds.clientSecret,
-      refresh_token: creds.refreshToken,
-      grant_type: "refresh_token",
-    }),
-  });
-
-  const data = await response.json();
-  if (!response.ok || data.error) {
-    throw new Error(`Gmail OAuth token refresh failed: ${data.error_description || data.error || response.statusText}`);
+  // Single-flight mutex: coalesce concurrent OAuth refresh calls in the same runtime instance
+  if (refreshAccessTokenInFlight) {
+    return refreshAccessTokenInFlight;
   }
 
-  const newAccessToken = data.access_token;
-  const expiresIn = data.expires_in || 3600;
+  refreshAccessTokenInFlight = (async () => {
+    try {
+      const response = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: creds.clientId,
+          client_secret: creds.clientSecret,
+          refresh_token: creds.refreshToken!,
+          grant_type: "refresh_token",
+        }),
+        signal: AbortSignal.timeout(GMAIL_HTTP_TIMEOUT_MS),
+      });
 
-  saveOAuthCredentials({
-    accessToken: newAccessToken,
-    tokenExpiry: Date.now() + (expiresIn - 60) * 1000,
-  });
+      const data = await response.json();
+      if (!response.ok || data.error) {
+        throw new Error(`Gmail OAuth token refresh failed: ${data.error_description || data.error || response.statusText}`);
+      }
 
-  return newAccessToken;
+      const newAccessToken = data.access_token;
+      const expiresIn = data.expires_in || 3600;
+
+      saveOAuthCredentials({
+        accessToken: newAccessToken,
+        tokenExpiry: Date.now() + (expiresIn - 60) * 1000,
+      });
+
+      return newAccessToken;
+    } finally {
+      refreshAccessTokenInFlight = null;
+    }
+  })();
+
+  return refreshAccessTokenInFlight;
 }
 
 /**
@@ -397,7 +422,7 @@ export function buildMimeMessage(options: {
   const boundaryAlt = `alt_${crypto.randomBytes(12).toString("hex")}`;
 
   const cleanTo = options.to.trim();
-  const cleanCc = (options.cc && options.cc.toLowerCase() !== cleanTo.toLowerCase()) ? options.cc.trim() : effectiveSender;
+  const cleanCc = process.env.TEJAS_STAGE === "staging" ? "" : (options.cc && options.cc.toLowerCase() !== cleanTo.toLowerCase()) ? options.cc.trim() : effectiveSender;
   const cleanSubject = options.subject.replace(/[\r\n]/g, " ").trim();
   const encodedSubject = `=?UTF-8?B?${Buffer.from(cleanSubject).toString("base64")}?=`;
 
@@ -513,31 +538,59 @@ export async function sendEmailViaGmailApi(options: {
   threadId: string;
   sender: string;
 }> {
-  const accessToken = options.accessToken || await getVerifiedAccessToken();
+  if (isNotificationDryRunMode(process.env)) {
+    throw new Error(
+      "[Dry-Run Guard] Live Gmail API transmission is strictly disabled in Preview / dry-run mode."
+    );
+  }
+  const staging = process.env.TEJAS_STAGE === "staging";
+  if (staging && (!validatePreviewRecipient("email", options.to).allowed || options.accessToken)) {
+    throw new Error("Unapproved staging Gmail request.");
+  }
+  let accessToken = options.accessToken || await getVerifiedAccessToken();
   const creds = getStoredOAuthCredentials();
   const effectiveSender = options.from || creds.authorizedEmail || process.env.GMAIL_SENDER_EMAIL || process.env.GMAIL_USER_EMAIL || process.env.GMAIL_SENDER || GMAIL_SENDER;
 
+  if (staging && (!validatePreviewRecipient("email", effectiveSender).allowed || effectiveSender !== process.env.GMAIL_SENDER_EMAIL)) {
+    throw new Error("Unapproved staging sender.");
+  }
   const mime = buildMimeMessage({
     ...options,
     from: effectiveSender
   });
   const base64UrlMessage = Buffer.from(mime).toString("base64url");
 
-  // Always use 'me' for authenticated Gmail user endpoint
-  const response = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/send`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      raw: base64UrlMessage,
-    }),
-  });
+  const executeSend = async (tokenToUse: string) => {
+    const response = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/messages/send`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenToUse}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        raw: base64UrlMessage,
+      }),
+      signal: AbortSignal.timeout(GMAIL_HTTP_TIMEOUT_MS),
+    });
+    const data = await response.json().catch(() => ({}));
+    return { response, data };
+  };
 
-  const data = await response.json();
+  let { response, data } = await executeSend(accessToken);
+
+  // Safe 401 retry: if Google rejects an expired cached access token before sending,
+  // invalidate the cached token and force one fresh OAuth refresh when server OAuth is used.
+  if (response.status === 401 && !options.accessToken) {
+    await invalidateCachedAccessToken();
+    accessToken = await getVerifiedAccessToken(true);
+    ({ response, data } = await executeSend(accessToken));
+  }
+
   if (!response.ok || data.error) {
-    throw new Error(`Gmail API Message Send Error: ${data.error?.message || data.error || response.statusText}`);
+    const errObj: any = new Error(`Gmail API Message Send Error: ${data.error?.message || data.error || response.statusText}`);
+    errObj.httpStatus = response.status;
+    errObj.errorCode = data.error?.code || response.status;
+    throw errObj;
   }
 
   return {
@@ -568,6 +621,7 @@ export async function checkMailboxBounces(recipientEmail: string, threadId?: str
       `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(query)}&maxResults=5`,
       {
         headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(GMAIL_HTTP_TIMEOUT_MS),
       }
     );
 
@@ -583,6 +637,7 @@ export async function checkMailboxBounces(recipientEmail: string, threadId?: str
       `https://gmail.googleapis.com/gmail/v1/users/me/messages/${firstMsgId}?format=snippet`,
       {
         headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(GMAIL_HTTP_TIMEOUT_MS),
       }
     );
 

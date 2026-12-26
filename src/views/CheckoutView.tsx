@@ -23,10 +23,10 @@ import {
   X
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { getNextStoreOrderNumber, generateRandomPoNumber } from '../utils/orderOperations';
+
 import { cn, formatINR, sanitizeSupplierName } from '../lib/utils';
-import { auth, setCollectionDoc } from '../lib/firebase';
-import { dispatchOrderPlacedWhatsApp } from '../lib/whatsapp';
+import { auth, invalidateCollectionCache } from '../lib/firebase';
+
 import { 
   getDeliveryLocations, 
   getSelectedDeliveryLocationId, 
@@ -34,89 +34,11 @@ import {
   DeliveryLocation,
   addDeliveryLocation
 } from '../utils/deliveryLocations';
-import { generateSupplierPOEmailHtml, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
+import { generateSupplierPOEmailHtml, resolveSupplierProfile } from '../utils/poEmailTemplate';
 import { dispatchPurchaseOrderEmail } from '../services/poEmailClient';
 
-const BUYER_PROFILES_LOOKUP: Record<string, { email: string; phone: string }> = {
-  'TEJAS': { email: 'nani@tejasc.in', phone: '9945351166' },
-  'TEJAS CANVASSING': { email: 'nani@tejasc.in', phone: '9945351166' },
-  'TEJAS ADINARAYAN': { email: 'nani@tejasc.in', phone: '9945351166' },
-  'VISION STORES': { email: 'visionstores@gmail.com', phone: '9945351166' },
-  'G.K.UDYOG': { email: 'hr_hk2005@yahoo.com', phone: '8880088844' },
-  'PCB TRADERS': { email: 'pcbtraders@gmail.com', phone: '9844446638' },
-  'RAGHURAM ENTERPRISES': { email: 'raghuram.enterprises@gmail.com', phone: '9980137079' },
-  'CATER PURE ESSENTIALS PVT LTD': { email: 'info@caterpure.com', phone: '8884135349' },
-  'P.V.N ENTERPRISES': { email: 'pvn_ent@yahoo.com', phone: '9916620960' },
-  'SRI SIDDALINGESHWARA TRADERS': { email: 'srisiddalinga@yahoo.com', phone: '9060740448' },
-  'RICE HOUSE IND.': { email: 'contact@ricehouse.in', phone: '9885231021' },
-  'RICE HOUSE IND': { email: 'contact@ricehouse.in', phone: '9885231021' },
-  'SELECT MART CORP.': { email: 'procurement@selectmart.co.in', phone: '9120658422' },
-  'SELECT MART CORP': { email: 'procurement@selectmart.co.in', phone: '9120658422' },
-  'BLUE FIELDS LOGISTICS': { email: 'freight@bluefields.com', phone: '9788112233' },
-  'NORTH DELTA TRADING': { email: 'orders@northdelta.in', phone: '9001237890' },
-  'VALLEY MILLS CO.': { email: 'valley.mills@gmail.com', phone: '8095112233' },
-  'VALLEY MILLS CO': { email: 'valley.mills@gmail.com', phone: '8095112233' },
-};
-
-
-const resolveBuyerProfile = (buyerName: string) => {
-  const norm = (buyerName || '').trim().toUpperCase()
-    .replace(/\s*\(LLC\)/gi, '')
-    .replace(/\.$/, '');
-
-  try {
-    const saved = localStorage.getItem('stakeholders_v2');
-    if (saved) {
-      const parsed = JSON.parse(saved);
-      const buyers = Array.isArray(parsed.buyers) ? parsed.buyers : [];
-      const matched = buyers.find((b: any) => {
-        const bNorm = (b.name || '').trim().toUpperCase()
-          .replace(/\s*\(LLC\)/gi, '')
-          .replace(/\.$/, '');
-        return bNorm === norm || bNorm.includes(norm) || norm.includes(bNorm);
-      });
-      if (matched && matched.phone) {
-        const cleanPhone = String(matched.phone).replace(/[^0-9]/g, '');
-        return {
-          email: matched.email || `${norm.toLowerCase().replace(/[^a-z0-9]/g, '')}@gmail.com`,
-          phone: cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone
-        };
-      }
-    }
-  } catch (e) {
-    console.warn("Error resolving dynamic buyer profile from localStorage:", e);
-  }
-
-  try {
-    const regReqs = JSON.parse(localStorage.getItem('buyer_registration_requests') || '[]');
-    const matchedReq = regReqs.find((b: any) => {
-      const bNorm = (b.name || '').trim().toUpperCase();
-      return bNorm === norm || bNorm.includes(norm) || norm.includes(bNorm);
-    });
-    if (matchedReq && matchedReq.phone) {
-      const cleanPhone = String(matchedReq.phone).replace(/[^0-9]/g, '');
-      return {
-        email: matchedReq.email || `${norm.toLowerCase().replace(/[^a-z0-9]/g, '')}@gmail.com`,
-        phone: cleanPhone.length >= 10 ? cleanPhone.slice(-10) : cleanPhone
-      };
-    }
-  } catch (e) {}
-
-  if (BUYER_PROFILES_LOOKUP[norm]) return BUYER_PROFILES_LOOKUP[norm];
-  for (const k of Object.keys(BUYER_PROFILES_LOOKUP)) {
-    if (norm.includes(k) || k.includes(norm)) return BUYER_PROFILES_LOOKUP[k];
-  }
-
-  const defaultUserPhone = (localStorage.getItem('userPhone') || localStorage.getItem('testWhatsappPhone') || '9945351166').replace(/[^0-9]/g, '').slice(-10);
-  return {
-    email: `${norm.toLowerCase().replace(/[^a-z0-9]/g, '')}@gmail.com`,
-    phone: defaultUserPhone
-  };
-};
-
-
 export default function CheckoutView() {
-  const { items, total, clearCart } = useCart();
+  const { items, clearCart } = useCart();
   const navigate = useNavigate();
   const location = useLocation();
   const bulkData = location.state as { bulkOrder?: boolean, count?: number, totalQty?: number } | null;
@@ -150,9 +72,9 @@ export default function CheckoutView() {
   };
 
   const [recipientPhone, setRecipientPhone] = useState<string>(() => {
-    const raw = activeLocation.phone || localStorage.getItem('userPhone') || '9945351166';
+    const raw = activeLocation.phone || localStorage.getItem('userPhone') || '';
     const clean = raw.replace(/[^0-9]/g, '');
-    return clean.length >= 10 ? clean.slice(-10) : '9945351166';
+    return clean.length >= 10 ? clean.slice(-10) : '';
   });
   const [isEditingPhone, setIsEditingPhone] = useState(false);
 
@@ -198,191 +120,97 @@ export default function CheckoutView() {
   };
 
   // Cart total is derived from useCart, with wholesale ex-mill taxes
-  const activeItemsCount = bulkData?.bulkOrder ? bulkData.count || 0 : items.length;
-  const activeTotal = bulkData?.bulkOrder ? (bulkData.totalQty || 0) * 4200 : total;
-  const shipping = 0; // Ex-mill standard direct settlement
-  const tax = activeTotal * 0.05;
-  const grandTotal = activeTotal + shipping + tax;
-
-  const handlePlaceOrder = () => {
+  const [confirmed,setConfirmed] = useState<{qty:number;total:number}|null>(null);
+  const submitting = React.useRef(false);
+  const activeTotal = items.reduce((sum,item)=>sum+Math.round(item.qty*item.price*100),0)/100;
+  const tax = Math.round(activeTotal*5)/100;
+  const shipping=0;
+  const grandTotal=confirmed?.total ?? activeTotal+tax;
+  const handlePlaceOrder = async () => {
+    if(submitting.current || !items.length) return;
+    const user=auth.currentUser;
+    const activeUid=user?.uid;
+    if(!user || !activeUid) return alert('Sign in again before placing your order.');
+    const qty=items.reduce((n,i)=>n+i.qty,0);
+    if(items.some(i=>!Number.isFinite(i.qty)||!Number.isFinite(i.price)||i.qty<=0||i.price<=0) ||
+        (bulkData?.bulkOrder && Number(bulkData.totalQty)!==qty)){
+      return alert('Check each product quantity and price before placing this order.');
+    }
+    submitting.current=true;
     setIsProcessing(true);
-    setTimeout(() => {
-      setIsProcessing(false);
-      setIsSuccess(true);
-      
-      const existing = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
-      const finalOrderId = bulkData?.bulkOrder ? generateRandomPoNumber() : getNextStoreOrderNumber();
-      setCreatedOrderRef(finalOrderId);
-      
-      const buyerText = bulkData?.bulkOrder 
-        ? 'Consolidated Batch' 
-        : (localStorage.getItem('userName') || activeLocation.name || 'TEJAS');
-
-      const initials = buyerText
-        .split(' ')
-        .filter(Boolean)
-        .map(n => n[0])
-        .join('')
-        .toUpperCase()
-        .slice(0, 2) || 'TC';
-
-      const orderQty = bulkData?.bulkOrder ? (bulkData.totalQty || 0) : items.reduce((acc, i) => acc + (i.qty || 10), 0);
-      const firstItemPrice = items[0]?.price || 4200;
-      const orderRate = bulkData?.bulkOrder ? 4200 : firstItemPrice;
-      const orderTotalAmt = orderQty * orderRate;
-      const supplierVal = sanitizeSupplierName(items[0]?.supplier, 'DIRECT MILL');
-
-      const destinationFull = `${activeLocation.name} (${activeLocation.type}) - ${activeLocation.address}`;
-
-      const buyerProf = resolveBuyerProfile(buyerText);
-      const rawCustomerPhone = (
-        recipientPhone ||
-        buyerProf.phone || 
-        activeLocation.phone || 
-        localStorage.getItem('userPhone') || 
-        localStorage.getItem('testWhatsappPhone') || 
-        '9945351166'
-      ).replace(/[^0-9]/g, '');
-      const customerPhone = rawCustomerPhone.length >= 10 ? rawCustomerPhone.slice(-10) : '9945351166';
-      const finalCustomerWaPhone = `91${customerPhone}`;
-
-      const rawBrandName = items[0]?.name || 'KESHAR KALI';
-      const brandVal = rawBrandName.replace(/\(\d+.*$/, '').trim() || 'KESHAR KALI';
-
-      const activeUid = auth.currentUser?.uid || localStorage.getItem('userId') || undefined;
-      const activeEmail = (auth.currentUser?.email || '').trim() || undefined;
-
-      const newOrder = {
-        id: finalOrderId,
-        orderNo: finalOrderId,
-        buyerRequestNo: finalOrderId,
-        subOrderNo: finalOrderId,
-        ...(activeUid ? { buyerId: activeUid, userId: activeUid } : {}),
-        ...(activeEmail ? { buyerEmail: activeEmail } : {}),
-        buyer: buyerText,
-        date: (() => {
-          const d = new Date();
-          const day = d.getDate();
-          const monthNames = [
-            'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-            'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
-          ];
-          const m = monthNames[d.getMonth()];
-          const yyyy = d.getFullYear();
-          return `${day}-${m}-${yyyy}`;
-        })(),
-        qty: orderQty,
-        rate: orderRate,
-        total: `₹ ${formatINR(orderTotalAmt)}`,
-        urgency: 'Normal',
-        status: 'Pending Approval',
-        initials,
-        color: 'zinc',
-        product: brandVal,
-        supplier: supplierVal,
-        address: activeLocation.address,
-        destination: destinationFull,
-        deliveryLocationId: activeLocation.id,
-        deliveryLocationName: activeLocation.name,
-        deliveryLocationType: activeLocation.type,
-        phone: customerPhone,
-        gstin: localStorage.getItem('userGstin') || '29AAGCV7712M1ZP',
-        loadingDays: preferredLoadingDays,
-        paymentMethod: 'Pay on Delivery / Mill Settlement',
-        orderType: 'store'
-      };
-
-      // Purge from deleted_procurement_ids in case past deletion exists
-      try {
-        const delRaw = localStorage.getItem('deleted_procurement_ids');
-        if (delRaw) {
-          const delList: string[] = JSON.parse(delRaw);
-          const normId = String(finalOrderId).trim().toLowerCase().replace(/^#/, '');
-          const filteredDel = delList.filter(id => String(id).trim().toLowerCase().replace(/^#/, '') !== normId);
-          localStorage.setItem('deleted_procurement_ids', JSON.stringify(filteredDel));
-        }
-      } catch (e) {}
-
-      // Remove cleared flag so orders are displayed on dashboard
-      localStorage.removeItem('cleared_procurement_requests');
-
-      localStorage.setItem('procurement_requests', JSON.stringify([newOrder, ...existing.filter((o: any) => o && o.id !== newOrder.id)]));
-      setCollectionDoc('procurement_requests', newOrder.id, newOrder);
-
-      // Trigger cross-tab and component sync
-      window.dispatchEvent(new Event('storage'));
-      window.dispatchEvent(new CustomEvent('procurement-updated', { detail: { type: 'create', order: newOrder } }));
-      
-      clearCart();
-      setEmailStatus('sending');
-
-      const supplierProf = resolveSupplierProfile(supplierVal);
-
-      const emailHtml = generateSupplierPOEmailHtml(
-        supplierVal,
-        newOrder,
-        [{
-          id: newOrder.id,
-          buyer: newOrder.buyer || buyerText,
-          product: brandVal,
-          qty: orderQty,
-          rate: orderRate,
-          date: newOrder.date || new Date(),
-          loadingDays: preferredLoadingDays,
-          unloadingPoint: 'shop'
-        }]
-      );
-
-      const subject = "Tejas Canvassing: New purchase orders";
-      const encodedSubject = encodeURIComponent(subject);
-      const encodedBody = encodeURIComponent(
-        `Dear ${supplierVal.toUpperCase()},\n\nToday's orders:\n` +
-        `-----------------------------------------\n` +
-        `PO Number: ${newOrder.id}\n` +
-        `Date: ${newOrder.date}\n` +
-        `Buyer: ${newOrder.buyer}\n` +
-        `Destination: ${newOrder.destination}\n` +
-        `Quantity: ${orderQty} QTL\n` +
-        `Rate: ₹${orderRate}/QTL\n` +
-        `Total: ${newOrder.total}\n` +
-        `Loading Limit: ${preferredLoadingDays} Days\n` +
-        `Settlement: Direct Mill Payment on Delivery\n\n` +
-        `--\nTejas Canvassing Grain Brokerage`
-      );
-
-      const customerWaMsg = `Hello ${newOrder.buyer},\n\nOrder placed successfully.\n\nBrand: ${brandVal}\nQuantity: ${orderQty} QTL\nRate: ₹${orderRate}/QTL\n\nThank you,\nTejas Canvassing`;
-      const waMsg = encodeURIComponent(customerWaMsg);
-
-      setDirectWaLink(`https://wa.me/${finalCustomerWaPhone}?text=${waMsg}`);
-      setDirectSmsLink(`sms:+${finalCustomerWaPhone}?body=${waMsg}`);
-
-      // 1. Automatic Official PO Email Trigger (via robust multi-path dispatch)
-      dispatchPurchaseOrderEmail({
-        orderId: newOrder.id,
-        poNumber: newOrder.id,
-        batchId: newOrder.id,
-        to: supplierProf.email,
-        supplierName: supplierVal,
-        subject,
-        html: emailHtml,
-        text: `Tejas Canvassing: New purchase orders\n\nDear ${supplierVal.toUpperCase()},\n\nToday's orders for ${orderQty} QTL.`,
-        orderDetails: newOrder,
-      })
-      .then((res) => {
-        if (res.success && (res.isLiveSent || res.status === 'Sent')) {
-          setEmailStatus('sent');
-        } else {
-          setEmailStatus('idle');
-        }
-      })
-      .catch((err) => {
-        console.warn('[PO Email Dispatch] Silent fallback for checkout:', err);
-        setEmailStatus('idle');
+    let saved=false;
+    try{
+      const phone=(recipientPhone||activeLocation.phone||localStorage.getItem('userPhone')||'').replace(/\D/g,'').slice(-10);
+      const payload={buyerId: activeUid,buyer:localStorage.getItem('userName')||activeLocation.name,
+        phone,gstin:localStorage.getItem('userGstin')||'',loadingDays:preferredLoadingDays,
+        lines:items.map(i=>({
+          productId:String(i.id),product:i.name,brand:i.brand||i.name,qty:i.qty,rate:i.price,
+          supplier:sanitizeSupplierName(i.supplier,'DIRECT MILL'),
+          deliveryLocationId:i.deliveryLocationId||activeLocation.id,
+          deliveryLocationName:i.deliveryLocationName||activeLocation.name,
+          deliveryLocationType:i.deliveryLocationType||activeLocation.type,
+          address:i.deliveryLocationAddress||activeLocation.address,
+          destination:i.deliveryLocationAddress||activeLocation.address
+        }))};
+      const storageKey='pending-checkout-'+activeUid;
+      const fingerprint=JSON.stringify(payload);
+      const prior=JSON.parse(localStorage.getItem(storageKey)||'null');
+      const key=prior?.fingerprint===fingerprint?prior.key:crypto.randomUUID();
+      localStorage.setItem(storageKey,JSON.stringify({fingerprint,key}));
+      const response=await fetch('/api/buyer/checkout',{
+        method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+await user.getIdToken()},
+        body:JSON.stringify({...payload,key}),signal:AbortSignal.timeout(30000)
       });
-
-      // Note: Automatic WhatsApp confirmation is dispatched strictly when the admin approves and places the order from Orders Dashboard
-      setWaDispatchResult({ status: 'idle', message: 'Will be sent upon admin order approval & placement', phone: finalCustomerWaPhone });
-    }, 1200);
+      if(response.status===400){
+        alert('An item or rate could not be verified. Refresh the catalog and check your cart before retrying.');
+        return;
+      }
+      const result=await response.json();
+      const orders:any[]=result.orders;
+      if(!response.ok||!result.success||!Array.isArray(orders)||orders.length!==items.length||
+         orders.some(o=>o.buyerId!==activeUid)||auth.currentUser?.uid!==activeUid) throw new Error('Unconfirmed');
+      saved=true;
+      setCreatedOrderRef(orders.map(o=>o.id).join(', '));
+      setConfirmed({qty,total:grandTotal});
+      setIsSuccess(true);
+      invalidateCollectionCache('procurement_requests');
+      try {
+        const existing=JSON.parse(localStorage.getItem('procurement_requests')||'[]');
+        const fresh=orders.filter(o=>!existing.some((old:any)=>old.id===o.id));
+        localStorage.setItem('procurement_requests',JSON.stringify([...fresh,...existing]));
+        localStorage.removeItem('cleared_procurement_requests');
+        window.dispatchEvent(new Event('storage'));
+        fresh.forEach(order=>window.dispatchEvent(new CustomEvent('procurement-updated',{detail:{type:'create',order}})));
+      } catch { /* A local cache failure must not resubmit the checkout. */ }
+      if(localStorage.getItem('store_cart')===JSON.stringify(items)){
+        clearCart();
+        localStorage.setItem('store_cart','[]');
+      }
+      localStorage.removeItem(storageKey);
+      const summary=orders.map(o=>o.id+' '+o.product+' '+o.qty+' QTL @ ₹'+o.rate).join('\n');
+      if(phone.length===10){
+        const message=encodeURIComponent('Order received\n'+summary);
+        setDirectWaLink('https://wa.me/91'+phone+'?text='+message);
+        setDirectSmsLink('sms:+91'+phone+'?body='+message);
+      }
+      setWaDispatchResult({status:'idle',message:'Will be sent upon admin order approval & placement',phone});
+      if(!result.replayed){
+        setEmailStatus('sending');
+        const deliveries=await Promise.allSettled(orders.map(order=>{
+          const profile=resolveSupplierProfile(order.supplier);
+          const html=generateSupplierPOEmailHtml(order.supplier,order,[{...order,unloadingPoint:'shop'}]);
+          return dispatchPurchaseOrderEmail({orderId:order.id,poNumber:order.id,batchId:order.id,
+            to:profile.email,supplierName:order.supplier,subject:'Tejas Canvassing: New purchase orders',
+            html,text:order.id+' '+order.product+' '+order.qty+' QTL @ ₹'+order.rate,orderDetails:order});
+        }));
+        setEmailStatus(deliveries.every(r=>r.status==='fulfilled'&&r.value.success&&(r.value.isLiveSent||r.value.status==='Sent'))?'sent':'idle');
+      }
+    }catch{
+      alert(saved?'Order saved. Refresh to check the confirmation.':'Order unconfirmed. Your cart is retained. Retry unchanged to check the same request.');
+    }finally{
+      submitting.current=false;
+      setIsProcessing(false);
+    }
   };
 
   const [isCopiedRef, setIsCopiedRef] = useState(false);
@@ -397,7 +225,7 @@ export default function CheckoutView() {
   // RENDER: SCREEN 6 ORDER SUCCESS
   // ----------------------------------------------------
   if (isSuccess) {
-    const totalOrderQty = bulkData?.bulkOrder ? (bulkData.totalQty || 0) : items.reduce((acc, i) => acc + (i.qty || 10), 0);
+    const totalOrderQty = confirmed?.qty ?? 0;
     const estDeliveryDate = (() => {
       const d = new Date();
       d.setDate(d.getDate() + preferredLoadingDays + 1);
@@ -433,10 +261,10 @@ export default function CheckoutView() {
               <button 
                 type="button"
                 onClick={copyOrderRef}
-                className="flex items-center gap-1.5 font-mono font-bold text-xs text-[#C22424] hover:underline cursor-pointer"
+                className="flex items-center gap-1.5 break-all font-mono font-bold text-xs text-[#C22424] hover:underline cursor-pointer"
                 title="Copy Order ID"
               >
-                <span>{createdOrderRef || (bulkData?.bulkOrder ? '#BATCH-TC-9104' : '#SO-0001')}</span>
+                <span>{createdOrderRef}</span>
                 {isCopiedRef ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
               </button>
             </div>
@@ -485,7 +313,7 @@ export default function CheckoutView() {
           </div>
 
           {/* Quick Communication Actions */}
-          <div className="grid grid-cols-2 gap-2">
+          {directWaLink && <div className="grid grid-cols-2 gap-2">
             <a
               href={directWaLink}
               target="_blank"
@@ -502,7 +330,7 @@ export default function CheckoutView() {
               <Mail className="w-3.5 h-3.5 text-neutral-500" />
               <span>Direct SMS</span>
             </a>
-          </div>
+          </div>}
 
           {/* Screen 6 Action Buttons */}
           <div className="space-y-2 pt-1">

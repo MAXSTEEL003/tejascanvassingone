@@ -1,3 +1,4 @@
+import { fetchAdmin } from '../lib/auth';
 import React, { useState, useEffect } from 'react';
 import { 
   Building2, 
@@ -41,7 +42,7 @@ export default function SupplierPortalSyncModal({
     if (!poNumber) return;
     try {
       setLoading(true);
-      const res = await fetch(`/api/integration/sync-status/${encodeURIComponent(poNumber)}`);
+      const res = await fetchAdmin(`/api/integration/sync-status/${encodeURIComponent(poNumber)}`);
       if (res.ok) {
         const data = await res.json();
         setRecord(data.record || null);

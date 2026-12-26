@@ -6,11 +6,17 @@
  * Provides unified, single-row-per-PO representation for Ledger and Pending Loadings.
  */
 
-import { getCollectionDocs, deleteCollectionDoc, setCollectionDoc, runPlacedOrderTransaction } from '../lib/firebase';
-import { applySubOrderArrivalRevert } from './arrivalOrderMerge';
+import { getCollectionDocs, deleteCollectionDoc } from '../lib/firebase';
+
 import { sanitizeSupplierName, getDeletedPlacedOrderIds, getRegisteredSuppliers, getDeletedArrivalIds } from '../lib/utils';
+import {
+  dateKeyToUtcMidnightMs,
+  formatDisplayDateIST,
+  resolveOrderOriginalPlacementDay,
+} from './orderChronology';
 
 export interface OperationalPO {
+  orderDocumentId?: string;
   id: string;                // Unique row key
   poNumber: string;          // Purchase Order No (e.g. TC-4398)
   subOrderId?: string;
@@ -144,6 +150,37 @@ export function parseOperationalDate(val: any): {
   }
 
   return fallback;
+}
+
+function resolveOperationalPoDateMeta(ord: any, sub?: any): {
+  timestamp: number;
+  displayLong: string;
+  displayShort: string;
+  groupKey: string;
+} {
+  const dayMeta = resolveOrderOriginalPlacementDay(ord, sub);
+  if (!dayMeta.dayKey || dayMeta.isAmbiguous) {
+    return {
+      timestamp: 0,
+      displayLong: 'Unspecified Date',
+      displayShort: 'Unspecified',
+      groupKey: 'UNSPECIFIED',
+    };
+  }
+  const utcMs = dateKeyToUtcMidnightMs(dayMeta.dayKey);
+  const displayLong = formatDisplayDateIST(dayMeta.dayKey);
+  const mMatch = dayMeta.dayKey.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const monthIdx = mMatch ? Number(mMatch[2]) - 1 : 0;
+  const dayNum = mMatch ? Number(mMatch[3]) : 1;
+  const yearNum = mMatch ? Number(mMatch[1]) : 2026;
+  const displayShort = `${dayNum} ${MONTH_NAMES_SHORT[monthIdx] || ''}`.trim();
+  const groupKey = `${dayNum} ${MONTH_NAMES_LONG[monthIdx] || ''} ${yearNum}`.trim();
+  return {
+    timestamp: dayMeta.timestampMs > 0 ? dayMeta.timestampMs : utcMs,
+    displayLong,
+    displayShort,
+    groupKey,
+  };
 }
 
 function formatDateObj(d: Date) {
@@ -307,7 +344,7 @@ export function generateRandomPoNumber(): string {
 }
 
 /**
- * Resolves a valid confidential Grouped PO reference (e.g. "TC-K8M492").
+ * Resolves a valid grouped PO reference (e.g. "TC-K8M492" or an "OFF-PO-…" reference).
  * Strictly filters out legacy IDs and buyer request references (MA-, MO-, SO-, OD-).
  * Generates a stable confidential reference if not already present.
  */
@@ -317,6 +354,7 @@ export function resolveGroupedPoNumber(order: any): string {
   for (const c of candidates) {
     if (c && typeof c === 'string') {
       const clean = c.trim().toUpperCase();
+      if (/^OFF-PO-\d{8}-[A-Z0-9]{6}$/i.test(clean)) return clean;
       if (/^TC-[A-Z0-9]{4,10}$/i.test(clean)) {
         return clean;
       }
@@ -417,66 +455,6 @@ export function getNextManualOrderNumber(extraOrders?: any[]): string {
     return `MO-${String(nextIdx).padStart(4, '0')}`;
   } catch {
     return 'MO-0153';
-  }
-}
-
-/**
- * Generates sequential buyer request numbering for online store orders starting from SO-0001
- * Intelligently scans active procurement requests, placed orders, and persistent counters.
- */
-export function getNextStoreOrderNumber(extraOrders?: any[]): string {
-  try {
-    let maxIdx = 0;
-
-    const scanOrder = (o: any) => {
-      if (!o) return;
-      const str = String(o.buyerRequestNo || o.orderNo || o.subOrderNo || o.id || '');
-      const m = str.match(/SO[-_\s]*0*(\d+)/i);
-      if (m && m[1]) {
-        const num = parseInt(m[1], 10);
-        if (num > maxIdx && num < 100000) maxIdx = num;
-      }
-      if (Array.isArray(o.originalOrders)) {
-        o.originalOrders.forEach(scanOrder);
-      }
-      if (Array.isArray(o.items)) {
-        o.items.forEach(scanOrder);
-      }
-    };
-
-    if (Array.isArray(extraOrders)) {
-      extraOrders.forEach(scanOrder);
-    }
-
-    const rawProc = localStorage.getItem('procurement_requests');
-    if (rawProc) {
-      try {
-        const procs = JSON.parse(rawProc);
-        if (Array.isArray(procs)) procs.forEach(scanOrder);
-      } catch {}
-    }
-
-    const rawPlaced = localStorage.getItem('placed_orders');
-    if (rawPlaced) {
-      try {
-        const placed = JSON.parse(rawPlaced);
-        if (Array.isArray(placed)) placed.forEach(scanOrder);
-      } catch {}
-    }
-
-    if (typeof window !== 'undefined') {
-      const winPlaced = (window as any).__placedOrders || (window as any).__latestPlacedOrders;
-      if (Array.isArray(winPlaced)) winPlaced.forEach(scanOrder);
-    }
-
-    const saved = parseInt(localStorage.getItem('so_sequence_counter') || '0', 10);
-    if (!isNaN(saved) && saved > maxIdx) maxIdx = saved;
-
-    const nextIdx = maxIdx + 1;
-    localStorage.setItem('so_sequence_counter', String(nextIdx));
-    return `SO-${String(nextIdx).padStart(4, '0')}`;
-  } catch {
-    return 'SO-0001';
   }
 }
 
@@ -770,139 +748,6 @@ export function invalidateOperationalOrdersCache() {
       window.dispatchEvent(new CustomEvent('operational-orders-updated'));
     } catch (e) {}
   }
-}
-
-/**
- * Reverts the arrived state of an order or sub-order in placed_orders
- * when its corresponding arrival row is deleted from Arrival Entry.
- * Ensures the order reverts to 'Approved'/'In Transit' and is never resurrected on refresh.
- */
-export async function revertArrivalInPlacedOrders(opts: {
-  poNo?: string;
-  billNo?: string;
-  subOrderId?: string;
-  partyName?: string;
-}): Promise<boolean> {
-  try {
-    const raw = localStorage.getItem('placed_orders');
-    if (!raw) return false;
-    let placedOrders: any[] = JSON.parse(raw);
-    if (!Array.isArray(placedOrders) || placedOrders.length === 0) return false;
-
-    const normPo = (opts.poNo || '').trim().toLowerCase().replace(/^#/, '');
-    const normBill = (opts.billNo || '').trim().toLowerCase();
-    const normSub = (opts.subOrderId || '').trim().toLowerCase();
-    const normParty = (opts.partyName || '').trim().toLowerCase();
-
-    let modified = false;
-    const updatedOrders = await Promise.all(placedOrders.map(async (order: any) => {
-      if (!order) return order;
-      const orderId = String(order.id || '').trim().toLowerCase().replace(/^#/, '');
-      const orderPo = String(order.purchaseOrderNo || '').trim().toLowerCase().replace(/^#/, '');
-      const orderBill = String(order.actualSupplierBillNo || order.billNo || '').trim().toLowerCase();
-      const hasSubs = Array.isArray(order.originalOrders) && order.originalOrders.length > 0;
-
-      // Check if this order matches
-      const isTargetOrder = (normPo && (orderId === normPo || orderPo === normPo)) ||
-                            (normBill && orderBill === normBill);
-
-      if (hasSubs && (isTargetOrder || !normPo)) {
-        // Check if this grouped PO is the target (by PO number or sub-order ID/bill)
-        const revertOpts = {
-          subOrderId: opts.subOrderId,
-          billNo: opts.billNo,
-          partyName: opts.partyName
-        };
-        const localOutcome = applySubOrderArrivalRevert(order, revertOpts);
-        if (!localOutcome.shouldAbort && localOutcome.data) {
-          let canonicalUpdated = localOutcome.data;
-          let aborted = false;
-          try {
-            const txnRes = await runPlacedOrderTransaction(order.id, (currentDoc) => {
-              return applySubOrderArrivalRevert(currentDoc, revertOpts);
-            });
-            if (txnRes?.aborted) {
-              aborted = true;
-            } else if (txnRes?.data) {
-              canonicalUpdated = txnRes.data;
-            } else if (txnRes === null) {
-              setCollectionDoc('placed_orders', order.id, canonicalUpdated).catch(() => {});
-            }
-          } catch {
-            // Fallback to local validated data; do NOT replace cloud array with stale local if txn errored
-          }
-          if (!aborted) {
-            modified = true;
-            return canonicalUpdated;
-          }
-        }
-      } else if (isTargetOrder) {
-        modified = true;
-        const localOutcome = applySubOrderArrivalRevert(order, {
-          subOrderId: opts.subOrderId,
-          billNo: opts.billNo,
-          partyName: opts.partyName
-        });
-        const updated = localOutcome.data || {
-          ...order,
-          isArrived: false,
-          status: 'Approved',
-          progress: 50
-        };
-        runPlacedOrderTransaction(order.id, (currentDoc) => applySubOrderArrivalRevert(currentDoc, {
-          subOrderId: opts.subOrderId,
-          billNo: opts.billNo,
-          partyName: opts.partyName
-        })).catch(() => {});
-        return updated;
-      }
-
-      return order;
-    }));
-
-    if (modified) {
-      localStorage.setItem('placed_orders', JSON.stringify(updatedOrders));
-
-      // Revert matching buyer ledger in ledgers collection to 'Placed'
-      try {
-        const rawLedgers = localStorage.getItem('ledgers');
-        if (rawLedgers) {
-          const ledgers = JSON.parse(rawLedgers);
-          if (Array.isArray(ledgers)) {
-            let ledgersModified = false;
-            const updatedLedgers = ledgers.map((l: any) => {
-              if (!l) return l;
-              const lPo = String(l.purchaseOrderNo || '').trim().toLowerCase().replace(/^#/, '');
-              const lParty = String(l.partyName || '').trim().toLowerCase();
-              const poMatches = normPo ? (lPo === normPo) : true;
-              const partyMatches = normParty ? (lParty === normParty) : false;
-              if (poMatches && partyMatches && l.partyType === 'Buyer' && l.status === 'Arrived') {
-                ledgersModified = true;
-                const updL = { ...l, status: 'Placed' };
-                setCollectionDoc('ledgers', l.id, updL).catch(() => {});
-                return updL;
-              }
-              return l;
-            });
-            if (ledgersModified) {
-              localStorage.setItem('ledgers', JSON.stringify(updatedLedgers));
-              window.dispatchEvent(new Event('ledgers-updated'));
-            }
-          }
-        }
-      } catch (e) {
-        console.warn('Error reverting ledgers:', e);
-      }
-
-      window.dispatchEvent(new Event('placed-orders-updated'));
-      window.dispatchEvent(new Event('operational-orders-updated'));
-      window.dispatchEvent(new Event('storage'));
-      return true;
-    }
-  } catch (err) {
-    console.error('revertArrivalInPlacedOrders error:', err);
-  }
-  return false;
 }
 
 /**
@@ -1295,7 +1140,7 @@ export async function fetchOperationalOrders(forceFresh = false): Promise<Operat
     const allProc = [...cloudProc, ...localProc];
     allProc.forEach((proc: any) => {
       if (!proc || !proc.id) return;
-      if (proc.status === 'Rejected' || proc.status === 'Draft Order') return;
+      if (proc.convertedTo || proc.status === 'Converted' || proc.status === 'Rejected' || proc.status === 'Draft Order') return;
       if (String(proc.id).startsWith('#ORD-99') || String(proc.id).startsWith('TC-0000') || proc.id === 'ORD-TC-1024') return;
       
       const candidateKeys = [
@@ -1361,7 +1206,7 @@ export async function fetchOperationalOrders(forceFresh = false): Promise<Operat
           if (normSubPo) processedPoKeys.add(normSubPo);
           if (poNumber) processedPoKeys.add(normalizePo(poNumber));
 
-          const dateMeta = parseOperationalDate(sub.date || ord.date || ord.createdAt);
+          const dateMeta = resolveOperationalPoDateMeta(ord, sub);
           const buyer = String(sub.buyer || sub.partyName || ord.buyer || 'General Merchant').trim();
           
           // Accurately resolve brand without falling back to hardcoded 1121 Sella Rice
@@ -1492,6 +1337,7 @@ export async function fetchOperationalOrders(forceFresh = false): Promise<Operat
             difference,
             status,
             billNo,
+            orderDocumentId: ord.id,
             rawOrder: sub
           });
         });
@@ -1502,7 +1348,7 @@ export async function fetchOperationalOrders(forceFresh = false): Promise<Operat
         if (ord.id) processedPoKeys.add(normalizePo(ord.id));
         if (ord.purchaseOrderNo) processedPoKeys.add(normalizePo(ord.purchaseOrderNo));
 
-        const dateMeta = parseOperationalDate(ord.date || ord.createdAt);
+        const dateMeta = resolveOperationalPoDateMeta(ord);
         const buyer = String(ord.buyer || ord.partyName || 'General Merchant').trim();
         const supplier = sanitizeSupplierName(ord.supplier || ord.seller, 'DIRECT MILL');
         
@@ -1586,6 +1432,7 @@ export async function fetchOperationalOrders(forceFresh = false): Promise<Operat
           difference,
           status,
           billNo,
+          orderDocumentId: ord.id,
           rawOrder: ord
         });
       }

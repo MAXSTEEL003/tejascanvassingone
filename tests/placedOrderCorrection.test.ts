@@ -538,6 +538,7 @@ async function runTests() {
       const errJson: any = await adminNoCreds.json();
       assert.strictEqual(errJson.code, 'FIREBASE_ADMIN_UNCONFIGURED');
     } finally {
+      server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
@@ -709,6 +710,16 @@ async function runTests() {
   });
 
   console.log(`\nALL ${passed} SERVER-AUTHORITATIVE ORDER CORRECTION TEST GROUPS PASSED.`);
+  if (originalFetch) {
+    (globalThis as any).fetch = originalFetch;
+  }
+  try {
+    const { terminate } = await import('firebase/firestore');
+    const { db } = await import('../src/lib/firebase');
+    if (db) {
+      await terminate(db).catch(() => {});
+    }
+  } catch {}
 }
 
 runTests().catch((e) => {

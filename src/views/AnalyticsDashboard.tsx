@@ -9,7 +9,6 @@ import {
   Download,
   FileText,
   Landmark,
-  Loader2,
   RefreshCw,
   Users,
 } from 'lucide-react';
@@ -44,6 +43,7 @@ import { SupplierAnalyticsTab } from '../components/analytics/SupplierAnalyticsT
 import { VarietyPricingTab } from '../components/analytics/VarietyPricingTab';
 import { PaymentsCollectionsTab } from '../components/analytics/PaymentsCollectionsTab';
 import { PurchaseOrdersTab } from '../components/analytics/PurchaseOrdersTab';
+import PageFallback from '../components/PageFallback';
 
 const TABS: Array<{ id: AnalyticsTabId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'executive', label: 'Executive Overview', icon: BarChart3 },
@@ -377,14 +377,7 @@ export default function AnalyticsDashboard() {
   );
 
   if (loading) {
-    return (
-      <div className="flex flex-col items-center justify-center min-h-[60vh] gap-3">
-        <Loader2 className="w-8 h-8 animate-spin text-[#1b2b48] dark:text-rose-400" />
-        <p className="text-xs font-semibold text-slate-500 dark:text-zinc-400 uppercase tracking-wider">
-          Loading Tejas Canvassing Analytics...
-        </p>
-      </div>
-    );
+    return <PageFallback fullScreen={false} label="Loading analytics..." />;
   }
 
   return (

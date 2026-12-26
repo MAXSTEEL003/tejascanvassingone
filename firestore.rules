@@ -45,10 +45,19 @@ service cloud.firestore {
     }
 
     // Role helper: Check if authenticated user is Operations Staff or Administrator
+    function currentStaffSession() {
+      let path = /databases/$(database)/documents/private_staff/$(request.auth.uid);
+      return (!exists(path) && !('staffVersion' in request.auth.token)) ||
+        (exists(path) && get(path).data.disabled == false &&
+          !(get(path).data.status.lower() in ['disabled', 'suspended', 'revoked', 'inactive', 'blocked']) &&
+          request.auth.token.get('staffVersion', '') == get(path).data.sessionVersion);
+    }
+
     function isStaff() {
       return isAuthenticated() && (
         isAdmin() ||
-        request.auth.token.role == 'employee' ||
+        (currentStaffSession() && (
+        request.auth.token.get('role', '') == 'employee' ||
         request.auth.token.role == 'staff' ||
         (
           request.auth.token.email_verified == true &&
@@ -66,7 +75,7 @@ service cloud.firestore {
           'employee1@tejasc.in',
           'sortex@tejasc.in',
           'staff@tejasc.in'
-        ])
+        ])))
       );
     }
 
@@ -122,6 +131,7 @@ service cloud.firestore {
         'origin',
         'createdAt',
         'placedAt',
+        'officialPlacedAt',
         'buyer',
         'buyerId',
         'buyerIds',
@@ -199,7 +209,7 @@ service cloud.firestore {
     // Buyer Self-Registration Requests
     match /buyer_registration_requests/{requestId} {
       allow read: if isAdmin() || isStaff() || isOwner(requestId);
-      allow create: if isAuthenticated() && (
+      allow create: if !request.resource.data.keys().hasAny(['password', 'assignedPassword', 'passwordHash', 'salt', 'plainPassword']) && (isAuthenticated() && (
         isAdmin() ||
         isStaff() ||
         (
@@ -209,8 +219,8 @@ service cloud.firestore {
           request.resource.data.get('type', 'buyers') == 'buyers' &&
           request.resource.data.get('status', 'Pending Approval') == 'Pending Approval'
         )
-      );
-      allow update: if isAdmin() || isStaff();
+      ));
+      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(['password', 'assignedPassword', 'passwordHash', 'salt', 'plainPassword']) && (isAdmin() || isStaff());
       allow delete: if isAdmin();
     }
 
@@ -256,6 +266,12 @@ service cloud.firestore {
       allow read, write: if isAdmin() || isStaff();
     }
 
+    match /arrival_membership/{id} {
+      allow read, create, update: if isAdmin() || isStaff();
+    }
+    match /financial_archive/{id} {
+      allow read, create: if isAdmin();
+    }
     match /arrival_entries/{entryId} {
       allow read, write: if isAdmin() || isStaff();
     }
@@ -310,7 +326,7 @@ service cloud.firestore {
     // Mandi Stakeholders & Merchant Directories: Restricted to Admin, Staff, or profile owner (without privilege escalation)
     match /stakeholders/{userId} {
       allow read: if isAdmin() || isStaff() || isOwner(userId);
-      allow create: if isAuthenticated() && (
+      allow create: if !request.resource.data.keys().hasAny(['password', 'assignedPassword', 'passwordHash', 'salt', 'plainPassword']) && (isAuthenticated() && (
         isAdmin() ||
         isStaff() ||
         (
@@ -319,8 +335,8 @@ service cloud.firestore {
           !request.resource.data.keys().hasAny(['role', 'admin', 'isAdmin']) &&
           request.resource.data.get('type', 'buyers') == 'buyers'
         )
-      );
-      allow update: if isAdmin() || isStaff() || (
+      ));
+      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(['password', 'assignedPassword', 'passwordHash', 'salt', 'plainPassword']) && (isAdmin() || isStaff() || (
         isOwner(userId) &&
         request.resource.data.get('id', userId) == userId &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'admin', 'isAdmin', 'type']) &&
@@ -328,7 +344,7 @@ service cloud.firestore {
           resource.data.get('status', 'Pending Approval') != 'Pending Approval' ||
           request.resource.data.get('status', 'Pending Approval') == 'Pending Approval'
         )
-      );
+      ));
       allow delete: if isAdmin();
     }
 
@@ -355,6 +371,18 @@ service cloud.firestore {
     // Audit trail for Placed Order Corrections & Buyer Transfers:
     // Strictly read-only to Admin/Staff clients; ONLY the trusted backend Firebase Admin SDK writes logs
     match /placed_order_edit_logs/{logId} {
+      allow read: if isAdmin() || isStaff();
+      allow create, update, delete: if false;
+    }
+
+    // Durable backend notification jobs (Email & WhatsApp) and chronological notification logs:
+    // Read-only to Admin/Staff clients; ONLY the trusted backend Firebase Admin SDK writes jobs & logs
+    match /notification_jobs/{jobId} {
+      allow read: if isAdmin() || isStaff();
+      allow create, update, delete: if false;
+    }
+
+    match /notification_logs/{logId} {
       allow read: if isAdmin() || isStaff();
       allow create, update, delete: if false;
     }

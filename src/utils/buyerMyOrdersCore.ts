@@ -1,3 +1,6 @@
+import { getOrderPlacementSortKey } from "./orderChronology.js";
+import { matchesBuyerOrder, type BuyerOrderStatus } from "./buyerOrderFilters.js";
+
 /**
  * Pure server-side Buyer "My Orders" filtering and field projection.
  *
@@ -5,8 +8,15 @@
  * - Never trusts client-supplied buyer IDs or buyer names.
  * - Authorizes access strictly via verified immutable UIDs or Firebase-verified external emails.
  * - Strips sibling buyers' names, phone numbers, rates, quantities, destinations, and grouped PO batch totals.
- * - Enforces bounded pagination and deterministic newest-first ordering.
+ * - Enforces bounded pagination and deterministic placement-chronology ordering (`newest` or `oldest`).
  */
+
+export type OrderSortDirection = "newest" | "oldest";
+
+export function normalizeSortDirection(val: unknown): OrderSortDirection {
+  const s = String(val || "").trim().toLowerCase();
+  return s === "oldest" || s === "asc" ? "oldest" : "newest";
+}
 
 export interface VerifiedBuyerCaller {
   uid: string;
@@ -44,13 +54,22 @@ export interface BuyerProjectedOrder {
   createdAt: string;
 }
 
+export interface BuyerOrderPageEntry {
+  id: string;
+  placedMs: number;
+  collection: 'placed_orders' | 'procurement_requests' | 'orders';
+  docId: string;
+}
+
 export interface BuyerMyOrdersProjectionResult {
   orders: BuyerProjectedOrder[];
   totalCount: number;
   limit: number;
   cursor: number;
+  nextAfter: string | null;
   nextCursor: number | null;
   hasMore: boolean;
+  sortOrder: OrderSortDirection;
 }
 
 function normId(val: unknown): string {
@@ -125,16 +144,6 @@ function isApprovedOrderStatus(s: unknown): boolean {
   ].includes(norm);
 }
 
-function parseSortableTimestamp(item: any): number {
-  const candidates = [item?.createdAt, item?.placedAt, item?.approvedAt, item?.date];
-  for (const c of candidates) {
-    if (!c) continue;
-    const ms = new Date(c).getTime();
-    if (!Number.isNaN(ms) && ms > 0) return ms;
-  }
-  return 0;
-}
-
 export function projectBuyerMyOrders(params: {
   caller: VerifiedBuyerCaller;
   placedOrders: any[];
@@ -143,10 +152,17 @@ export function projectBuyerMyOrders(params: {
   arrivals?: any[];
   limit?: number;
   cursor?: number;
+  after?: [number, string];
+  sortOrder?: OrderSortDirection;
+  search?: string;
+  status?: BuyerOrderStatus;
+  collectArrivalCandidates?: (rows: BuyerProjectedOrder[]) => void;
+  collectPageEntries?: (entries: BuyerOrderPageEntry[]) => void;
 }): BuyerMyOrdersProjectionResult {
   const caller = params.caller;
   const limit = Math.min(Math.max(Math.floor(Number(params.limit) || 25), 1), 50);
-  const cursor = Math.max(Math.floor(Number(params.cursor) || 0), 0);
+  const offset = Math.max(Math.floor(Number(params.cursor) || 0), 0);
+  const sortOrder = normalizeSortDirection(params.sortOrder);
 
   const validPlaced = (params.placedOrders || []).filter((o) => !isExcludedOrderRecord(o));
   const validProc = (params.procurementRequests || []).filter((o) => !isExcludedOrderRecord(o));
@@ -189,11 +205,19 @@ export function projectBuyerMyOrders(params: {
     }
   }
 
-  const projected: BuyerProjectedOrder[] = [];
+  let projected: BuyerProjectedOrder[] = [];
+  // Keep original placement metadata server-side, before the privacy projection strips it.
+  const placement = new Map<string, number>();
+  const sources = new Map<string, Pick<BuyerOrderPageEntry, 'collection' | 'docId'>>();
+  const rememberSource = (id: string, collection: BuyerOrderPageEntry['collection'], doc: any) => {
+    if (params.collectPageEntries) sources.set(id, { collection, docId: String(doc._buyerSourceDocId || doc.id) });
+  };
   const addedKeys = new Set<string>();
 
   const projectSubOrderEntry = (placed: any, sub: any): BuyerProjectedOrder => {
     const subId = String(sub.id || "").trim();
+    placement.set(subId, getOrderPlacementSortKey(placed) || getOrderPlacementSortKey(sub));
+    rememberSource(subId, 'placed_orders', placed);
     const poNumber = String(placed.poNumber || placed.purchaseOrderNo || placed.id || "").trim();
     const subRef = String(sub.supplierSubOrderNo || sub.subOrderNo || sub.orderNo || subId).trim();
     const qty = Number(sub.qty || 0);
@@ -272,6 +296,8 @@ export function projectBuyerMyOrders(params: {
     const total = rawTotal || (qty > 0 && rate > 0 ? Math.round(qty * rate) : 0);
     const isApproved = isApprovedOrderStatus(proc.status);
 
+    placement.set(String(proc.id), getOrderPlacementSortKey(proc));
+    rememberSource(String(proc.id), 'procurement_requests', proc);
     projected.push({
       id: String(proc.id),
       subOrderId: String(proc.id),
@@ -313,6 +339,8 @@ export function projectBuyerMyOrders(params: {
     const qty = Number(po.qty || po.totalQty || 0);
     const rate = Number(po.rate || 0);
     const total = Number(po.totalAmount) || Number(String(po.total || "").replace(/[^0-9.]/g, "")) || (qty * rate);
+    placement.set(String(po.id), getOrderPlacementSortKey(po));
+    rememberSource(String(po.id), 'placed_orders', po);
     projected.push({
       id: String(po.id),
       poNumber: String(po.poNumber || po.purchaseOrderNo || po.id),
@@ -346,6 +374,8 @@ export function projectBuyerMyOrders(params: {
     if (!key || addedKeys.has(key)) continue;
     const qty = Number(ord.qty || 0);
     const rate = Number(ord.rate || 0);
+    placement.set(String(ord.id), getOrderPlacementSortKey(ord));
+    rememberSource(String(ord.id), 'orders', ord);
     projected.push({
       id: String(ord.id),
       buyerRequestNo: String(ord.id),
@@ -369,7 +399,33 @@ export function projectBuyerMyOrders(params: {
     addedKeys.add(key);
   }
 
-  projected.sort((a, b) => parseSortableTimestamp(b) - parseSortableTimestamp(a));
+  // Arrivals can supply both delivery status and a supplier bill number.
+  params.collectArrivalCandidates?.(projected);
+  if (params.search || (params.status && params.status !== 'ALL')) {
+    projected = projected.filter(row => matchesBuyerOrder(row, params.search ?? '', params.status ?? 'ALL'));
+  }
+
+  const time = (row: BuyerProjectedOrder) => placement.get(row.id) ?? 0;
+  const dir = sortOrder === "oldest" ? 1 : -1;
+  // Compare row against boundary (ms, id) in the active sort direction without mutating source records.
+  const compare = (row: BuyerProjectedOrder, ms: number, id: string) => {
+    const dt = time(row) - ms;
+    if (dt !== 0) return dt * dir;
+    if (row.id === id) return 0;
+    return (row.id > id ? 1 : -1) * dir;
+  };
+  projected.sort((a, b) => compare(a, time(b), b.id));
+  if (params.collectPageEntries) {
+    params.collectPageEntries(projected.map(row => ({
+      ...sources.get(row.id)!,
+      id: row.id,
+      placedMs: time(row),
+    })));
+  }
+  // New clients resume by placement and ID even if rows above the boundary change.
+  const after = params.after;
+  const start = after ? projected.findIndex(row => compare(row, ...after) > 0) : offset;
+  const cursor = start < 0 ? projected.length : start;
   const paged = projected.slice(cursor, cursor + limit);
   const nextCursor = cursor + paged.length < projected.length ? cursor + paged.length : null;
 
@@ -378,7 +434,9 @@ export function projectBuyerMyOrders(params: {
     totalCount: projected.length,
     limit,
     cursor,
+    nextAfter: nextCursor === null ? null : JSON.stringify([time(paged[paged.length - 1]), paged[paged.length - 1].id]),
     nextCursor,
     hasMore: nextCursor !== null,
+    sortOrder,
   };
 }

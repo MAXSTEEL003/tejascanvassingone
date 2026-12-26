@@ -1,9 +1,13 @@
 import type express from "express";
-import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
+import { getFirestore as getAdminFirestore, type Query } from "firebase-admin/firestore";
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
 import { getFirebaseAdminApp } from "../../api/firebaseTokenVerifier.js";
+import { normalizeBuyerOrderSearch, normalizeBuyerOrderStatus } from "../utils/buyerOrderFilters.js";
 import {
+  normalizeSortDirection,
   projectBuyerMyOrders,
+  type OrderSortDirection,
+  type BuyerOrderPageEntry,
   type VerifiedBuyerCaller,
 } from "../utils/buyerMyOrdersCore.js";
 
@@ -65,6 +69,18 @@ function isExternalVerifiedEmail(email: unknown, emailVerified: unknown): string
     return undefined;
   }
   return clean;
+}
+
+export async function readBuyerMatches(scopedQuery: Query, fetchLimit: number) {
+  const query = scopedQuery.limit(fetchLimit);
+  const rows: any[] = [];
+  let snap = await query.get();
+  while (!snap.empty) {
+    for (const doc of snap.docs) rows.push({ id: doc.id, ...doc.data(), _buyerSourceDocId: doc.id });
+    if (snap.size < fetchLimit) break;
+    snap = await query.startAfter(snap.docs[snap.size - 1]).get();
+  }
+  return rows;
 }
 
 function createDefaultLookupAndFetch() {
@@ -165,9 +181,10 @@ function createDefaultLookupAndFetch() {
       new Set([caller.uid, caller.stakeholderId].filter((x): x is string => Boolean(x && x.trim())))
     );
 
-    const runBoundedQuery = async (col: string, field: string, op: any, val: string) => {
-      const snap = await adminDb.collection(col).where(field, op, val).limit(fetchLimit).get().catch(() => null);
-      return snap ? snap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })) : [];
+    // Legacy orders have different date fields. Read every ownership match in
+    // batches before merging sources, otherwise a newer PO can fall outside the cap.
+    const runBoundedQuery = async (col: string, field: string, op: "==" | "array-contains", val: string) => {
+      return readBuyerMatches(adminDb.collection(col).where(field, op, val), fetchLimit);
     };
 
     const placedPromises: Array<Promise<any[]>> = [];
@@ -216,39 +233,82 @@ function createDefaultLookupAndFetch() {
     const procurementRequests = dedupe(procLists);
     const storeOrders = dedupe(orderLists);
 
-    // Bounded arrival lookup ONLY for PO/subOrder references present in the buyer's returned orders
-    const refKeys = new Set<string>();
-    for (const po of placedOrders) {
-      if (po.poNumber) refKeys.add(String(po.poNumber));
-      if (po.id) refKeys.add(String(po.id));
-    }
-    const arrivalChunks: string[][] = [];
-    const allRefs = Array.from(refKeys).slice(0, 30);
-    for (let i = 0; i < allRefs.length; i += 10) {
-      arrivalChunks.push(allRefs.slice(i, i + 10));
-    }
-
-    const arrivalsLists = await Promise.all(
-      arrivalChunks.map((chunk) =>
-        adminDb
-          .collection("arrival_entries")
-          .where("purchaseOrderNo", "in", chunk)
-          .limit(30)
-          .get()
-          .then((s) => s.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })))
-          .catch(() => [])
-      )
-    );
-
-    return {
-      placedOrders,
-      procurementRequests,
-      storeOrders,
-      arrivals: dedupe(arrivalsLists),
-    };
+    return { placedOrders, procurementRequests, storeOrders, arrivals: [] };
   };
 
-  return { verifyFirebaseBuyerToken, lookupStakeholderAndAuthStatus, fetchBuyerScopedRecords };
+  const fetchPageArrivals = async (refs: string[]) => {
+    const chunks = [];
+    for (let i = 0; i < refs.length; i += 30) {
+      chunks.push(adminDb.collection("arrival_entries")
+        .where("purchaseOrderNo", "in", refs.slice(i, i + 30)).get());
+    }
+    return (await Promise.all(chunks)).flatMap(snap => snap.docs.map(doc => doc.data()));
+  };
+
+  // Store only source references and placement keys. Every hit reloads just
+  // the page's live source documents and reruns the same authorization projection.
+  const pagePlan = (caller: VerifiedBuyerCaller, sort: OrderSortDirection) =>
+    adminDb.collection('buyer_order_page_plans').doc(`${encodeURIComponent(caller.uid)}_${sort}`);
+
+  const buyerScope = (caller: VerifiedBuyerCaller) =>
+    JSON.stringify([caller.stakeholderId ?? null, caller.verifiedExternalEmail ?? null]);
+
+  const savePagePlan = async (caller: VerifiedBuyerCaller, sort: OrderSortDirection, entries: BuyerOrderPageEntry[]) => {
+    const encoded = JSON.stringify(entries);
+    if (Buffer.byteLength(encoded, 'utf8') > 700_000) return;
+    await pagePlan(caller, sort).set({ scope: buyerScope(caller), expires: Date.now() + 120_000, entries: encoded });
+  };
+
+  const fetchPlannedPage = async (caller: VerifiedBuyerCaller, sortOrder: OrderSortDirection, after: [number, string], limit: number) => {
+    const snapshot = await pagePlan(caller, sortOrder).get();
+    const data = snapshot.data();
+    if (!data || data.scope !== buyerScope(caller) || data.expires < Date.now()) return null;
+    const entries = JSON.parse(data.entries) as BuyerOrderPageEntry[];
+    const boundary = entries.findIndex(entry => entry.placedMs === after[0] && entry.id === after[1]);
+    if (boundary < 0) return null;
+
+    const cursor = boundary + 1;
+    const page = entries.slice(cursor, cursor + limit);
+    if (page.length === 0) return null;
+
+    const refs = page.map(entry => adminDb.collection(entry.collection).doc(entry.docId));
+    const uniqueRefs = Array.from(new Map(refs.map(ref => [ref.path, ref])).values());
+    const docs = await adminDb.getAll(...uniqueRefs);
+    const records = { placed_orders: [] as any[], procurement_requests: [] as any[], orders: [] as any[] };
+    for (const doc of docs) {
+      if (doc.exists) records[doc.ref.parent.id as keyof typeof records]?.push({ id: doc.id, ...doc.data() });
+    }
+    const params = { caller, sortOrder, limit: 50, placedOrders: records.placed_orders,
+      procurementRequests: records.procurement_requests, storeOrders: records.orders };
+    const project = (arrivals: any[] = []) => {
+      const keys = new Map<string, number>();
+      const projection = projectBuyerMyOrders({ ...params, arrivals, collectPageEntries: rows => {
+        rows.forEach(row => keys.set(row.id, row.placedMs));
+      } });
+      // A parent PO can have more than one page worth of owned sub-orders. Ignore
+      // siblings outside the page, and fall back if an indexed row moved or disappeared.
+      const rows = new Map(projection.orders.map(row => [row.id, row]));
+      if (page.some(entry => !rows.has(entry.id) || keys.get(entry.id) !== entry.placedMs)) return null;
+      return page.map(entry => rows.get(entry.id)!);
+    };
+
+    let orders = project();
+    if (!orders) return null;
+    const arrivalRefs = pageArrivalRefs(orders);
+    if (arrivalRefs.length) orders = project(await fetchPageArrivals(arrivalRefs));
+    if (!orders) return null;
+    const last = page[page.length - 1];
+    const hasMore = cursor + page.length < entries.length;
+    return { orders, totalCount: entries.length, limit, cursor, hasMore, sortOrder,
+      nextAfter: hasMore ? JSON.stringify([last.placedMs, last.id]) : null,
+      nextCursor: hasMore ? cursor + page.length : null };
+  };
+
+  return { verifyFirebaseBuyerToken, lookupStakeholderAndAuthStatus, fetchBuyerScopedRecords, fetchPageArrivals, savePagePlan, fetchPlannedPage };
+}
+
+function pageArrivalRefs(orders: Array<{ id: string; subOrderId?: string; poNumber?: string }>): string[] {
+  return Array.from(new Set(orders.flatMap(row => row.subOrderId && row.poNumber ? [row.id, row.poNumber] : [])));
 }
 
 export async function handleBuyerMyOrdersRequest(
@@ -359,21 +419,53 @@ export async function handleBuyerMyOrdersRequest(
 
   const limit = Math.min(Math.max(Math.floor(Number(req.query.limit) || 25), 1), 50);
   const cursor = Math.max(Math.floor(Number(req.query.cursor) || 0), 0);
-  const boundedFetchLimit = Math.min(cursor + limit + 25, 100);
+  const sortOrder: OrderSortDirection = normalizeSortDirection(req.query.sortOrder ?? req.query.sort);
+  const search = normalizeBuyerOrderSearch(req.query.q);
+  const status = normalizeBuyerOrderStatus(req.query.status);
+  const isFiltered = search !== '' || status !== 'ALL';
+  let after: [number, string] | undefined;
+  if (req.query.after !== undefined) {
+    try {
+      const raw = req.query.after;
+      if (typeof raw !== "string" || raw.length > 4096) throw new Error();
+      const pair = JSON.parse(raw);
+      if (!Array.isArray(pair) || pair.length !== 2 || !Number.isFinite(pair[0]) ||
+          typeof pair[1] !== "string" || !pair[1]) throw new Error();
+      after = [pair[0], pair[1]];
+    } catch {
+      return res.status(400).json({ success: false, code: "INVALID_CURSOR" });
+    }
+  }
 
-  const records = await fetchRecords(caller, boundedFetchLimit);
-  const projection = projectBuyerMyOrders({
-    caller,
-    placedOrders: records.placedOrders,
-    procurementRequests: records.procurementRequests,
-    storeOrders: records.storeOrders,
-    arrivals: records.arrivals,
-    limit,
-    cursor,
-  });
+  try {
+    const useLiveArrivals = defaults && !deps.fetchBuyerScopedRecords;
+    const usePagePlan = useLiveArrivals && !isFiltered;
+    if (usePagePlan && after) {
+      const fastPage = await defaults.fetchPlannedPage(caller, sortOrder, after, limit).catch(() => null);
+      if (fastPage) return res.json({ success: true, ...fastPage });
+    }
 
-  return res.json({
-    success: true,
-    ...projection,
-  });
+    let entries: BuyerOrderPageEntry[] = [];
+    const records = await fetchRecords(caller, 250);
+    const params = { caller, ...records, limit, cursor, after, sortOrder, search, status };
+    let arrivalCandidates: string[] = [];
+    let projection = projectBuyerMyOrders({
+      ...params,
+      collectPageEntries: usePagePlan ? rows => { entries = rows; } : undefined,
+      collectArrivalCandidates: useLiveArrivals && isFiltered
+        ? rows => { arrivalCandidates = pageArrivalRefs(rows); }
+        : undefined,
+    });
+    if (useLiveArrivals) {
+      const refs = isFiltered ? arrivalCandidates : pageArrivalRefs(projection.orders);
+      if (refs.length) {
+        const arrivals = await defaults.fetchPageArrivals(refs);
+        if (arrivals.length) projection = projectBuyerMyOrders({ ...params, arrivals });
+      }
+      if (usePagePlan && projection.hasMore) await defaults.savePagePlan(caller, sortOrder, entries).catch(() => {});
+    }
+    return res.json({ success: true, ...projection });
+  } catch {
+    return res.status(503).json({ success: false, code: "ORDERS_UNAVAILABLE" });
+  }
 }

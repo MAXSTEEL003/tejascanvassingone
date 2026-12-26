@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import { fetchAdmin } from '../lib/auth';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   Bell, 
   Mail, 
@@ -144,27 +145,44 @@ export default function NotificationSettings() {
   const [directGmailLink, setDirectGmailLink] = useState('');
   const [dispatchHistory, setDispatchHistory] = useState<DispatchLog[]>([]);
   const [gatewayStatus, setGatewayStatus] = useState<{ smtp: boolean; metaWhatsapp?: boolean; aisensy?: boolean }>({ smtp: false, metaWhatsapp: false });
-  const [isLoadingHistory, setIsLoadingHistory] = useState(false);
+  const [isLoadingHistory, setIsLoadingHistory] = useState(true);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const historyRequest = useRef(0);
 
   const role = localStorage.getItem('userRole') || 'admin';
   const isMerchant = role === 'merchant';
 
   // Load history from backend
   const fetchHistory = async () => {
+    const request = ++historyRequest.current;
     setIsLoadingHistory(true);
+    setHistoryError(null);
     try {
-      const res = await fetch('/api/dispatch-history');
+      const token = await getValidAuthToken();
+      if (request !== historyRequest.current) return;
+      if (!token) {
+        setDispatchHistory([]);
+        setHistoryError('Sign in again to see notification history.');
+        return;
+      }
+      const res = await fetch('/api/dispatch-history', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (request !== historyRequest.current) return;
       if (res.ok) {
         const data = await res.json();
-        setDispatchHistory(data.logs || data.history || []);
+        if (request !== historyRequest.current) return;
+        const logs = data.logs ?? data.history;
+        if (!Array.isArray(logs)) throw new Error('Dispatch history response is missing its records.');
+        setDispatchHistory(logs);
         if (data.configured) {
           setGatewayStatus(data.configured);
         }
         if (data.metaWhatsappPhoneNumberId) {
           setCustomMetaPhoneId(data.metaWhatsappPhoneNumberId);
         }
-        if (data.metaWhatsappTokenPrefix) {
-          setMetaTokenPrefix(data.metaWhatsappTokenPrefix);
+        if (data.configured?.metaWhatsapp) {
+          setMetaTokenPrefix('Configured');
         }
         if (data.metaWhatsappTemplateName) {
           setCustomMetaTemplateName(data.metaWhatsappTemplateName);
@@ -172,17 +190,29 @@ export default function NotificationSettings() {
         if (data.metaWhatsappWabaId) {
           setCustomMetaWabaId(data.metaWhatsappWabaId);
         }
+      } else if (res.status === 401 || res.status === 403) {
+        setDispatchHistory([]);
+        setHistoryError(res.status === 401 ? 'Sign in again to see notification history.' : 'This account cannot access notification history.');
+      } else {
+        setDispatchHistory([]);
+        setHistoryError('Notification history couldn’t load. Select Refresh to try again.');
       }
       await fetchGmailOAuthStatus();
     } catch (err) {
       console.warn('Could not fetch dispatch history:', err);
+      if (request !== historyRequest.current) return;
+      setDispatchHistory([]);
+      setHistoryError('Notification history couldn’t load. Select Refresh to try again.');
     } finally {
-      setIsLoadingHistory(false);
+      if (request === historyRequest.current) setIsLoadingHistory(false);
     }
   };
 
   useEffect(() => {
-    fetchHistory();
+    // Cancel a superseded mount before starting a network request.
+    let active = true;
+    queueMicrotask(() => { if (active) void fetchHistory(); });
+    return () => { active = false; };
   }, [activeTab]);
 
   // Update direct links when test message or phone changes
@@ -272,7 +302,6 @@ export default function NotificationSettings() {
         text: `Gmail API Result: ${feedbackText} (Status: ${data.status || (res.ok ? 'OK' : 'Unauthorized')}${data.gmailMessageId ? `, Message ID: ${data.gmailMessageId}` : ''})`
       });
       fetchHistory();
-      fetchGmailOAuthStatus();
     } catch (err: any) {
       setTestFeedback({
         type: 'error',
@@ -336,7 +365,7 @@ export default function NotificationSettings() {
           text: data.message || 'Meta WhatsApp Cloud API credentials connected successfully!'
         });
         setGatewayStatus(prev => ({ ...prev, metaWhatsapp: true, aisensy: true }));
-        if (data.tokenPrefix) setMetaTokenPrefix(data.tokenPrefix);
+        setMetaTokenPrefix('Configured');
         fetchHistory();
       } else {
         setMetaVerifyFeedback({
@@ -371,7 +400,7 @@ export default function NotificationSettings() {
 
   const fetchGmailOAuthStatus = async () => {
     try {
-      const res = await fetch('/api/auth/gmail/status');
+      const res = await fetchAdmin('/api/auth/gmail/status');
       if (res.ok) {
         const data = await res.json();
         setGmailOAuthStatus(data);
@@ -406,7 +435,6 @@ export default function NotificationSettings() {
           type: 'success',
           text: data.message || 'Official Gmail API OAuth 2.0 credentials updated successfully!'
         });
-        await fetchGmailOAuthStatus();
         fetchHistory();
       } else {
         setGmailOAuthFeedback({
@@ -1238,13 +1266,13 @@ export default function NotificationSettings() {
 
               {/* Meta WhatsApp Cloud API Configuration Card (Primary) */}
               <div className="p-4 sm:p-5 rounded-2xl bg-surface-container border border-emerald-500/30 space-y-4 shadow-sm">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-col sm:flex-row gap-3 sm:items-center justify-between">
                   <div className="flex items-center gap-2.5">
                     <div className="p-2 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 rounded-xl">
                       <Key className="w-4 h-4" />
                     </div>
                     <div>
-                      <h4 className="text-xs font-black uppercase tracking-wider text-on-surface flex items-center gap-2">
+                      <h4 className="text-xs font-black uppercase tracking-wider text-on-surface flex flex-wrap items-center gap-2">
                         Meta WhatsApp Cloud API Credentials & Setup
                         <span className={cn(
                           "px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest",
@@ -1453,13 +1481,23 @@ export default function NotificationSettings() {
                       Required Scopes: <code className="font-mono text-[10px] bg-black/5 dark:bg-white/5 px-1 py-0.5 rounded">https://www.googleapis.com/auth/gmail.send</code>, <code className="font-mono text-[10px] bg-black/5 dark:bg-white/5 px-1 py-0.5 rounded">https://www.googleapis.com/auth/gmail.readonly</code>
                     </p>
                   </div>
-                  <a
-                    href="/api/auth/gmail/authorize"
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const response = await fetchAdmin('/api/auth/gmail/authorize');
+                        const data = await response.json();
+                        if (!response.ok || !data.url) throw new Error('Authorization unavailable');
+                        window.location.assign(data.url);
+                      } catch {
+                        window.alert('Could not start Gmail authorization. Check administrator sign-in and OAuth configuration.');
+                      }
+                    }}
                     className="px-4 py-2.5 bg-primary hover:bg-primary/90 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2 shadow-sm shadow-primary/20 no-underline self-start sm:self-auto cursor-pointer"
                   >
                     <ExternalLink className="w-3.5 h-3.5" />
                     {gmailOAuthStatus.authorized ? 'Re-authorize with Google' : 'Authorize with Google (nani@tejasc.in)'}
-                  </a>
+                  </button>
                 </div>
                 {gmailOAuthStatus.authorized && (
                   <div className="text-[11px] text-emerald-700 dark:text-emerald-300 font-bold flex items-center gap-1.5 pt-1 border-t border-outline-variant/20">
@@ -1655,10 +1693,13 @@ export default function NotificationSettings() {
                 </button>
               </div>
 
-              {dispatchHistory.length === 0 ? (
+              {isLoadingHistory ? (
+                <p role="status" className="py-8 text-center text-sm text-secondary">Loading notification history…</p>
+              ) : historyError ? (
+                <p role="alert" className="py-8 text-center text-sm font-semibold text-on-surface">{historyError}</p>
+              ) : dispatchHistory.length === 0 ? (
                 <div className="py-12 text-center text-secondary space-y-2">
-                  <p className="text-xs font-bold">No dispatches recorded yet in current session.</p>
-                  <p className="text-[11px]">Use the test tools above or place an order to trigger automated dispatches.</p>
+                  <p className="text-sm font-semibold">No dispatch records were returned.</p>
                 </div>
               ) : (
                 <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">

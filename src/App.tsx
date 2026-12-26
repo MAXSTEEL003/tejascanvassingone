@@ -14,6 +14,7 @@ const StoreManagement = lazy(() => import('./views/StoreManagement'));
 const OrdersDashboard = lazy(() => import('./views/OrdersDashboard'));
 const ProductInventory = lazy(() => import('./views/ProductInventory'));
 const PlacedOrders = lazy(() => import('./views/PlacedOrders'));
+const OfflineOrdersView = lazy(() => import('./views/OfflineOrdersView'));
 const OrderDetails = lazy(() => import('./views/OrderDetails'));
 const UsersManagement = lazy(() => import('./views/UsersManagement'));
 const AnalyticsDashboard = lazy(() => import('./views/AnalyticsDashboard'));
@@ -33,29 +34,6 @@ const EmployeePortalView = lazy(() => import('./views/EmployeePortalView'));
 const AcknowledgeReceiptView = lazy(() => import('./views/AcknowledgeReceiptView'));
 const MillerPortalView = lazy(() => import('./views/MillerPortalView'));
 const MillerUpdatesView = lazy(() => import('./views/MillerUpdatesView'));
-
-
-
-function getStorageItem(key: string): string | null {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      return localStorage.getItem(key);
-    }
-  } catch (e) {
-    console.warn(`Unable to read localStorage key "${key}":`, e);
-  }
-  return null;
-}
-
-function setStorageItem(key: string, value: string): void {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      localStorage.setItem(key, value);
-    }
-  } catch (e) {
-    console.warn(`Unable to write localStorage key "${key}":`, e);
-  }
-}
 
 
 
@@ -96,10 +74,11 @@ function AdminPortalRoute() {
 }
 
 export default function App() {
-  // Auto-migrate legacy placeholder email in localStorage to official nani@tejasc.in
+  // Auto-migrate legacy placeholder email in localStorage once per session to official nani@tejasc.in
   useEffect(() => {
     try {
-      if (typeof window !== 'undefined') {
+      if (typeof window !== 'undefined' && !sessionStorage.getItem('tejas_legacy_email_checked_v1')) {
+        sessionStorage.setItem('tejas_legacy_email_checked_v1', '1');
         const uEmail = localStorage.getItem('userEmail');
         if (uEmail && uEmail.includes('riceaggregator.com')) {
           localStorage.setItem('userEmail', 'nani@tejasc.in');
@@ -144,35 +123,6 @@ export default function App() {
     } catch (e) {}
   }, []);
 
-  // Sync deleted arrival sheets tombstones from Firestore only for authenticated Admin/Staff sessions
-  useEffect(() => {
-    let active = true;
-    try {
-      const verifiedRole = getVerifiedUserRole();
-      if (typeof window !== 'undefined' && (verifiedRole === 'admin' || verifiedRole === 'employee')) {
-        import('./lib/firebase').then(async ({ auth, db }) => {
-          if (typeof auth.authStateReady === 'function') {
-            await Promise.race([
-              auth.authStateReady(),
-              new Promise((resolve) => setTimeout(resolve, 1500))
-            ]).catch(() => {});
-          }
-          if (!active || !auth.currentUser) return;
-          const { doc, getDoc } = await import('firebase/firestore');
-          const snap = await getDoc(doc(db, 'app_metadata', 'deleted_arrival_sheets'));
-          if (snap && snap.exists()) {
-            const ids = snap.data()?.ids;
-            if (Array.isArray(ids) && ids.length > 0) {
-              const { addDeletedSheetIds } = await import('./lib/utils');
-              addDeletedSheetIds(ids);
-            }
-          }
-        }).catch(() => {});
-      }
-    } catch (e) {}
-    return () => { active = false; };
-  }, []);
-
   // Support custom admin subdomain (admin.tejascanvassing.com)
   useEffect(() => {
     try {
@@ -182,16 +132,6 @@ export default function App() {
         }
       }
     } catch {}
-  }, []);
-
-  useEffect(() => {
-    const saved = getStorageItem('theme');
-    if (saved === 'dark') {
-      document.documentElement.classList.add('dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-      setStorageItem('theme', 'light');
-    }
   }, []);
 
   return (
@@ -223,6 +163,7 @@ export default function App() {
             <Route element={<AdminRoute />}>
               <Route element={<MainLayout />}>
                 <Route path="/placed-orders" element={<PlacedOrders />} />
+                <Route path="/offline-orders" element={<OfflineOrdersView />} />
                 <Route path="/order/:id" element={<OrderDetails />} />
                 <Route path="/users" element={<UsersManagement />} />
                 <Route path="/analytics" element={<AnalyticsDashboard />} />

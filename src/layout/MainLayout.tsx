@@ -1,56 +1,27 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, lazy, Suspense } from 'react';
 import { Outlet, useLocation, useNavigate, Navigate } from 'react-router-dom';
-import { signOut } from 'firebase/auth';
 import Sidebar from './Sidebar';
 import Navbar from './Navbar';
-import { CartProvider, useCart } from '../context/CartContext';
+import { useCart } from '../context/CartContext';
 import { motion, AnimatePresence } from 'motion/react';
-import CommandPalette from '../components/CommandPalette';
-import GlobalCartDrawer from '../components/GlobalCartDrawer';
-import { auth, setCollectionDoc, getCollectionDocs, getSingleDoc } from '../lib/firebase';
 import { getVerifiedUserRole, performSecureLogout } from '../lib/auth';
 import { cn } from '../lib/utils';
 import { Store, Package, LogOut, Percent, User, Building, Phone, X, Check, Sun, Moon, Search, Plus, Trash2, Warehouse, MapPin, ShoppingBasket, ShoppingBag, Building2, ShieldCheck, Edit3, Lock, Unlock, Settings, CheckCircle2, Copy, Calendar, Clock, Download, ClipboardList, Truck, Menu, Bell, LayoutGrid, Home, Calculator, TrendingUp } from 'lucide-react';
 import { getDeliveryLocations, saveDeliveryLocations, addDeliveryLocation, removeDeliveryLocation, DeliveryLocation, getSelectedDeliveryLocationId, setSelectedDeliveryLocationId } from '../utils/deliveryLocations';
-import PwaInstallModal from '../components/PwaInstallModal';
-import MerchantNotificationsModal from '../components/MerchantNotificationsModal';
+import { perfMark } from '../utils/perfMonitor';
 import { getBroadcastNotifications, getReadNotificationIds } from '../utils/storeNotifications';
 import PageFallback from '../components/PageFallback';
+import { useTheme } from '../hooks/useTheme';
+
+const CommandPalette = lazy(() => import('../components/CommandPalette'));
+const PwaInstallModal = lazy(() => import('../components/PwaInstallModal'));
+const MerchantNotificationsModal = lazy(() => import('../components/MerchantNotificationsModal'));
 
 function MerchantHeader({ onSearchClick }: { onSearchClick?: () => void }) {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const [isDark, setIsDark] = useState(() => {
-    const saved = localStorage.getItem('theme');
-    return saved ? saved === 'dark' : true;
-  });
-
-  useEffect(() => {
-    if (isDark) {
-      document.documentElement.classList.add('dark');
-      localStorage.setItem('theme', 'dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-      localStorage.setItem('theme', 'light');
-    }
-  }, [isDark]);
-
-  useEffect(() => {
-    const handleThemeSync = () => {
-      const saved = localStorage.getItem('theme');
-      setIsDark(saved ? saved === 'dark' : true);
-    };
-    window.addEventListener('theme-changed', handleThemeSync);
-    return () => window.removeEventListener('theme-changed', handleThemeSync);
-  }, []);
-
-  const toggleTheme = () => {
-    const nextDark = !isDark;
-    setIsDark(nextDark);
-    localStorage.setItem('theme', nextDark ? 'dark' : 'light');
-    window.dispatchEvent(new Event('theme-changed'));
-  };
+  const { isDark, toggleTheme } = useTheme();
 
   // Notifications State
   const [isNotifModalOpen, setIsNotifModalOpen] = useState(false);
@@ -385,7 +356,8 @@ function MerchantHeader({ onSearchClick }: { onSearchClick?: () => void }) {
               onClick={toggleTheme}
               className="w-8 h-8 rounded-xl bg-neutral-100 hover:bg-neutral-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 text-neutral-700 dark:text-slate-200 border border-neutral-200 dark:border-neutral-700 transition-all active:scale-95 cursor-pointer flex items-center justify-center"
               title={isDark ? "Switch to Light Mode" : "Switch to Dark Mode"}
-              aria-label="Toggle Theme"
+              aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+              aria-pressed={isDark}
             >
               {isDark ? (
                 <Sun className="w-4 h-4 text-amber-400" />
@@ -397,12 +369,16 @@ function MerchantHeader({ onSearchClick }: { onSearchClick?: () => void }) {
         </div>
       </header>
 
-      {/* Merchant Notifications Modal */}
-      <MerchantNotificationsModal
-        isOpen={isNotifModalOpen}
-        onClose={() => setIsNotifModalOpen(false)}
-        onUnreadCountChange={setUnreadNotifCount}
-      />
+      {/* Merchant Notifications Modal (lazy-loaded on open) */}
+      {isNotifModalOpen && (
+        <Suspense fallback={null}>
+          <MerchantNotificationsModal
+            isOpen={isNotifModalOpen}
+            onClose={() => setIsNotifModalOpen(false)}
+            onUnreadCountChange={setUnreadNotifCount}
+          />
+        </Suspense>
+      )}
 
     </>
   );
@@ -414,117 +390,43 @@ function MerchantBottomBar() {
   const { items } = useCart();
   const totalCount = items.reduce((sum, item) => sum + item.qty, 0);
 
-  const isTabActive = (tab: string) => {
-    if (tab === 'home') {
-      return location.pathname === '/store' || location.pathname === '/shop' || location.pathname === '/';
-    }
-    if (tab === 'brokerage') {
-      return location.pathname === '/brokerage';
-    }
-    if (tab === 'cart') {
-      return location.pathname === '/bag' || location.pathname === '/cart';
-    }
-    if (tab === 'orders') {
-      return location.pathname === '/my-orders' || location.pathname === '/placed-orders' || location.pathname === '/orders';
-    }
-    if (tab === 'profile') {
-      return location.pathname === '/profile';
-    }
-    return false;
-  };
+  const tabs = [
+    { id: 'home', label: 'Home', icon: Home, paths: ['/store', '/shop', '/'] },
+    { id: 'brokerage', label: 'Brokerage', icon: Calculator, paths: ['/brokerage'] },
+    { id: 'cart', label: 'Cart', icon: ShoppingBag, paths: ['/bag', '/cart'] },
+    { id: 'orders', label: 'Orders', icon: Package, paths: ['/my-orders', '/placed-orders', '/orders'] },
+    { id: 'profile', label: 'Profile', icon: User, paths: ['/profile'] },
+  ];
 
   return (
-    <div className="fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-[#0A0A0A]/95 backdrop-blur-xl border-t border-[#E5E7EB] dark:border-[#262626] pb-[env(safe-area-inset-bottom,0px)] md:hidden shadow-[0_-4px_20px_rgba(0,0,0,0.04)]">
-      <nav 
-        id="floating-bottom-nav"
-        className="w-full max-w-md mx-auto px-2 py-1.5 flex items-center justify-around font-sans"
-      >
-        {/* Home */}
-        <button
-          id="floating-nav-home"
-          type="button"
-          onClick={() => navigate('/store')}
-          className={cn(
-            "flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-colors cursor-pointer border-0 outline-none select-none",
-            isTabActive('home')
-              ? "text-[#C22424] font-bold" 
-              : "text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white font-medium"
-          )}
-        >
-          <Home className={cn("w-5 h-5", isTabActive('home') && "stroke-[2.5]")} />
-          <span className="text-[10px] tracking-tight leading-none">Home</span>
-        </button>
-
-        {/* Brokerage */}
-        <button
-          id="floating-nav-brokerage"
-          type="button"
-          onClick={() => navigate('/brokerage')}
-          className={cn(
-            "flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-colors cursor-pointer border-0 outline-none select-none",
-            isTabActive('brokerage')
-              ? "text-[#C22424] font-bold" 
-              : "text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white font-medium"
-          )}
-        >
-          <Calculator className={cn("w-5 h-5", isTabActive('brokerage') && "stroke-[2.5]")} />
-          <span className="text-[10px] tracking-tight leading-none">Brokerage</span>
-        </button>
-
-        {/* Cart */}
-        <button
-          id="floating-nav-cart"
-          type="button"
-          onClick={() => navigate('/bag')}
-          className={cn(
-            "flex flex-col items-center gap-1 py-1 px-3 relative transition-colors cursor-pointer border-0 outline-none select-none",
-            isTabActive('cart')
-              ? "text-[#C22424] font-bold" 
-              : "text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white font-medium"
-          )}
-        >
-          <div className="relative">
-            <ShoppingBag className={cn("w-5 h-5", isTabActive('cart') && "stroke-[2.5]")} />
-            {totalCount > 0 && (
-              <span className="absolute -top-1.5 -right-2.5 bg-[#C22424] text-white text-[9px] font-black min-w-4 h-4 px-1 rounded-full flex items-center justify-center shadow-xs">
-                {totalCount}
+    <div className="fixed bottom-0 inset-x-0 z-40 border-t border-neutral-200 bg-white/95 pb-[env(safe-area-inset-bottom,0px)] backdrop-blur-xl md:hidden dark:border-neutral-800 dark:bg-[#0A0A0A]/95">
+      <nav id="floating-bottom-nav" aria-label="Merchant navigation" className="mx-auto grid w-full max-w-md grid-cols-5 px-1 py-1 font-sans">
+        {tabs.map(({ id, label, icon: Icon, paths }) => {
+          const active = paths.includes(location.pathname);
+          return (
+            <button
+              key={id}
+              id={`floating-nav-${id}`}
+              type="button"
+              aria-current={active ? 'page' : undefined}
+              onClick={() => navigate(paths[0])}
+              className={cn(
+                'flex min-h-11 min-w-0 flex-col items-center justify-center gap-1 rounded-lg py-1 text-xs leading-none transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-red-600 dark:focus-visible:outline-red-400',
+                active ? 'font-bold text-[#C22424] dark:text-red-400' : 'font-medium text-neutral-600 hover:text-neutral-900 dark:text-neutral-300 dark:hover:text-white'
+              )}
+            >
+              <span className="relative">
+                <Icon aria-hidden="true" className={cn('size-5', active && 'stroke-[2.5]')} />
+                {id === 'cart' && totalCount > 0 && (
+                  <span className="absolute -right-2.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#C22424] px-1 text-[9px] font-black text-white">
+                    {totalCount}
+                  </span>
+                )}
               </span>
-            )}
-          </div>
-          <span className="text-[10px] tracking-tight leading-none">Cart</span>
-        </button>
-
-        {/* Orders */}
-        <button
-          id="floating-nav-orders"
-          type="button"
-          onClick={() => navigate('/my-orders')}
-          className={cn(
-            "flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-colors cursor-pointer border-0 outline-none select-none",
-            isTabActive('orders')
-              ? "text-[#C22424] font-bold" 
-              : "text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white font-medium"
-          )}
-        >
-          <Package className={cn("w-5 h-5", isTabActive('orders') && "stroke-[2.5]")} />
-          <span className="text-[10px] tracking-tight leading-none">Orders</span>
-        </button>
-
-        {/* Profile */}
-        <button
-          id="floating-nav-profile"
-          type="button"
-          onClick={() => navigate('/profile')}
-          className={cn(
-            "flex flex-col items-center gap-1 py-1 px-3 rounded-xl transition-colors cursor-pointer border-0 outline-none select-none",
-            isTabActive('profile')
-              ? "text-[#C22424] font-bold" 
-              : "text-[#9CA3AF] hover:text-[#111827] dark:hover:text-white font-medium"
-          )}
-        >
-          <User className={cn("w-5 h-5", isTabActive('profile') && "stroke-[2.5]")} />
-          <span className="text-[10px] tracking-tight leading-none">Profile</span>
-        </button>
+              {label}
+            </button>
+          );
+        })}
       </nav>
     </div>
   );
@@ -535,22 +437,7 @@ function EmployeeHeader() {
   const location = useLocation();
   const userName = localStorage.getItem('userName') || 'Logistics Operations Staff';
 
-  const [isDark, setIsDark] = useState(() => {
-    const saved = localStorage.getItem('theme');
-    return saved ? saved === 'dark' : true;
-  });
-
-  const toggleTheme = () => {
-    const nextDark = !isDark;
-    setIsDark(nextDark);
-    if (nextDark) {
-      document.documentElement.classList.add('dark');
-      localStorage.setItem('theme', 'dark');
-    } else {
-      document.documentElement.classList.remove('dark');
-      localStorage.setItem('theme', 'light');
-    }
-  };
+  const { isDark, toggleTheme } = useTheme();
 
   const handleLogout = async () => {
     try {
@@ -636,7 +523,9 @@ function EmployeeHeader() {
             type="button"
             onClick={toggleTheme}
             className="w-8 h-8 rounded-xl bg-white dark:bg-neutral-800 text-neutral-700 dark:text-slate-200 border border-neutral-200 dark:border-neutral-700 flex items-center justify-center transition-all cursor-pointer active:scale-95"
-            title="Toggle Theme"
+            title={isDark ? "Switch to Light Mode" : "Switch to Dark Mode"}
+            aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"}
+            aria-pressed={isDark}
           >
             {isDark ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-neutral-700" />}
           </button>
@@ -779,23 +668,17 @@ function MainLayoutContent({ onSearchClick }: { onSearchClick: () => void }) {
         <div className="w-full max-w-4xl min-h-dvh bg-[#FAFBFA] dark:bg-[#0A0A0A] relative flex flex-col">
           <EmployeeHeader />
           <main className="flex-1 w-full relative pb-20 p-3 sm:p-4">
-            <AnimatePresence mode="wait" initial={false}>
-              <motion.div
-                key={location.pathname}
-                initial={{ opacity: 0, scale: 0.99, y: 4 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 1.01, y: -4 }}
-                transition={{ 
-                  duration: 0.28, 
-                  ease: [0.22, 1, 0.36, 1] 
-                }}
-                className="w-full h-full"
-              >
-                <React.Suspense fallback={<PageFallback />}>
-                  <Outlet />
-                </React.Suspense>
-              </motion.div>
-            </AnimatePresence>
+            <motion.div
+              key={location.pathname}
+              initial={{ opacity: 0, y: 3 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              className="w-full h-full"
+            >
+              <React.Suspense fallback={<PageFallback fullScreen={false} label="Loading page..." />}>
+                <Outlet />
+              </React.Suspense>
+            </motion.div>
           </main>
           <EmployeeBottomBar />
         </div>
@@ -815,23 +698,17 @@ function MainLayoutContent({ onSearchClick }: { onSearchClick: () => void }) {
         <div className="w-full max-w-4xl min-h-dvh bg-[#FAFBFA] dark:bg-[#0A0A0A] relative flex flex-col">
           <MerchantHeader onSearchClick={onSearchClick} />
           <main className="flex-1 w-full relative pb-20">
-            <AnimatePresence mode="wait" initial={false}>
-              <motion.div
-                key={location.pathname}
-                initial={{ opacity: 0, scale: 0.99, y: 4 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 1.01, y: -4 }}
-                transition={{ 
-                  duration: 0.28, 
-                  ease: [0.22, 1, 0.36, 1] 
-                }}
-                className="w-full h-full"
-              >
-                <React.Suspense fallback={<PageFallback />}>
-                  <Outlet />
-                </React.Suspense>
-              </motion.div>
-            </AnimatePresence>
+            <motion.div
+              key={location.pathname}
+              initial={{ opacity: 0, y: 3 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+              className="w-full h-full"
+            >
+              <React.Suspense fallback={<PageFallback fullScreen={false} label="Loading page..." />}>
+                <Outlet />
+              </React.Suspense>
+            </motion.div>
           </main>
           <MerchantBottomBar />
         </div>
@@ -884,43 +761,58 @@ function MainLayoutContent({ onSearchClick }: { onSearchClick: () => void }) {
           : "min-h-[calc(100vh-64px)]",
         isSidebarCollapsed ? "ml-0 md:ml-20" : "ml-0 md:ml-64"
       )}>
-        <AnimatePresence mode="wait" initial={false}>
-          <motion.div
-            key={location.pathname}
-            initial={{ opacity: 0, scale: 0.99, y: 4 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 1.01, y: -4 }}
-            transition={{ 
-              duration: 0.35, 
-              ease: [0.22, 1, 0.36, 1] 
-            }}
-            className={cn("w-full", location.pathname === '/arrival-entry' ? "h-full flex-1 flex flex-col min-h-0 overflow-hidden" : "h-full")}
-          >
-            <React.Suspense fallback={<PageFallback />}>
-              <Outlet />
-            </React.Suspense>
-          </motion.div>
-        </AnimatePresence>
+        <motion.div
+          key={location.pathname}
+          initial={{ opacity: 0, y: 3 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+          className={cn("w-full", location.pathname === '/arrival-entry' ? "h-full flex-1 flex flex-col min-h-0 overflow-hidden" : "h-full")}
+        >
+          <React.Suspense fallback={<PageFallback fullScreen={false} label="Loading page..." />}>
+            <Outlet />
+          </React.Suspense>
+        </motion.div>
       </main>
     </div>
   );
 }
 
 export default function MainLayout() {
+  useEffect(() => {
+    perfMark('shell:mounted');
+  }, []);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isPwaModalOpen, setIsPwaModalOpen] = useState(false);
 
   useEffect(() => {
     const handleOpenPwa = () => setIsPwaModalOpen(true);
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'k' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        setIsCommandPaletteOpen((prev) => !prev);
+      }
+    };
     window.addEventListener('open-pwa-install-modal', handleOpenPwa);
-    return () => window.removeEventListener('open-pwa-install-modal', handleOpenPwa);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('open-pwa-install-modal', handleOpenPwa);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
   }, []);
 
   return (
     <>
       <MainLayoutContent onSearchClick={() => setIsCommandPaletteOpen(true)} />
-      <CommandPalette isOpen={isCommandPaletteOpen} setIsOpen={setIsCommandPaletteOpen} />
-      <PwaInstallModal isOpen={isPwaModalOpen} onClose={() => setIsPwaModalOpen(false)} />
+      {isCommandPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette isOpen={isCommandPaletteOpen} setIsOpen={setIsCommandPaletteOpen} />
+        </Suspense>
+      )}
+      {isPwaModalOpen && (
+        <Suspense fallback={null}>
+          <PwaInstallModal isOpen={isPwaModalOpen} onClose={() => setIsPwaModalOpen(false)} />
+        </Suspense>
+      )}
     </>
   );
 }

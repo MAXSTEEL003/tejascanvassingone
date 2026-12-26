@@ -2,7 +2,6 @@ import GrainField from "../components/GrainField"
 import SplitText from "../components/SplitText"
 import Button from "../components/Button"
 import Parallax from "../components/Parallax"
-import { CountUp } from "../components/Reveal"
 
 const d = (ms: number) => ({ ["--d" as string]: `${ms}ms` })
 
@@ -53,8 +52,7 @@ export default function Hero() {
 
           {/* Mobile At a Glance Ribbon: Sculpted Glass Capsule */}
           <div
-            className="reveal in mt-6 sm:mt-8 relative overflow-hidden rounded-2xl border border-gold/25 bg-gradient-to-b from-vault/80 via-coal/90 to-ink/95 p-3.5 xs:p-4 backdrop-blur-xl shadow-[0_12px_36px_rgba(0,0,0,0.45)] lg:hidden"
-            style={d(2400)}
+            className="mt-6 sm:mt-8 relative overflow-hidden rounded-2xl border border-gold/25 bg-gradient-to-b from-vault/80 via-coal/90 to-ink/95 p-3.5 xs:p-4 backdrop-blur-xl shadow-[0_12px_36px_rgba(0,0,0,0.45)] lg:hidden"
           >
             {/* Top specular hairline accent */}
             <div className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-gold/40 to-transparent" />
@@ -66,16 +64,12 @@ export default function Hero() {
                 ["10", "", "Varieties"],
               ].map(([n, u, l]) => (
                 <div key={l} className="flex flex-col items-center justify-center px-1 text-center">
-                  <dd className="font-display text-2xl xs:text-3xl italic text-gold font-normal tracking-tight leading-none drop-shadow-[0_2px_12px_rgba(217,164,65,0.2)]">
-                    <CountUp
-                      to={parseFloat(n)}
-                      decimals={n.includes(".") ? 1 : 0}
-                      suffix={u}
-                    />
-                  </dd>
-                  <dt className="font-mono text-[9px] xs:text-[10px] uppercase tracking-[0.16em] text-sand/80 mt-1.5 whitespace-nowrap">
+                  <dt className="order-last font-mono text-[9px] xs:text-[10px] uppercase tracking-[0.16em] text-sand/80 mt-1.5 whitespace-nowrap">
                     {l}
                   </dt>
+                  <dd className="font-display tabular-nums text-2xl xs:text-3xl italic text-gold font-normal tracking-tight leading-none drop-shadow-[0_2px_12px_rgba(217,164,65,0.2)]">
+                    {n}{u}
+                  </dd>
                 </div>
               ))}
             </dl>
@@ -83,8 +77,7 @@ export default function Hero() {
         </div>
         <aside
           aria-label="At a glance"
-          className="reveal in col-span-12 mt-16 hidden lg:col-span-3 lg:mt-0 lg:block"
-          style={d(2400)}
+          className="col-span-12 mt-16 hidden lg:col-span-3 lg:mt-0 lg:block"
         >
           <dl className="border-t border-gold/30">
             {[
@@ -97,12 +90,8 @@ export default function Hero() {
                 className="flex items-baseline justify-between border-b border-gold/15 py-5"
               >
                 <dt className="eyebrow text-sand">{l}</dt>
-                <dd className="font-display text-5xl italic">
-                  <CountUp
-                    to={parseFloat(n)}
-                    decimals={n.includes(".") ? 1 : 0}
-                    suffix={u}
-                  />
+                <dd className="font-display tabular-nums text-5xl italic">
+                  {n}{u}
                 </dd>
               </div>
             ))}

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import express from "express";
 import { createSignedToken, verifySignedToken } from "../api/index.js";
-import { handleBuyerMyOrdersRequest, type BuyerMyOrdersDeps } from "../src/server/buyerMyOrdersHandler.js";
+import { readBuyerMatches, handleBuyerMyOrdersRequest, type BuyerMyOrdersDeps } from "../src/server/buyerMyOrdersHandler.js";
 import { projectBuyerMyOrders } from "../src/utils/buyerMyOrdersCore.js";
 
 process.env.NODE_ENV = "test";
@@ -274,6 +274,89 @@ async function run() {
       assert.strictEqual(directProj.orders.length, 0);
     });
 
+    await test("Parent placement wins over sub-order creation, edits and arrivals", () => {
+      const result = projectBuyerMyOrders({
+        caller: { uid: "BUY-A" },
+        placedOrders: [
+          { id: "old", buyerId: "BUY-A", date: "31-Dec-2025", updatedAt: "2028-01-01T00:00:00Z" },
+          { id: "direct", buyerId: "BUY-A", placedAt: "2026-01-01T00:00:00Z" },
+          { id: "batch", officialPlacedAt: { seconds: Date.parse("2026-02-01T00:00:00Z") / 1000 },
+            createdAt: "2025-01-01T00:00:00Z", originalOrders: [
+              { id: "mine", buyerId: "BUY-A", createdAt: "2024-01-01T00:00:00Z" },
+              { id: "other", buyerId: "BUY-B" },
+            ] },
+        ],
+        arrivals: [{ purchaseOrderNo: "batch", dateOfArrival: "2027-01-01" }],
+        procurementRequests: [{ id: "mine", buyerId: "BUY-A" }],
+      });
+      assert.deepEqual(result.orders.map(row => row.id), ["mine", "direct", "old"]);
+      assert.equal(result.orders[0].status, "Arrived");
+    });
+
+    await test("Resume across ties and a new insert without losing any of 1,025 orders", () => {
+      const placedOrders = Array.from({ length: 1025 }, (_, i) => ({
+        id: String(i).padStart(4, "0"), buyerId: "BUY-A", placedAt: "2026-01-01T00:00:00Z",
+      }));
+      const expected = placedOrders.map(row => row.id).reverse();
+      const seen: string[] = [];
+      let after: [number, string] | undefined;
+      for (let page = 0; page < 22; page++) {
+        const result = projectBuyerMyOrders({
+          caller: { uid: "BUY-A" }, placedOrders, procurementRequests: [], limit: 50, after,
+        });
+        seen.push(...result.orders.map(row => row.id));
+        if (!result.nextAfter) break;
+        after = JSON.parse(result.nextAfter);
+        if (!page) placedOrders.push({ id: "new", buyerId: "BUY-A", placedAt: "2027-01-01T00:00:00Z" });
+        placedOrders.reverse();
+      }
+      assert.deepEqual(seen, expected);
+    });
+
+    await test("API rejects malformed page boundaries", async () => {
+      const res = await fetch(`${baseUrl}/api/buyer/my-orders?after=bad`, {
+        headers: { Authorization: `Bearer ${tokenBuyerA}` },
+      });
+      assert.equal(res.status, 400);
+    });
+
+    await test("Buyer search and status apply before pagination, including arrival-only delivery status", () => {
+      const records = {
+        caller: { uid: "BUY-A" },
+        procurementRequests: [],
+        placedOrders: [
+          ...Array.from({ length: 52 }, (_, i) => ({
+            id: `pending-${i}`, buyerId: "BUY-A", product: "Test Basmati",
+            status: "Pending Approval", progress: 15, placedAt: "2026-06-01T00:00:00Z",
+          })),
+          {
+            id: "older-batch", placedAt: "2026-01-01T00:00:00Z",
+            originalOrders: [
+              { id: "mine", buyerId: "BUY-A", product: "Test Basmati" },
+              { id: "sibling", buyerId: "BUY-B", product: "Test Basmati", status: "Delivered" },
+            ],
+          },
+          {
+            id: "oldest", buyerId: "BUY-A", product: "Test Basmati",
+            status: "Delivered", placedAt: "2025-01-01T00:00:00Z",
+          },
+        ],
+        arrivals: [{ purchaseOrderNo: "mine", dateOfArrival: "2026-02-01", billNo: "TEST-BILL" }],
+      };
+
+      assert.equal(projectBuyerMyOrders({ ...records, limit: 50 }).orders.some(row => row.id === "mine"), false);
+      const filters = { search: "test basmati", status: "DELIVERED", limit: 1 } as const;
+      const first = projectBuyerMyOrders({ ...records, ...filters });
+      assert.equal(first.totalCount, 2);
+      assert.deepEqual(first.orders.map(row => row.id), ["mine"]);
+      assert.ok(first.nextAfter);
+      const second = projectBuyerMyOrders({ ...records, ...filters, after: JSON.parse(first.nextAfter) });
+      assert.deepEqual(second.orders.map(row => row.id), ["oldest"]);
+      assert.equal(second.nextAfter, null);
+      const byBill = projectBuyerMyOrders({ ...records, search: "test-bill" });
+      assert.deepEqual(byBill.orders.map(row => row.id), ["mine"]);
+    });
+
     await test("5. Bounded pagination limits page size to max 50 and iterates cursor deterministically", () => {
       const manyProcs = Array.from({ length: 65 }, (_, i) => ({
         id: `PR-${i + 1}`,
@@ -374,13 +457,9 @@ async function run() {
             verifyHmacToken: (token) => verifySignedToken(token),
             lookupStakeholderAndAuthStatus: async ({ uid }) => ({ disabled: false, roleMismatch: false, stakeholderId: uid }),
             fetchBuyerScopedRecords: async (caller, fetchLimit) => {
-              const snap = await adminDb
-                .collection("placed_orders")
-                .where("buyerIds", "array-contains", caller.uid)
-                .limit(fetchLimit)
-                .get();
+              const query = adminDb.collection("placed_orders").where("buyerIds", "array-contains", caller.uid);
               return {
-                placedOrders: snap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) })),
+                placedOrders: await readBuyerMatches(query, fetchLimit),
                 procurementRequests: [],
                 storeOrders: [],
                 arrivals: [],
@@ -388,6 +467,10 @@ async function run() {
             },
           };
           emuServerApp.get("/api/buyer/my-orders", (req, res) => handleBuyerMyOrdersRequest(req, res, emuDeps));
+          emuServerApp.get("/api/buyer/planned-orders", (req, res) => handleBuyerMyOrdersRequest(req, res, {
+            verifyHmacToken: emuDeps.verifyHmacToken,
+            lookupStakeholderAndAuthStatus: emuDeps.lookupStakeholderAndAuthStatus,
+          }));
           const emuSrv = await new Promise<import("http").Server>((r) => {
             const s = emuServerApp.listen(0, "127.0.0.1", () => r(s));
           });
@@ -410,6 +493,45 @@ async function run() {
             assert.strictEqual(jsonB.orders.length, 1);
             assert.strictEqual(jsonB.orders[0].id, "SUB-EB");
             assert.ok(!resBText.includes("SUB-EA") && !resBText.includes("9900000001") && !resBText.includes("9500"));
+
+            // The newest PO sorts last by Firestore document ID, beyond the first batch.
+            const batch = adminDb.batch();
+            for (let i = 0; i <= 250; i++) {
+              batch.set(adminDb.collection("placed_orders").doc("Z-" + String(i).padStart(3, "0")), {
+                buyerIds: ["uid-emu-a"], buyerId: "uid-emu-a", placedAt: 1700000000000 + i,
+              });
+            }
+            await batch.commit();
+            const page = await fetch(`${emuUrl}/api/buyer/my-orders?limit=1`, {
+              headers: { Authorization: `Bearer ${tokA}` },
+            }).then(res => res.json());
+            assert.equal(page.totalCount, 252);
+            assert.equal(page.orders[0].id, "Z-250");
+
+            const getPlanned = (after?: string) => fetch(
+              `${emuUrl}/api/buyer/planned-orders?limit=1${after ? `&after=${encodeURIComponent(after)}` : ""}`,
+              { headers: { Authorization: `Bearer ${tokA}` } },
+            ).then(res => res.json());
+            const first = await getPlanned();
+            assert.equal(first.orders[0].id, "Z-250");
+            assert.equal(first.totalCount, 252);
+            await assertFails(getDoc(doc(buyerADb, "buyer_order_page_plans", "uid-emu-a_newest")));
+
+            // A new order after the initial scan does not change the short-lived plan.
+            await adminDb.collection("placed_orders").doc("Z-NEW").set({
+              buyerId: "uid-emu-a", placedAt: 1700000000500,
+            });
+            const second = await getPlanned(first.nextAfter);
+            assert.equal(second.orders[0].id, "Z-249");
+            assert.equal(second.totalCount, 252);
+
+            // Re-check ownership against the live document even while the plan is valid.
+            await adminDb.collection("placed_orders").doc("Z-249").update({
+              buyerId: "uid-emu-b", buyerIds: ["uid-emu-b"],
+            });
+            const afterTransfer = await getPlanned(first.nextAfter);
+            assert.equal(afterTransfer.orders[0].id, "Z-248");
+            assert.ok(!JSON.stringify(afterTransfer.orders).includes("Z-249"));
           } finally {
             await new Promise<void>((r) => emuSrv.close(() => r()));
           }
@@ -421,15 +543,77 @@ async function run() {
     } else {
       console.log("INFO: Set FIRESTORE_EMULATOR_HOST to execute Test #7 (real Firebase Emulator check).");
     }
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
+
+    await test("8. sortOrder=oldest|newest with nextAfter cursor handles complete history, ties, legacy dates, missing dates & privacy", () => {
+      const orders = [
+        { id: "PO-MISSING", buyerId: "BUY-A", buyer: "BUYER A", qty: 5, rate: 4000 },
+        { id: "PO-LEGACY", buyerId: "BUY-A", buyer: "BUYER A", date: "2026-02-01", qty: 10, rate: 4100 },
+        { id: "PO-TIE-B", buyerId: "BUY-A", buyer: "BUYER A", officialPlacedAt: "2026-05-10T10:00:00Z", qty: 15, rate: 4200 },
+        { id: "PO-TIE-A", buyerId: "BUY-A", buyer: "BUYER A", officialPlacedAt: "2026-05-10T10:00:00Z", qty: 20, rate: 4300 },
+        { id: "PO-NEW", buyerId: "BUY-A", buyer: "BUYER A", officialPlacedAt: "2026-12-20T10:00:00Z", qty: 25, rate: 4400 },
+        { id: "PO-OTHER", buyerId: "BUY-B", buyer: "BUYER B", officialPlacedAt: "2026-12-21T10:00:00Z", qty: 99, rate: 9999 },
+      ];
+
+      // Paginate oldest-first 2 items at a time using nextAfter
+      const oldestCollected: string[] = [];
+      let after: [number, string] | undefined = undefined;
+      for (let i = 0; i < 4; i++) {
+        const res = projectBuyerMyOrders({
+          caller: { uid: "BUY-A" },
+          placedOrders: [],
+          procurementRequests: orders,
+          limit: 2,
+          sortOrder: "oldest",
+          after,
+        });
+        assert.strictEqual(res.sortOrder, "oldest");
+        assert.strictEqual(res.totalCount, 5);
+        oldestCollected.push(...res.orders.map((o) => o.id));
+        if (!res.hasMore) break;
+        assert.ok(res.nextAfter, "nextAfter must be set when hasMore is true");
+        after = JSON.parse(res.nextAfter);
+      }
+      assert.deepStrictEqual(oldestCollected, ["PO-MISSING", "PO-LEGACY", "PO-TIE-A", "PO-TIE-B", "PO-NEW"]);
+
+      // Paginate newest-first 2 items at a time using nextAfter
+      const newestCollected: string[] = [];
+      after = undefined;
+      for (let i = 0; i < 4; i++) {
+        const res = projectBuyerMyOrders({
+          caller: { uid: "BUY-A" },
+          placedOrders: [],
+          procurementRequests: orders,
+          limit: 2,
+          sortOrder: "newest",
+          after,
+        });
+        assert.strictEqual(res.sortOrder, "newest");
+        newestCollected.push(...res.orders.map((o) => o.id));
+        if (!res.hasMore) break;
+        assert.ok(res.nextAfter);
+        after = JSON.parse(res.nextAfter);
+      }
+      assert.deepStrictEqual(newestCollected, ["PO-NEW", "PO-TIE-B", "PO-TIE-A", "PO-LEGACY", "PO-MISSING"]);
+    });
+
+    await test("9. PlacedOrders.tsx preserves remote nextAfter/race guards and exposes Newest/Oldest sorting", () => {
+      const placedSrc = fs.readFileSync(path.join(process.cwd(), "src", "views", "PlacedOrders.tsx"), "utf8");
+      assert.ok(placedSrc.includes("sortOrdersByPlacement(list, sortOrder)"));
+      assert.ok(placedSrc.includes("sortOrder: activeSort"));
+      assert.ok(placedSrc.includes("payload.nextAfter"));
+      assert.ok(placedSrc.includes("stillCurrent()"));
+      assert.ok(placedSrc.includes("sortOrderRef.current = nextSort"));
+    });
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
 
   console.log(`\n=== SUMMARY: ${passed} passed, ${failed} failed ===`);
-  process.exit(failed > 0 ? 1 : 0);
+  process.exitCode = failed > 0 ? 1 : 0;
 }
 
 run().catch((err) => {
   console.error("Fatal error:", err);
-  process.exit(1);
+  process.exitCode = 1;
 });

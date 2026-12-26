@@ -1,3 +1,4 @@
+import { loadBuyerPayments } from '../lib/loadBuyerPayments';
 import React, { useState, useEffect } from 'react';
 import { 
   X, 
@@ -41,6 +42,7 @@ export default function BuyerLedgerModal({
   const [data, setData] = useState<{
     profile: any;
     orders: any[];
+    paymentError:boolean;
     payments: any[];
   } | null>(null);
 
@@ -156,116 +158,19 @@ export default function BuyerLedgerModal({
       }
 
       // 3. Resolve Commercial Ledger & Payments
+      let paymentError=false;
       let merchantPaymentsList: any[] = [];
       try {
-        const localArrivals = JSON.parse(localStorage.getItem('arrival_entry_data_v4') || '[]');
-        const cloudArrivals = await getCollectionDocs('arrival_entries').catch(() => []);
-        
-        let allArrivals = [...localArrivals];
-        if (cloudArrivals && cloudArrivals.length > 0) {
-          allArrivals = [...cloudArrivals, ...localArrivals];
-        }
-
-        const activeArrivals = allArrivals.filter(row => row && (row.partyName || row.millerName || row.billNo || row.qty));
-        
-        // Match arrivals for this buyer (strictly on or after Nov 3)
-        const arrivalEntries = activeArrivals.filter(row => {
-          if (isDateBeforeNov3(row.date)) return false;
-          const rowParty = String(row.partyName || '').trim().toUpperCase();
-          return rowParty === normBuyer || (rowParty && normBuyer.includes(rowParty));
-        }).map((row, index) => {
-          const calculatedNet = parseFloat(row.netAmt) || parseFloat(row.amount) || ((parseFloat(row.qty) || 0) * (parseFloat(row.rate) || 0)) || 0;
-          const isCleared = row.noOfDayRec === 'Cleared';
-          
-          let daysOld = 0;
-          if (row.date) {
-            const arrDate = new Date(row.date);
-            if (!isNaN(arrDate.getTime())) {
-              arrDate.setHours(0, 0, 0, 0);
-              const today = new Date();
-              today.setHours(0, 0, 0, 0);
-              const diffTime = today.getTime() - arrDate.getTime();
-              daysOld = Math.max(0, Math.floor(diffTime / (1000 * 60 * 60 * 24)));
-            }
-          }
-
-          const cleanId = row.billNo 
-            ? String(row.billNo).trim().replace(/^(bill[-.\s]*|bil[-.\s]*|tc[-.\s]*|invoice[-.\s]*)/i, '') 
-            : `BIL-${index + 1001}`;
-
-          return {
-            id: cleanId,
-            date: row.date || 'Historical',
-            product: row.variety || row.brand || 'Premium Rice',
-            qty: parseFloat(row.qty) || 0,
-            rate: parseFloat(row.rate) || 0,
-            amount: calculatedNet,
-            status: isCleared ? 'Cleared' : 'Pending Settlement',
-            type: 'Physical Cargo',
-            daysOld: daysOld
-          };
-        });
-
-        // Also include trade orders from placed_orders for this buyer that haven't arrived yet
-        const tradeOrders = uniquePlaced.flatMap(p => {
-          if (!p) return [];
-          const directMatch = p.buyer && String(p.buyer).trim().toUpperCase() === normBuyer;
-          if (p.originalOrders && Array.isArray(p.originalOrders)) {
-            const matchingSubs = p.originalOrders.filter((sub: any) => sub && sub.buyer && String(sub.buyer).trim().toUpperCase() === normBuyer);
-            if (matchingSubs.length > 0) {
-              return matchingSubs.map((sub: any, sIdx: number) => {
-                const pQty = Number(sub.qty || 0);
-                const pRate = Number(sub.rate || p.rate || 0);
-                const pProduct = sub.product || sub.brand || p.product || p.brand || 'Premium Rice';
-                const pId = sub.id ? `${p.id} (${sub.id})` : `${p.id}-${sIdx + 1}`;
-                const isCleared = p.paymentStatus === 'Received' || p.paymentStatus === 'Settled' || p.status === 'Settled';
-                const calculatedNet = pQty * pRate;
-
-                return {
-                  id: pId,
-                  date: sub.date || p.date || p.purchaseOrderSentAt || 'Recent',
-                  product: pProduct,
-                  qty: pQty,
-                  rate: pRate,
-                  amount: calculatedNet,
-                  status: isCleared ? 'Cleared' : 'Pending Settlement',
-                  type: 'Trade Order',
-                  daysOld: 0
-                };
-              });
-            }
-          }
-          if (directMatch) {
-            const pQty = Number(p.qty || 0);
-            const pRate = Number(p.rate || 0);
-            const pProduct = p.product || p.brand || 'Premium Rice';
-            const isCleared = p.paymentStatus === 'Received' || p.paymentStatus === 'Settled' || p.status === 'Settled';
-            const calculatedNet = pQty * pRate;
-
-            return [{
-              id: p.id,
-              date: p.date || p.purchaseOrderSentAt || 'Recent',
-              product: pProduct,
-              qty: pQty,
-              rate: pRate,
-              amount: calculatedNet,
-              status: isCleared ? 'Cleared' : 'Pending Settlement',
-              type: 'Trade Order',
-              daysOld: 0
-            }];
-          }
-          return [];
-        });
-
-        merchantPaymentsList = [...tradeOrders, ...arrivalEntries];
+        merchantPaymentsList = await loadBuyerPayments(cleanBuyer,profile.buyerId || profile.id);
       } catch (e) {
-        console.warn("Failed to load payment history:", e);
+        paymentError=true;
+      console.warn("Failed to load payment history:", e);
       }
 
       setData({
         profile,
         orders: merchantOrders,
-        payments: merchantPaymentsList
+        paymentError, payments: merchantPaymentsList
       });
       setLoading(false);
     }
@@ -281,8 +186,7 @@ export default function BuyerLedgerModal({
     .reduce((sum, o) => sum + (Number(o.qty) || 0), 0) || 0;
 
   const settledPayments = data?.payments
-    .filter(p => p.status === 'Cleared')
-    .reduce((sum, p) => sum + Number(p.amount || 0), 0) || 0;
+    .reduce((sum, p) => sum + Number(p.paid || 0), 0) || 0;
 
   const outstandingBalance = data?.payments
     .filter(p => p.status !== 'Cleared')
@@ -382,7 +286,7 @@ export default function BuyerLedgerModal({
                 <div className="bg-surface-container-low border border-outline-variant/20 p-4 rounded-2xl text-center">
                   <p className="text-[9px] font-black uppercase tracking-widest text-secondary">Settled Payments</p>
                   <h4 className="text-xl font-black text-emerald-600 dark:text-emerald-400 mt-1 font-mono">
-                    ₹ {formatINR(settledPayments)}
+                    {data?.paymentError ? "Unavailable" : "₹ "+formatINR(settledPayments)}
                   </h4>
                 </div>
                 <div className="bg-surface-container-low border border-outline-variant/20 p-4 rounded-2xl text-center">
@@ -391,7 +295,7 @@ export default function BuyerLedgerModal({
                     "text-xl font-black mt-1 font-mono",
                     outstandingBalance > 0 ? "text-orange-600 dark:text-orange-400" : "text-emerald-600"
                   )}>
-                    ₹ {formatINR(outstandingBalance)}
+                    {data?.paymentError ? "Unavailable" : "₹ "+formatINR(outstandingBalance)}
                   </h4>
                 </div>
               </div>
@@ -437,7 +341,7 @@ export default function BuyerLedgerModal({
 
               {/* Panel Content */}
               <div className="min-h-[220px]">
-                {activeHistoryTab === 'payments' ? (
+                {activeHistoryTab === 'payments' && data?.paymentError ? <p role="alert">Payment history unavailable. Reopen to retry.</p> : activeHistoryTab === 'payments' ? (
                   <div className="space-y-3">
                     {/* Filter & Banner */}
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-surface-container-low/60 p-3 rounded-2xl border border-outline-variant/15">

@@ -13,3 +13,17 @@ data/po_email_tracking.json
 data/supplier_portal_sync.json
 data/miller_updates.json
 
+
+# Employee credentials must stay out of version control
+/data/employee_credentials.json
+
+# Financial snapshots and review outputs stay private
+tejas-backup-*/
+PRIVATE-firestore.json.gz
+PRIVATE-progress.sqlite*
+PRIVATE.sha256
+SHARE-audit.json
+phase7A/
+
+PRIVATE-review.html
+PRIVATE-ledger-plan-*.json

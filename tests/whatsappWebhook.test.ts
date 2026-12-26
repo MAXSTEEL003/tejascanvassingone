@@ -1,3 +1,4 @@
+import { withAcceptedMetaMessage } from './metaProviderFixture';
 import http from "http";
 import crypto from "crypto";
 import assert from "assert";
@@ -240,8 +241,11 @@ async function runTests() {
     // First simulate sending a message to create an item in dispatch history
     const testMsgId = "wamid.TEST_DELIVERY_TRACK_001";
 
+    const anonymousHistory = await fetch(`${baseUrl}/api/dispatch-history`);
+    assert.strictEqual(anonymousHistory.status, 401);
+
     // Call dispatch-history to inspect before
-    const preHistoryRes = await fetch(`${baseUrl}/api/dispatch-history`);
+    const preHistoryRes = await fetch(`${baseUrl}/api/dispatch-history`, { headers: { Authorization: "Bearer test-admin-token" } });
     assert.strictEqual(preHistoryRes.status, 200);
 
     // Send a webhook delivery status event
@@ -285,7 +289,7 @@ async function runTests() {
     assert.strictEqual(data.processed.statuses, 1);
 
     // Check dispatch-history includes recentWebhookEvents
-    const historyRes = await fetch(`${baseUrl}/api/dispatch-history`);
+    const historyRes = await fetch(`${baseUrl}/api/dispatch-history`, { headers: { Authorization: "Bearer test-admin-token" } });
     const historyData = await historyRes.json();
     assert.ok(Array.isArray(historyData.recentWebhookEvents), "Expected recentWebhookEvents array");
     const matched = historyData.recentWebhookEvents.find((e: any) => e.metaMessageId === testMsgId);
@@ -342,7 +346,7 @@ async function runTests() {
     const data = await res.json();
     assert.strictEqual(data.processed.statuses, 1);
 
-    const historyRes = await fetch(`${baseUrl}/api/dispatch-history`);
+    const historyRes = await fetch(`${baseUrl}/api/dispatch-history`, { headers: { Authorization: "Bearer test-admin-token" } });
     const historyData = await historyRes.json();
     const matched = historyData.recentWebhookEvents.find((e: any) => e.metaMessageId === failedMsgId);
     assert.ok(matched, "Expected failed event in history");
@@ -390,7 +394,7 @@ async function runTests() {
     assert.strictEqual(unauthRes.status, 401, `Expected 401 for unauthorized dispatch, got ${unauthRes.status}`);
 
     // 13B. Authorized admin request succeeds with 200
-    const res = await fetch(`${baseUrl}/api/dispatch-whatsapp`, {
+    const res = await withAcceptedMetaMessage(() => fetch(`${baseUrl}/api/dispatch-whatsapp`, {
       method: "POST",
       headers: { 
         "Content-Type": "application/json",
@@ -402,7 +406,7 @@ async function runTests() {
         buyerName: "Test Merchant",
         message: "PO notification test message",
       }),
-    });
+    }));
 
     assert.strictEqual(res.status, 200, `Expected 200, got ${res.status}`);
     const data = await res.json();
@@ -463,7 +467,9 @@ async function runTests() {
       const authData = await authRes.json();
       assert.strictEqual(authData.success, true);
       assert.ok(!authData.accessToken, "Should not return sensitive access token in response");
-      assert.strictEqual(authData.tokenPrefix, "test_acc...");
+      assert.strictEqual(authData.tokenPrefix, null, "No token fragment should leave the server");
+      assert.ok(!JSON.stringify(authData).includes("test_acc"), "The response must not leak even a partial credential");
+      assert.strictEqual(process.env.META_WHATSAPP_TOKEN, "test_access_token_token123", "Authorized configuration took effect");
     } finally {
       delete process.env.META_WHATSAPP_PHONE_NUMBER_ID;
       delete process.env.META_WHATSAPP_TOKEN;

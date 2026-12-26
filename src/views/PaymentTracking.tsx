@@ -1,3 +1,4 @@
+import { confirmed, SettlementError } from '../lib/settlement';
 import React, { useState, useEffect, useCallback, useMemo, memo } from 'react';
 import {
   CreditCard,
@@ -39,10 +40,11 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'motion/react';
-import { cn, formatINR, formatDateToDDMMYYYY, getDeletedArrivalIds, addDeletedArrivalIds } from '../lib/utils';
-import { getCollectionDocs, syncCollection, setCollectionDoc, deleteCollectionDoc, invalidateCollectionCache } from '../lib/firebase';
-import { recordPaymentClearedForPatti, unmarkPaymentClearedForPatti } from '../utils/pattiBookManager';
-import { revertArrivalInPlacedOrders } from '../utils/orderOperations';
+import { cn, formatINR, formatDateToDDMMYYYY, getDeletedArrivalIds } from '../lib/utils';
+import { getCollectionDocs, db, invalidateCollectionCache } from '../lib/firebase';
+import { cacheCommitted, canonical, changedRows, commitArrivals, linkedOrder, uniqueArrival } from '../lib/arrivalTransactions';
+
+
 import { PRELOADED_TRANSACTIONS } from '../lib/analyticsEngine';
 import InlinePattiSlip from '../components/InlinePattiSlip';
 import {
@@ -378,8 +380,11 @@ const PaymentRow = memo(function PaymentRow({
                     "w-2 h-2 rounded-full",
                     over60 ? "bg-rose-500 animate-pulse" : "bg-amber-500 animate-pulse"
                   )} />
-                  <span>{over60 ? 'Overdue' : 'Pending'}</span>
+                  <span>{over60 ? 'Overdue' : txn.rawRow.paymentBaseline ? 'Partial' : 'Pending'}</span>
                 </span>
+                {txn.rawRow.paymentBaseline && (
+                  <span className="text-xs">₹{formatINR(txn.chqAm)} paid · ₹{formatINR(txn.amount)} due</span>
+                )}
                 <span className={cn(
                   "text-[9px] font-mono font-bold tracking-tight",
                   over60 ? "text-rose-600 dark:text-rose-400 font-black" : "text-neutral-500 dark:text-neutral-400"
@@ -413,7 +418,8 @@ const PaymentRow = memo(function PaymentRow({
               >
                 {isShipmentArrived ? "Log Credit" : "Locked"}
               </button>
-            ) : (
+            ) : null}
+            {(isCleared || txn.rawRow.paymentBaseline) && (
               <button
                 onClick={(e) => { e.stopPropagation(); onReversePayment(txn); }}
                 className="btn-tactile px-2.5 py-1.5 bg-neutral-50 dark:bg-neutral-800 text-neutral-500 hover:text-rose-500 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/20 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all border border-neutral-200/50 dark:border-neutral-700/50 inline-flex items-center gap-1 cursor-pointer"
@@ -527,7 +533,7 @@ export default function PaymentTracking() {
   });
 
   const [placedOrders, setPlacedOrders] = useState<any[]>([]);
-  const [cloudStatus, setCloudStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const [recordsStatus, setRecordsStatus] = useState<'idle' | 'syncing' | 'ready' | 'error'>('idle');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'cleared' | 'discrepancy' | 'lifted'>('all');
   const [warningAlert, setWarningAlert] = useState<string | null>(null);
@@ -644,14 +650,7 @@ export default function PaymentTracking() {
     const resolvedChqDt = chqDtDirect || extractChequeDate(row);
     const hasChq = Boolean(resolvedChqDt && String(resolvedChqDt).trim() !== '');
 
-    const isCleared = isClearedDirect !== undefined
-      ? isClearedDirect
-      : (
-        row.noOfDayRec === 'Cleared' ||
-        /^(cleared|clear|paid)$/i.test(String(row.noOfDayRec || '')) ||
-        /^(cleared|clear|paid)$/i.test(String(row.noOfDays || '')) ||
-        hasChq
-      );
+    const isCleared = isClearedDirect ?? confirmed(row);
 
     // If row already has an explicit numeric noOfDays in ArrivalEntry
     const explicitDays = String(row.noOfDays ?? '').trim();
@@ -688,8 +687,9 @@ export default function PaymentTracking() {
     return Math.max(0, diffDays);
   }, []);
 
+  const writing = React.useRef(false);
   const loadData = useCallback(async () => {
-    setCloudStatus('syncing');
+    setRecordsStatus('syncing');
     try {
       // 1. Fetch live and local placed orders
       const localPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
@@ -734,18 +734,7 @@ export default function PaymentTracking() {
         undefined,
         cloudSheetsMeta
       );
-      // Auto-sanitize legacy records where payment discount was accidentally copied to cc
-      const sheetsList = organized.sheets.map(sheet => ({
-        ...sheet,
-        data: Array.isArray(sheet.data) ? sheet.data.map(row => {
-          if (!row) return row;
-          // If cc matches tds or cc was stored as the discount on a cleared row without original cc, clean it up
-          if (row.noOfDayRec === 'Cleared' && row.cc && row.tds && String(row.cc).trim() === String(row.tds).trim() && parseFloat(row.cc) > 0) {
-            return { ...row, cc: 0 };
-          }
-          return row;
-        }) : []
-      }));
+      const sheetsList = organized.sheets;
       setAllSheets(sheetsList);
 
       // Update localStorage so arrival_entry_sheets_v4 is consistent
@@ -753,33 +742,22 @@ export default function PaymentTracking() {
         localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(sheetsList));
       } catch { }
 
-      setCloudStatus('synced');
+      setRecordsStatus('ready');
     } catch (err) {
       console.error("Failed to load pipeline records:", err);
-      setCloudStatus('error');
+      setRecordsStatus('error');
     }
   }, []);
 
   useEffect(() => {
     loadData();
-    window.addEventListener('storage', loadData);
-    window.addEventListener('arrival-entry-updated', loadData);
-    window.addEventListener('operational-orders-updated', loadData);
-    window.addEventListener('ledgers-updated', loadData);
-
-    // Command palette listen event
-    const handleGotoArrival = () => {
-      loadData();
-    };
-    window.addEventListener('goto-arrival-event', handleGotoArrival);
-
-    return () => {
-      window.removeEventListener('storage', loadData);
-      window.removeEventListener('arrival-entry-updated', loadData);
-      window.removeEventListener('operational-orders-updated', loadData);
-      window.removeEventListener('ledgers-updated', loadData);
-      window.removeEventListener('goto-arrival-event', handleGotoArrival);
-    };
+    // Our own commit already patched the exact rows. Avoid reloading the
+    // entire payment browser for its synchronous cache notifications.
+    const refresh = () => { if (!writing.current) void loadData(); };
+    const events = ['storage', 'arrival-entry-updated', 'operational-orders-updated',
+      'ledgers-updated', 'goto-arrival-event'];
+    events.forEach(name => window.addEventListener(name, refresh));
+    return () => events.forEach(name => window.removeEventListener(name, refresh));
   }, [loadData]);
 
   // Derive active arrivalRows depending on selectedSheets ('all', 'running-month', or multiple sheet IDs)
@@ -846,14 +824,6 @@ export default function PaymentTracking() {
 
   // Filter and map contract & physical orders - Arrived Orders entered in the Arrival Entry database
   const contractTxns = useMemo(() => {
-    const orderByIdMap = new Map<string, any>();
-    const orderByBillMap = new Map<string, any>();
-    placedOrders.forEach((p: any) => {
-      if (!p) return;
-      if (p.id) orderByIdMap.set(String(p.id).trim(), p);
-      if (p.billNo) orderByBillMap.set(String(p.billNo).trim().toLowerCase(), p);
-    });
-
     const deletedArrivalIds = getDeletedArrivalIds();
     return arrivalRows
       .map((row, index) => {
@@ -872,47 +842,16 @@ export default function PaymentTracking() {
         if (rPo && rBill && deletedArrivalIds.has(`${rPo}_${rBill}`)) return null;
         if (rPo && rParty && deletedArrivalIds.has(`${rPo}_${rParty}`)) return null;
 
-        // Fast lookup for matching placed order
-        let matchingOrder: any = null;
-        if (row.purchaseOrderNo) {
-          matchingOrder = orderByIdMap.get(String(row.purchaseOrderNo).trim());
-        }
-        if (!matchingOrder && row.billNo) {
-          matchingOrder = orderByBillMap.get(String(row.billNo).trim().toLowerCase());
-        }
-        if (!matchingOrder) {
-          const rowParty = String(row.partyName || '').toLowerCase().trim();
-          const rowMiller = String(row.millerName || '').toLowerCase().trim();
-          if (rowParty && rowMiller) {
-            matchingOrder = placedOrders.find((p: any) => {
-              if (!p) return false;
-              const orderBuyer = String(p.buyer || '').toLowerCase().trim();
-              const orderSupplier = String(p.supplier || '').toLowerCase().trim();
-              return orderBuyer && orderSupplier &&
-                (rowParty.includes(orderBuyer) || orderBuyer.includes(rowParty)) &&
-                (rowMiller.includes(orderSupplier) || orderSupplier.includes(rowMiller));
-            });
-          }
-        }
+        const matchingOrder = linkedOrder(row, placedOrders);
+        const isCleared = confirmed(row);
+        const calculatedNet = !isCleared && row.paymentBaseline && row.outstanding != null
+          ? Number(row.outstanding)
+          : parseFloat(row.netAmt) || parseFloat(row.amount) || (Number(row.qty) * Number(row.rate)) || 0;
+        const resolvedChqDt = extractChequeDate(row);
+        const resolvedChqNo = extractChequeNumber(row);
+        const resolvedChqAm = extractChequeAmount(row);
+        const resolvedBank = extractBankName(row);
 
-        const calculatedNet = parseFloat(row.netAmt) || parseFloat(row.amount) || ((parseFloat(row.qty) || 0) * (parseFloat(row.rate) || 0)) || 0;
-
-        const resolvedChqDt = extractChequeDate(row, matchingOrder);
-        const resolvedChqNo = extractChequeNumber(row, matchingOrder);
-        const resolvedChqAm = extractChequeAmount(row, matchingOrder);
-        const resolvedBank = extractBankName(row, matchingOrder);
-
-        const hasAnyChqDetail =
-          (resolvedChqAm > 0) ||
-          (resolvedChqNo !== '') ||
-          (resolvedChqDt !== '') ||
-          (resolvedBank !== '');
-
-        const isCleared = row.noOfDayRec === 'Cleared' ||
-          /^(cleared|clear|paid)$/i.test(String(row.noOfDayRec || '')) ||
-          /^(cleared|clear|paid)$/i.test(String(row.noOfDays || '')) ||
-          hasAnyChqDetail ||
-          (matchingOrder && (matchingOrder.paymentStatus === 'Received' || matchingOrder.paymentStatus === 'Settled' || matchingOrder.paymentStatus === 'Cleared'));
         const daysCount = calculatePendingDays(row, isCleared, resolvedChqDt);
 
         const rawBill = row.billNo || matchingOrder?.billNo || '';
@@ -1083,7 +1022,9 @@ export default function PaymentTracking() {
     let totalDifference = 0;
 
     contractTxns.forEach(txn => {
-      totalAmt += txn.amount;
+      const partial = txn.rawRow.paymentBaseline && txn.status !== 'Cleared' ? txn.chqAm : 0;
+      clearedAmt += partial;
+      totalAmt += txn.amount + partial;
       if (txn.status === 'Cleared') {
         clearedAmt += txn.amount;
       } else {
@@ -1113,7 +1054,9 @@ export default function PaymentTracking() {
     contractTxns.forEach(txn => {
       if (txn.isLifted && txn.originalBuyer && txn.buyer?.toLowerCase().trim() !== txn.originalBuyer?.toLowerCase().trim()) {
         count++;
-        totalAmt += txn.amount;
+        const partial = txn.rawRow.paymentBaseline && txn.status !== 'Cleared' ? txn.chqAm : 0;
+        clearedAmt += partial;
+        totalAmt += txn.amount + partial;
         if (txn.status === 'Cleared') {
           clearedAmt += txn.amount;
         } else {
@@ -1282,25 +1225,16 @@ export default function PaymentTracking() {
       return;
     }
 
-    // Shortage is removed as the pending quantity will later arrive
-    const autoShortageVal = 0;
-
-    // Auto-select discount percentage based on credit timeline (Outstanding Days)
-    const defaultDiscountPercent = txn.daysOutstanding <= 14 ? 4
-      : txn.daysOutstanding <= 21 ? 3
-        : txn.daysOutstanding <= 30 ? 2
-          : txn.daysOutstanding <= 45 ? 1
-            : 0;
-
-    const defaultDiscountAmount = Math.round((txn.amount * defaultDiscountPercent) / 100);
-    const initialNetAmount = Math.max(0, txn.amount - defaultDiscountAmount);
+    // Deductions require explicit input and are applied once per receipt.
+    const defaultDiscountPercent = 0;
+    const defaultDiscountAmount = 0;
 
     setWarningAlert(null);
     setSelectedTxn(txn);
     setPaymentData({
       bank: txn.bank || '',
       date: txn.chqDt || new Date().toISOString().split('T')[0],
-      amount: String(initialNetAmount),
+      amount: String(txn.amount),
       shortage: '0',
       method: 'RTGS',
       refNo: txn.chqNo || '',
@@ -1310,496 +1244,59 @@ export default function PaymentTracking() {
     setShowPaymentModal(true);
   }, []);
 
-  const handleUpdatePayment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedTxn) return;
-
-    setCloudStatus('syncing');
-
+  const saveTransaction = async (txn: any, kind: 'pay' | 'reverse' | 'delete') => {
+    if (!txn || writing.current) return;
+    writing.current = true;
+    setRecordsStatus('syncing');
+    let committed = false;
     try {
-      const shortageVal = parseFloat(paymentData.shortage) || 0;
-      const discountVal = parseFloat(paymentData.discountAmount) || 0;
-
-      if (selectedTxn.isArrival) {
-        // 1. Direct Physical Shipment update in allSheets
-        const originalIndex = selectedTxn.originalIndex;
-        const targetSheetId = selectedTxn.sheetId;
-
-        const updatedAllSheets = allSheets.map(sheet => {
-          if (!targetSheetId || sheet.id === targetSheetId) {
-            const updatedData = [...sheet.data];
-            const targetIdx = (originalIndex !== undefined && originalIndex >= 0 && originalIndex < updatedData.length)
-              ? originalIndex
-              : updatedData.findIndex(r => r && (
-                (r.billNo && selectedTxn.billNo && String(r.billNo).trim().toLowerCase() === String(selectedTxn.billNo).trim().toLowerCase()) ||
-                (r.purchaseOrderNo && String(r.purchaseOrderNo).trim() === String(selectedTxn.id).trim())
-              ));
-
-            if (targetIdx !== -1 && targetIdx < updatedData.length) {
-              const currentAmt = parseFloat(updatedData[targetIdx].amount) || 0;
-              const currentLh = parseFloat(updatedData[targetIdx].lh) || 0;
-              const currentTds = parseFloat(updatedData[targetIdx].tds) || 0;
-              const currentDiffIn = parseFloat(updatedData[targetIdx].diffIn) || 0;
-              const currentCc = parseFloat(updatedData[targetIdx].cc) || 0;
-              const resolvedTds = discountVal > 0 ? discountVal : currentTds;
-
-              const updatedRow = {
-                ...updatedData[targetIdx],
-                noOfDayRec: 'Cleared',
-                chqAm: parseFloat(paymentData.amount) || selectedTxn.amount,
-                chqNo: paymentData.refNo || '',
-                chqDt: paymentData.date,
-                bank: paymentData.bank,
-                shortage: shortageVal,
-                tds: resolvedTds,
-                cc: updatedData[targetIdx].cc !== undefined ? updatedData[targetIdx].cc : 0,
-                netAmt: (currentAmt - currentLh - currentCc - resolvedTds - shortageVal - currentDiffIn - (parseFloat(paymentData.amount) || selectedTxn.amount)).toFixed(2),
-                lastUpdated: Date.now()
-              };
-              updatedRow.noOfDays = calculatePendingDays(updatedRow);
-              updatedData[targetIdx] = updatedRow;
-
-              const docId = updatedRow.id || `row-${targetIdx}`;
-              setCollectionDoc('arrival_entries', docId, updatedRow).catch(err => {
-                console.warn("Could not sync single arrival entry doc to Firestore:", err);
-              });
-
-              // Remember cleared payment event for Patti Book without automatic printing/export
-              recordPaymentClearedForPatti({
-                sourceType: 'arrival_entry',
-                sourceId: docId,
-                sheetId: targetSheetId,
-                sheetIndex: targetIdx,
-                clearedDate: paymentData.date || new Date().toISOString().split('T')[0],
-                clearedAt: Date.now(),
-                millerName: updatedRow.millerName || selectedTxn.supplier,
-                partyName: updatedRow.partyName || selectedTxn.buyer,
-                billNo: updatedRow.billNo || selectedTxn.billNo,
-                amount: parseFloat(paymentData.amount) || selectedTxn.amount,
-                chqAm: parseFloat(paymentData.amount) || selectedTxn.amount,
-                chqNo: paymentData.refNo || '',
-                chqDt: paymentData.date,
-                bank: paymentData.bank,
-                rawRow: updatedRow
-              }).catch(() => { });
-
-              return { ...sheet, data: updatedData };
-            }
-          }
-          return sheet;
-        });
-
-        setAllSheets(updatedAllSheets);
-        localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(updatedAllSheets));
-
-        const currentSheetObj = updatedAllSheets.find(s => targetSheetId ? s.id === targetSheetId : true);
-        if (currentSheetObj) {
-          localStorage.setItem('arrival_entry_data_v4', JSON.stringify(currentSheetObj.data));
-        }
-
-        // 2. Also keep matching placed order in lockstep if it exists
-        const matchingPlaced = placedOrders.find(p => {
-          if (selectedTxn.rawRow?.purchaseOrderNo && String(p.id).trim() === String(selectedTxn.rawRow.purchaseOrderNo).trim()) return true;
-          if (selectedTxn.billNo && p.billNo && String(p.billNo).trim().toLowerCase() === String(selectedTxn.billNo).trim().toLowerCase()) return true;
-          return false;
-        });
-
-        if (matchingPlaced) {
-          const updatedPlaced = placedOrders.map((p: any) => {
-            if (p.id === matchingPlaced.id) {
-              const upd = {
-                ...p,
-                paymentStatus: 'Received',
-                paymentDetails: {
-                  bank: paymentData.bank,
-                  date: paymentData.date,
-                  amount: parseFloat(paymentData.amount),
-                  method: paymentData.method,
-                  refNo: paymentData.refNo,
-                  shortage: shortageVal,
-                  discountAmount: discountVal,
-                  discountPercent: paymentData.discountPercent
-                }
-              };
-              setCollectionDoc('placed_orders', String(p.id), upd).catch(() => { });
-              return upd;
-            }
-            return p;
-          });
-          setPlacedOrders(updatedPlaced);
-          localStorage.setItem('placed_orders', JSON.stringify(updatedPlaced));
-        }
-      } else {
-        // 1. Placed order batch payout update
-        const updatedPlaced = placedOrders.map((p: any) => {
-          if (p.id === selectedTxn.id) {
-            const upd = {
-              ...p,
-              paymentStatus: 'Received',
-              paymentDetails: {
-                bank: paymentData.bank,
-                date: paymentData.date,
-                amount: parseFloat(paymentData.amount),
-                method: paymentData.method,
-                refNo: paymentData.refNo,
-                shortage: shortageVal,
-                discountAmount: discountVal,
-                discountPercent: paymentData.discountPercent
-              }
-            };
-            setCollectionDoc('placed_orders', String(p.id), upd).catch(() => { });
-
-            // Remember cleared placed order for Patti Book
-            recordPaymentClearedForPatti({
-              sourceType: 'placed_order',
-              sourceId: String(p.id),
-              clearedDate: paymentData.date || new Date().toISOString().split('T')[0],
-              clearedAt: Date.now(),
-              millerName: p.supplier || selectedTxn.supplier,
-              partyName: p.buyer || selectedTxn.buyer,
-              billNo: p.billNo || selectedTxn.billNo,
-              amount: parseFloat(paymentData.amount) || selectedTxn.amount,
-              chqAm: parseFloat(paymentData.amount) || selectedTxn.amount,
-              chqNo: paymentData.refNo || '',
-              chqDt: paymentData.date,
-              bank: paymentData.bank,
-              rawRow: p
-            }).catch(() => { });
-
-            return upd;
-          }
-          return p;
-        });
-
-        setPlacedOrders(updatedPlaced);
-        localStorage.setItem('placed_orders', JSON.stringify(updatedPlaced));
-
-        // 2. Also keep matching arrival entry row in lockstep across all sheets
-        if (selectedTxn.matchingArrival) {
-          const targetSheetId = selectedTxn.matchingArrival.sheetId;
-          const updatedAllSheets = allSheets.map(sheet => {
-            if (!targetSheetId || sheet.id === targetSheetId) {
-              const updatedData = [...sheet.data];
-              const matchingIndex = updatedData.findIndex(row => {
-                if (!row) return false;
-                if (row.purchaseOrderNo && String(row.purchaseOrderNo).trim() === String(selectedTxn.id).trim()) return true;
-                if (row.billNo && selectedTxn.billNo && String(row.billNo).trim().toLowerCase() === String(selectedTxn.billNo).trim().toLowerCase()) return true;
-                return false;
-              });
-
-              if (matchingIndex !== -1) {
-                const currentAmt = parseFloat(updatedData[matchingIndex].amount) || 0;
-                const currentLh = parseFloat(updatedData[matchingIndex].lh) || 0;
-                const currentTds = parseFloat(updatedData[matchingIndex].tds) || 0;
-                const currentDiffIn = parseFloat(updatedData[matchingIndex].diffIn) || 0;
-                const currentCc = parseFloat(updatedData[matchingIndex].cc) || 0;
-                const resolvedTds = discountVal > 0 ? discountVal : currentTds;
-
-                const updatedRow = {
-                  ...updatedData[matchingIndex],
-                  noOfDayRec: 'Cleared',
-                  chqAm: parseFloat(paymentData.amount) || selectedTxn.amount,
-                  chqNo: paymentData.refNo || '',
-                  chqDt: paymentData.date,
-                  bank: paymentData.bank,
-                  shortage: shortageVal,
-                  tds: resolvedTds,
-                  cc: updatedData[matchingIndex].cc !== undefined ? updatedData[matchingIndex].cc : 0,
-                  netAmt: (currentAmt - currentLh - currentCc - resolvedTds - shortageVal - currentDiffIn - (parseFloat(paymentData.amount) || selectedTxn.amount)).toFixed(2),
-                  lastUpdated: Date.now()
-                };
-                updatedRow.noOfDays = calculatePendingDays(updatedRow);
-                updatedData[matchingIndex] = updatedRow;
-
-                const docId = updatedRow.id || `row-${matchingIndex}`;
-                setCollectionDoc('arrival_entries', docId, updatedRow).catch(() => { });
-
-                recordPaymentClearedForPatti({
-                  sourceType: 'arrival_entry',
-                  sourceId: docId,
-                  sheetId: targetSheetId,
-                  sheetIndex: matchingIndex,
-                  clearedDate: paymentData.date || new Date().toISOString().split('T')[0],
-                  clearedAt: Date.now(),
-                  millerName: updatedRow.millerName || selectedTxn.supplier,
-                  partyName: updatedRow.partyName || selectedTxn.buyer,
-                  billNo: updatedRow.billNo || selectedTxn.billNo,
-                  amount: parseFloat(paymentData.amount) || selectedTxn.amount,
-                  chqAm: parseFloat(paymentData.amount) || selectedTxn.amount,
-                  chqNo: paymentData.refNo || '',
-                  chqDt: paymentData.date,
-                  bank: paymentData.bank,
-                  rawRow: updatedRow
-                }).catch(() => { });
-
-                return { ...sheet, data: updatedData };
-              }
-            }
-            return sheet;
-          });
-
-          setAllSheets(updatedAllSheets);
-          localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(updatedAllSheets));
-        }
-      }
-
-      window.dispatchEvent(new Event('storage'));
+      const row = uniqueArrival(allSheets, txn.rawRow);
+      const payment = kind === 'pay' ? {
+        ...paymentData, amount: Number(paymentData.amount), shortage: Number(paymentData.shortage),
+        discountAmount: Number(paymentData.discountAmount), discountPercent: Number(paymentData.discountPercent)
+      } : undefined;
+      const changes = await commitArrivals(db, [row], kind === 'delete' ? { kind } : {
+        kind, payment, order: txn.rawOrder, days: calculatePendingDays
+      });
+      committed = true;
+      for (const name of ['arrival_entries','placed_orders','patti_cleared_registry','ledgers']) invalidateCollectionCache(name);
+      setAllSheets(prev => prev.map(s => ({...s,data:changedRows(s.data,changes)})));
+      setPlacedOrders(prev => prev.map(o => changes.orders.get(canonical(o.id)) ?? o));
       setShowPaymentModal(false);
       setSelectedTxn(null);
-      setCloudStatus('synced');
+      cacheCommitted(changes);
+      window.dispatchEvent(new Event('arrival-entry-updated'));
+      window.dispatchEvent(new Event('storage'));
+      setRecordsStatus('ready');
     } catch (err) {
-      console.error("Error confirming payment:", err);
-      setCloudStatus('error');
+      if (err instanceof SettlementError || (err instanceof Error && err.message.startsWith('Reverse the payment'))) {
+        setRecordsStatus('ready');
+        return window.alert(err.message);
+      }
+      setRecordsStatus('error');
+      window.alert(committed ? 'Saved online. Refresh to reload the local copy.' :
+        'Could not confirm the change. Check your connection, permissions and arrival/PO references. Refresh before retrying.');
+    } finally {
+      writing.current = false;
     }
   };
 
-  const handleReversePayment = useCallback(async (txn: any) => {
-    if (!txn) return;
-    setCloudStatus('syncing');
-
-    try {
-      if (txn.isArrival) {
-        // 1. Direct Physical Shipment payment reversal in allSheets
-        const originalIndex = txn.originalIndex;
-        const targetSheetId = txn.sheetId;
-
-        const updatedAllSheets = allSheets.map(sheet => {
-          if (!targetSheetId || sheet.id === targetSheetId) {
-            const updatedData = [...sheet.data];
-            const targetIdx = (originalIndex !== undefined && originalIndex >= 0 && originalIndex < updatedData.length)
-              ? originalIndex
-              : updatedData.findIndex(r => r && (
-                (r.billNo && txn.billNo && String(r.billNo).trim().toLowerCase() === String(txn.billNo).trim().toLowerCase()) ||
-                (r.purchaseOrderNo && String(r.purchaseOrderNo).trim() === String(txn.id).trim())
-              ));
-
-            if (targetIdx !== -1 && targetIdx < updatedData.length) {
-              const updatedRow = {
-                ...updatedData[targetIdx],
-                noOfDayRec: 'Not Cleared',
-                chqAm: '',
-                chqNo: '',
-                chqDt: '',
-                bank: '',
-                lastUpdated: Date.now()
-              };
-              updatedRow.noOfDays = calculatePendingDays(updatedRow);
-              updatedData[targetIdx] = updatedRow;
-
-              const docId = updatedRow.id || `row-${targetIdx}`;
-              setCollectionDoc('arrival_entries', docId, updatedRow).catch(err => {
-                console.warn("Could not sync single arrival entry doc reversal to Firestore:", err);
-              });
-
-              // Clean up or unmark cleared record in Patti Book
-              unmarkPaymentClearedForPatti(docId, targetSheetId).catch(() => { });
-
-              return { ...sheet, data: updatedData };
-            }
-          }
-          return sheet;
-        });
-
-        setAllSheets(updatedAllSheets);
-        localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(updatedAllSheets));
-        const currentSheetObj = updatedAllSheets.find(s => targetSheetId ? s.id === targetSheetId : true);
-        if (currentSheetObj) {
-          localStorage.setItem('arrival_entry_data_v4', JSON.stringify(currentSheetObj.data));
-        }
-
-        // 2. Also reverse matching placed order payment in lockstep if it exists
-        const matchingPlaced = placedOrders.find(p => {
-          if (txn.rawRow?.purchaseOrderNo && String(p.id).trim() === String(txn.rawRow.purchaseOrderNo).trim()) return true;
-          if (txn.billNo && p.billNo && String(p.billNo).trim().toLowerCase() === String(txn.billNo).trim().toLowerCase()) return true;
-          return false;
-        });
-
-        if (matchingPlaced) {
-          const updatedPlaced = placedOrders.map((p: any) => {
-            if (p.id === matchingPlaced.id) {
-              const upd = {
-                ...p,
-                paymentStatus: 'Awaiting Settlement',
-                paymentDetails: undefined
-              };
-              setCollectionDoc('placed_orders', String(p.id), upd).catch(() => { });
-              return upd;
-            }
-            return p;
-          });
-          setPlacedOrders(updatedPlaced);
-          localStorage.setItem('placed_orders', JSON.stringify(updatedPlaced));
-        }
-      } else {
-        // 1. Reverse Placed Order Payment
-        const updatedPlaced = placedOrders.map((p: any) => {
-          if (p.id === txn.id) {
-            const upd = {
-              ...p,
-              paymentStatus: 'Awaiting Settlement',
-              paymentDetails: undefined
-            };
-            setCollectionDoc('placed_orders', String(p.id), upd).catch(() => { });
-            unmarkPaymentClearedForPatti(String(p.id)).catch(() => { });
-            return upd;
-          }
-          return p;
-        });
-
-        setPlacedOrders(updatedPlaced);
-        localStorage.setItem('placed_orders', JSON.stringify(updatedPlaced));
-
-        // 2. Reverse Matching Arrival Entry in allSheets
-        const targetSheetId = txn.matchingArrival?.sheetId;
-        const updatedAllSheets = allSheets.map(sheet => {
-          if (!targetSheetId || sheet.id === targetSheetId) {
-            const updatedData = [...sheet.data];
-            const matchingIndex = updatedData.findIndex(row => {
-              if (!row) return false;
-              if (row.purchaseOrderNo && String(row.purchaseOrderNo).trim() === String(txn.id).trim()) return true;
-              if (row.billNo && txn.billNo && String(row.billNo).trim().toLowerCase() === String(txn.billNo).trim().toLowerCase()) return true;
-              return false;
-            });
-
-            if (matchingIndex !== -1) {
-              const updatedRow = {
-                ...updatedData[matchingIndex],
-                noOfDayRec: 'Not Cleared',
-                chqAm: '',
-                chqNo: '',
-                chqDt: '',
-                bank: '',
-                lastUpdated: Date.now()
-              };
-              updatedRow.noOfDays = calculatePendingDays(updatedRow);
-              updatedData[matchingIndex] = updatedRow;
-
-              const docId = updatedRow.id || `row-${matchingIndex}`;
-              setCollectionDoc('arrival_entries', docId, updatedRow).catch(() => { });
-              unmarkPaymentClearedForPatti(docId, targetSheetId).catch(() => { });
-
-              return { ...sheet, data: updatedData };
-            }
-          }
-          return sheet;
-        });
-
-        setAllSheets(updatedAllSheets);
-        localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(updatedAllSheets));
-      }
-
-      window.dispatchEvent(new Event('storage'));
-      setSelectedTxn(null);
-      setCloudStatus('synced');
-    } catch (err) {
-      console.error("Error reversing payment status:", err);
-      setCloudStatus('error');
+  const handleUpdatePayment = (e: React.FormEvent) => {
+    e.preventDefault();
+    return saveTransaction(selectedTxn, 'pay');
+  };
+  const handleReversePayment = (txn: any) => {
+    if (window.confirm('Reverse all payments for bill ' + txn.billNo + ' and restore the original deductions?'))
+      return saveTransaction(txn, 'reverse');
+  };
+  const toggleRowSelected = (txn: any) => {
+    setSelectedTxn((prev: any) => prev?.rawRow?.id === txn.rawRow.id ? null : txn);
+  };
+  const handleDeleteTransaction = async (txn: any) => {
+    if (window.confirm('Delete this arrival for ' + txn.buyer + ' (bill ' + txn.billNo + ')?')) {
+      await saveTransaction(txn,'delete');
     }
-  }, [allSheets, placedOrders, calculatePendingDays]);
-
-  const toggleRowSelected = useCallback((txn: any) => {
-    setSelectedTxn((prev: any) => (prev?.id === txn.id ? null : txn));
-  }, []);
-
-  const handleDeleteTransaction = useCallback(async (txn: any) => {
-    if (!txn) return;
-    const partyName = txn.buyer || 'this party';
-    const billStr = txn.billNo ? ` (Bill: ${txn.billNo})` : '';
-    const confirmMsg = `Are you sure you want to delete the arrival transaction for ${partyName}${billStr}? This will permanently remove it from Payment Tracking and Arrival Entry.`;
-    if (!window.confirm(confirmMsg)) return;
-
-    const rawRow = txn.matchingArrival || txn.rawRow || {};
-    const rowId = rawRow.id || txn.id;
-    const cleanBill = String(txn.billNo || rawRow.billNo || '').trim();
-    const po = String(rawRow.purchaseOrderNo || rawRow.mainPoNo || txn.rawOrder?.purchaseOrderNo || '').trim();
-    const party = String(txn.buyer || rawRow.partyName || '').trim();
-    const subId = String(rawRow.subOrderId || txn.subOrderId || '').trim();
-
-    // 1. Revert order arrival status in placed_orders so reconciliation never resurrects this row!
-    revertArrivalInPlacedOrders({
-      poNo: po,
-      billNo: cleanBill,
-      subOrderId: subId,
-      partyName: party
-    }).catch(err => console.error("Error reverting order arrival:", err));
-
-    const idsToDelete: string[] = [];
-    if (rowId) idsToDelete.push(rowId);
-    if (cleanBill) idsToDelete.push(cleanBill);
-    if (po) idsToDelete.push(po);
-    if (subId) idsToDelete.push(subId);
-    if (po && cleanBill) idsToDelete.push(`${po}_${cleanBill}`);
-    if (po && party) idsToDelete.push(`${po}_${party}`);
-    if (po && subId) idsToDelete.push(`${po}_${subId}`);
-    if (cleanBill && subId) idsToDelete.push(`${cleanBill}_${subId}`);
-
-    // 2. Add to persistent tombstones
-    addDeletedArrivalIds(idsToDelete);
-
-    // 3. Remove from local sheets state & localStorage
-    setAllSheets(prevSheets => {
-      const updated = prevSheets.map(sheet => {
-        if (!Array.isArray(sheet.data)) return sheet;
-        const filtered = sheet.data.filter((r: any) => {
-          if (!r) return false;
-          if (rowId && r.id === rowId) return false;
-          const rBill = String(r.billNo || '').trim();
-          const rPo = String(r.purchaseOrderNo || r.mainPoNo || '').trim();
-          const rParty = String(r.partyName || r.buyer || '').trim();
-          const rSub = String(r.subOrderId || '').trim();
-          if (cleanBill && rBill.toLowerCase() === cleanBill.toLowerCase()) return false;
-          if (subId && rSub.toLowerCase() === subId.toLowerCase()) return false;
-          if (po && cleanBill && rPo.toLowerCase() === po.toLowerCase() && rBill.toLowerCase() === cleanBill.toLowerCase()) return false;
-          if (po && party && rPo.toLowerCase() === po.toLowerCase() && rParty.toLowerCase() === party.toLowerCase()) return false;
-          if (po && subId && rPo.toLowerCase() === po.toLowerCase() && rSub.toLowerCase() === subId.toLowerCase()) return false;
-          return true;
-        });
-        return { ...sheet, data: filtered };
-      });
-      try {
-        localStorage.setItem('arrival_sheets', JSON.stringify(updated));
-        localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(updated));
-      } catch (e) {}
-      return updated;
-    });
-
-    // 4. Purge matching documents in Cloud Firestore
-    try {
-      if (rowId && !String(rowId).startsWith('row-empty-')) {
-        await deleteCollectionDoc('arrival_entries', rowId).catch(() => {});
-      }
-      const cloudArrivals = await getCollectionDocs('arrival_entries', true).catch(() => []);
-      const matchingDocs = cloudArrivals.filter((d: any) => {
-        if (!d) return false;
-        if (d.id === rowId) return true;
-        const dBill = String(d.billNo || '').trim().toLowerCase();
-        const dPo = String(d.purchaseOrderNo || d.mainPoNo || '').trim().toLowerCase();
-        const dParty = String(d.partyName || d.buyer || '').trim().toLowerCase();
-        const dSub = String(d.subOrderId || '').trim().toLowerCase();
-
-        if (cleanBill && dBill === cleanBill.toLowerCase()) return true;
-        if (subId && dSub === subId.toLowerCase()) return true;
-        if (po && cleanBill && dPo === po.toLowerCase() && dBill === cleanBill.toLowerCase()) return true;
-        if (po && party && dPo === po.toLowerCase() && dParty === party.toLowerCase()) return true;
-        if (po && subId && dPo === po.toLowerCase() && dSub === subId.toLowerCase()) return true;
-        return false;
-      });
-
-      for (const d of matchingDocs) {
-        if (d.id) {
-          await deleteCollectionDoc('arrival_entries', d.id).catch(() => {});
-        }
-      }
-      invalidateCollectionCache('arrival_entries');
-    } catch (e) {
-      console.error('Error deleting arrival entry from cloud:', e);
-    }
-
-    // 5. Invalidate selection & notify components
-    if (selectedTxn?.id === txn.id) setSelectedTxn(null);
-    window.dispatchEvent(new Event('arrival-entry-updated'));
-    window.dispatchEvent(new Event('storage'));
-  }, [selectedTxn]);
+  };
 
   const exportCurrentPipeline = () => {
     const headers = [
@@ -1853,12 +1350,12 @@ export default function PaymentTracking() {
             </span>
             <span className={cn(
               "px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wider flex items-center gap-1.5",
-              cloudStatus === 'synced' ? "bg-emerald-50 text-emerald-600 border border-emerald-100" :
-                cloudStatus === 'syncing' ? "bg-primary/5 text-primary border border-primary/10 animate-pulse" :
+              recordsStatus === 'ready' ? "bg-surface-container text-on-surface border border-outline-variant" :
+                recordsStatus === 'syncing' ? "bg-primary/5 text-primary border border-primary/10 animate-pulse" :
                   "bg-rose-50 text-rose-500 border border-rose-100"
             )}>
-              <RefreshCw className={cn("w-3 h-3", cloudStatus === 'syncing' && "animate-spin")} />
-              {cloudStatus === 'synced' ? 'Live Cloud Synced' : cloudStatus === 'syncing' ? 'Syncing...' : 'Disconnected/Local'}
+              <RefreshCw className={cn("w-3 h-3", recordsStatus === 'syncing' && "animate-spin")} />
+              {recordsStatus === 'ready' ? 'Records loaded' : recordsStatus === 'syncing' ? 'Updating records…' : 'Records may be incomplete'}
             </span>
           </div>
           <h1 className="text-3xl font-black tracking-tight text-on-surface">Payment Hub & Ledger</h1>
@@ -2074,11 +1571,11 @@ export default function PaymentTracking() {
                 <h3 className="text-xs font-black text-emerald-800 dark:text-emerald-400 uppercase tracking-wider flex items-center gap-1.5">
                   Overdue Payments Tracker
                   <span className="bg-emerald-600 text-white text-[8px] uppercase font-black px-1.5 py-0.5 rounded-full">
-                    0 Overdue Payments
+                    0 in loaded records
                   </span>
                 </h3>
                 <p className="text-emerald-700/80 dark:text-emerald-300/80 text-[10px] font-semibold">
-                  Excellent health. No arrived transactions are aging beyond the standard 60-day cycle.
+                  No arrived transactions in the loaded records exceed the 60-day cycle.
                 </p>
               </div>
             </div>
@@ -2467,7 +1964,7 @@ export default function PaymentTracking() {
                   <PaymentRow
                     key={`${txn.id}-${index}`}
                     txn={txn}
-                    isSelected={selectedTxn?.id === txn.id}
+                    isSelected={!!selectedTxn && selectedTxn.rawRow.id === txn.rawRow.id}
                     onSelect={toggleRowSelected}
                     onOpenPayment={handleOpenPaymentModal}
                     onReversePayment={handleReversePayment}
@@ -2707,10 +2204,10 @@ export default function PaymentTracking() {
                     {/* Actual amount to receive ledger clearance */}
                     <div className="space-y-2 bg-emerald-500/10 dark:bg-emerald-950/20 p-4 rounded-2xl border border-emerald-500/20 mt-2">
                       <div className="flex justify-between items-center mb-1">
-                        <label className="text-[10px] font-black uppercase tracking-widest text-emerald-800 dark:text-emerald-300">Net Cleared Bank Amount (₹)</label>
+                        <label className="text-[10px] font-black uppercase tracking-widest text-emerald-800 dark:text-emerald-300">Payment This Time (₹)</label>
                         <button
                           type="button"
-                          onClick={() => setPaymentData({ ...paymentData, amount: String(selectedTxn.amount) })}
+                          onClick={() => setPaymentData({ ...paymentData, amount: (selectedTxn.amount - Number(paymentData.discountAmount) - Number(paymentData.shortage)).toFixed(2) })}
                           className="text-[9px] font-black uppercase text-primary tracking-wider hover:underline flex items-center gap-1 transition-all"
                         >
                           <Sparkles className="w-3 h-3 shrink-0" />
@@ -2720,7 +2217,7 @@ export default function PaymentTracking() {
                       <input
                         required
                         type="number"
-                        placeholder="0.00"
+                        placeholder="0.00" min="0.01" step="0.01"
                         value={paymentData.amount}
                         onChange={(e) => setPaymentData({ ...paymentData, amount: e.target.value })}
                         className="w-full bg-white dark:bg-neutral-900 border border-emerald-600/30 rounded-2xl px-4 py-3 text-sm font-black outline-none focus:ring-2 focus:ring-emerald-500/20 transition-all text-emerald-600 font-mono text-right"

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { 
   Search, 
@@ -23,7 +23,6 @@ import {
   Archive,
   ArrowRight
 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR } from '../lib/utils';
 import { getCollectionDocs } from '../lib/firebase';
 import { getVerifiedUserRole } from '../lib/auth';
@@ -65,7 +64,8 @@ export default function CommandPalette({ isOpen, setIsOpen }: CommandPaletteProp
   }, []);
 
   const inputRef = useRef<HTMLInputElement>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
 
   // Load indexable data strictly partitioned by authenticated role
   const loadIndexableData = async () => {
@@ -122,32 +122,20 @@ export default function CommandPalette({ isOpen, setIsOpen }: CommandPaletteProp
     }
   };
 
-  // Keyboard shortcut listener
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'k' && (e.metaKey || e.ctrlKey)) {
-        e.preventDefault();
-        setIsOpen(!isOpen);
-      }
-      if (e.key === 'Escape' && isOpen) {
-        setIsOpen(false);
-      }
+  useLayoutEffect(() => {
+    if (!isOpen || !dialogRef.current) return;
+    const dialog = dialogRef.current;
+    const opener = document.activeElement;
+    dialog.showModal();
+    inputRef.current?.focus();
+    return () => {
+      dialog.close();
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, setIsOpen]);
+  }, [isOpen]);
 
-  // Load data when opened
   useEffect(() => {
-    if (isOpen) {
-      loadIndexableData();
-      setSearch('');
-      setSelectedIndex(0);
-      // Timeout to ensure modal has transitioned in before focusing
-      setTimeout(() => {
-        inputRef.current?.focus();
-      }, 80);
-    }
+    if (isOpen) void loadIndexableData();
   }, [isOpen]);
 
   // Pre-compiled list of direct navigation links strictly partitioned by role
@@ -290,208 +278,202 @@ export default function CommandPalette({ isOpen, setIsOpen }: CommandPaletteProp
     }
   };
 
-  // Keyboard navigation
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setSelectedIndex(prev => (prev + 1) % filteredItems.length);
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setSelectedIndex(prev => (prev - 1 + filteredItems.length) % filteredItems.length);
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      if (filteredItems[selectedIndex]) {
-        handleItemSelect(filteredItems[selectedIndex]);
-      }
+  const groupedItems = useMemo(() => {
+    const groups: Record<string, CommandItem[]> = {};
+    filteredItems.forEach(item => (groups[item.category] ??= []).push(item));
+    return groups;
+  }, [filteredItems]);
+  const orderedItems = useMemo(() => Object.values(groupedItems).flat(), [groupedItems]);
+  const activeIndex = Math.min(selectedIndex, Math.max(0, orderedItems.length - 1));
+  const activeOptionId = orderedItems.length ? 'workspace-search-option-' + activeIndex : undefined;
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!orderedItems.length) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const direction = event.key === 'ArrowDown' ? 1 : -1;
+      const next = (activeIndex + direction + orderedItems.length) % orderedItems.length;
+      setSelectedIndex(next);
+      document.getElementById('workspace-search-option-' + next)?.scrollIntoView({ block: 'nearest' });
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      handleItemSelect(orderedItems[activeIndex]);
     }
   };
 
-  // Group items by category to make it extremely clear
-  const groupedItems = useMemo(() => {
-    const groups: Record<string, CommandItem[]> = {};
-    filteredItems.forEach(item => {
-      if (!groups[item.category]) {
-        groups[item.category] = [];
-      }
-      groups[item.category].push(item);
-    });
-    return groups;
-  }, [filteredItems]);
-
-  // Flat list order index to find absolute index from grouped map for selected highlighting
-  const itemFlatIndices = useMemo(() => {
-    const flat: string[] = [];
-    Object.keys(groupedItems).forEach(cat => {
-      groupedItems[cat].forEach(item => {
-        flat.push(item.id);
-      });
-    });
-    return flat;
-  }, [groupedItems]);
-
+  if (!isOpen) return null;
   return (
-    <AnimatePresence>
-      {isOpen && (
-        <>
-          {/* Overlay background with modern thick glassmorphism */}
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 bg-neutral-950/70 backdrop-blur-md z-[9999]"
-            onClick={() => setIsOpen(false)}
-          />
-
-          {/* Palette container */}
-          <div className="fixed inset-0 z-[10000] flex items-start justify-center pt-8 sm:pt-20 px-3 sm:px-4 overflow-y-auto pointer-events-none">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.96, y: -20 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: -20 }}
-              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-              ref={containerRef}
-              className="w-full max-w-2xl bg-white dark:bg-neutral-900/95 border border-neutral-200 dark:border-neutral-800 rounded-3xl shadow-2xl shadow-black/40 overflow-hidden flex flex-col pointer-events-auto max-h-[85vh]"
+    <dialog
+      ref={dialogRef}
+      aria-label="Search workspace"
+      className="fixed inset-0 m-0 h-full max-h-none w-full max-w-none items-start justify-center overflow-y-auto border-0 bg-transparent px-3 pt-8 backdrop:bg-neutral-950/70 backdrop:backdrop-blur-md open:flex sm:px-4 sm:pt-20"
+      onCancel={event => {
+        event.preventDefault();
+        setIsOpen(false);
+      }}
+      onClick={event => {
+        if (event.target === event.currentTarget) setIsOpen(false);
+      }}
+      onKeyDown={event => {
+        if (event.key !== 'Tab') return;
+        const first = inputRef.current;
+        const last = closeRef.current;
+        if (event.shiftKey ? document.activeElement === first : document.activeElement === last) {
+          event.preventDefault();
+          (event.shiftKey ? last : first)?.focus();
+        }
+      }}
+    >
+      <div className="flex max-h-[85dvh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-neutral-200 bg-white shadow-2xl dark:border-neutral-800 dark:bg-neutral-900">
+        {/* Search Bar Input Header */}
+        <div className="relative border-b border-neutral-100 dark:border-neutral-800 p-4 shrink-0 flex items-center justify-between">
+          <div className="flex-1 flex items-center gap-3">
+            <Search className="w-5 h-5 text-neutral-400 shrink-0" />
+            <input
+              ref={inputRef}
+              type="text"
+              role="combobox"
+              aria-label="Search records and pages"
+              aria-autocomplete="list"
+              aria-controls={orderedItems.length ? "workspace-search-results" : undefined}
+              aria-expanded={orderedItems.length > 0}
+              aria-activedescendant={activeOptionId}
               onKeyDown={handleKeyDown}
-            >
-              {/* Search Bar Input Header */}
-              <div className="relative border-b border-neutral-100 dark:border-neutral-800 p-4 shrink-0 flex items-center justify-between">
-                <div className="flex-1 flex items-center gap-3">
-                  <Search className="w-5 h-5 text-neutral-400 shrink-0" />
-                  <input
-                    ref={inputRef}
-                    type="text"
-                    placeholder="Search records, grain brands, bill numbers or pages..."
-                    className="w-full bg-transparent border-none text-neutral-800 dark:text-neutral-100 text-sm outline-none placeholder-neutral-400 font-medium py-1"
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                  />
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="text-[10px] bg-neutral-100 dark:bg-neutral-800 text-neutral-500 rounded-lg px-2 py-0.5 font-bold uppercase tracking-widest hidden sm:inline-block">
-                    ESC to close
-                  </span>
-                  <button 
-                    onClick={() => setIsOpen(false)}
-                    className="p-1 text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200 rounded-full hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-all"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Scrollable Results Area */}
-              <div className="flex-1 max-h-[420px] overflow-y-auto p-2 scrollbar-thin">
-                {isLoading && filteredItems.length === 0 ? (
-                  <div className="p-12 text-center text-sm text-neutral-400 flex flex-col items-center justify-center gap-3">
-                    <div className="w-6 h-6 rounded-full border-2 border-primary border-t-transparent animate-spin" />
-                    <span>Indexing logistics ledger...</span>
-                  </div>
-                ) : filteredItems.length === 0 ? (
-                  <div className="p-12 text-center text-neutral-500 flex flex-col items-center justify-center gap-2">
-                    <BadgeAlert className="w-8 h-8 text-neutral-400 mb-1" />
-                    <p className="text-sm font-bold text-neutral-700 dark:text-neutral-300">No matches found for "{search}"</p>
-                    <p className="text-xs text-neutral-400 max-w-sm">No matched orders, items or ledger records. Try adjusting your query keywords.</p>
-                  </div>
-                ) : (
-                  <div className="space-y-4 py-2">
-                    {Object.keys(groupedItems).map((catName) => (
-                      <div key={catName} className="space-y-1">
-                        {/* Section Category Title */}
-                        <div className="flex items-center justify-between px-3 py-1.5">
-                          <span className="text-[10px] font-black text-emerald-700 dark:text-emerald-400 pointer-events-none tracking-widest uppercase">
-                            {catName}
-                          </span>
-                          <span className="text-[8px] text-neutral-400 dark:text-neutral-500 font-mono">
-                            {groupedItems[catName].length} Result{groupedItems[catName].length > 1 ? 's' : ''}
-                          </span>
-                        </div>
-
-                        {/* Section Items */}
-                        <div className="space-y-0.5">
-                          {groupedItems[catName].map((item) => {
-                            // Find flat list active index for rendering backgrounds
-                            const flatIndex = itemFlatIndices.indexOf(item.id);
-                            const isSelected = flatIndex === selectedIndex;
-                            const IconComponent = item.icon || FileText;
-
-                            return (
-                              <div
-                                key={item.id}
-                                onClick={() => handleItemSelect(item)}
-                                onMouseEnter={() => setSelectedIndex(flatIndex)}
-                                className={cn(
-                                  "w-full flex items-center justify-between gap-4 px-3.5 py-2.5 rounded-xl transition-all cursor-pointer select-none text-left",
-                                  isSelected 
-                                    ? "bg-primary text-white shadow-md shadow-primary/10 scale-[1.006]" 
-                                    : "hover:bg-neutral-50 dark:hover:bg-neutral-800/60 text-neutral-800 dark:text-neutral-200"
-                                )}
-                              >
-                                <div className="flex items-center gap-3.5 min-w-0">
-                                  <div className={cn(
-                                    "p-2 rounded-lg shrink-0 flex items-center justify-center transition-colors",
-                                    isSelected 
-                                      ? "bg-white/20 text-white" 
-                                      : "bg-neutral-100 dark:bg-neutral-800 text-neutral-500 dark:text-neutral-400"
-                                  )}>
-                                    <IconComponent className="w-4 h-4 shrink-0" />
-                                  </div>
-                                  <div className="min-w-0">
-                                    <h4 className="text-xs font-bold leading-normal truncate">
-                                      {item.title}
-                                    </h4>
-                                    {item.subtitle && (
-                                      <p className={cn(
-                                        "text-[10px] leading-normal font-medium mt-0.5 truncate",
-                                        isSelected ? "text-white/80" : "text-neutral-400 dark:text-neutral-500"
-                                      )}>
-                                        {item.subtitle}
-                                      </p>
-                                    )}
-                                  </div>
-                                </div>
-
-                                <div className="shrink-0 flex items-center gap-1.5">
-                                  {isSelected ? (
-                                    <div className="flex items-center gap-1 text-[9px] font-black uppercase tracking-widest text-white animate-fade-in">
-                                      <span>Select</span>
-                                      <CornerDownLeft className="w-3 h-3" />
-                                    </div>
-                                  ) : (
-                                    <ArrowRight className="w-3.5 h-3.5 text-neutral-300 dark:text-neutral-700 transition-transform" />
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Custom Command Bar Footer Guide */}
-              <div className="bg-neutral-50 dark:bg-neutral-900 border-t border-neutral-100 dark:border-neutral-800 p-3 shrink-0 flex items-center justify-between text-[10px] text-neutral-400 dark:text-neutral-500 select-none">
-                <div className="hidden sm:flex items-center gap-4">
-                  <span className="flex items-center gap-1 font-medium select-none">
-                    <kbd className="bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded px-1.5 py-0.5 font-mono shadow-xs">▲</kbd>
-                    <kbd className="bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded px-1.5 py-0.5 font-mono shadow-xs">▼</kbd>
-                    Navigate
-                  </span>
-                  <span className="flex items-center gap-1 font-medium select-none">
-                    <kbd className="bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded px-1.5 py-0.5 font-mono shadow-xs">Enter</kbd>
-                    Open Page
-                  </span>
-                </div>
-                <div className="flex items-center gap-1">
-                  <Command className="w-3 h-3" />
-                  <span className="font-semibold tracking-wider uppercase">Procurement OS</span>
-                </div>
-              </div>
-            </motion.div>
+              placeholder="Search records, grain brands, bill numbers or pages..."
+              className="w-full rounded-md border-none bg-transparent py-2 text-base font-medium text-neutral-800 placeholder-neutral-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary dark:text-neutral-100 dark:placeholder-neutral-300"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
           </div>
-        </>
-      )}
-    </AnimatePresence>
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] bg-neutral-100 dark:bg-neutral-800 text-neutral-500 rounded-lg px-2 py-0.5 font-bold uppercase tracking-widest hidden sm:inline-block">
+              ESC to close
+            </span>
+            <button
+              ref={closeRef}
+              type="button"
+              aria-label="Close search"
+              onClick={() => setIsOpen(false)}
+              className="p-1 text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-200 rounded-full hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-all"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Scrollable Results Area */}
+        <div className="flex-1 max-h-[420px] overflow-y-auto p-2 scrollbar-thin">
+          {isLoading && filteredItems.length === 0 ? (
+            <div className="p-12 text-center text-sm text-neutral-400 flex flex-col items-center justify-center gap-3">
+              <div className="w-6 h-6 rounded-full border-2 border-primary border-t-transparent animate-spin" />
+              <span>Indexing logistics ledger...</span>
+            </div>
+          ) : filteredItems.length === 0 ? (
+            <div className="p-12 text-center text-neutral-500 flex flex-col items-center justify-center gap-2">
+              <BadgeAlert className="w-8 h-8 text-neutral-400 mb-1" />
+              <p className="text-sm font-bold text-neutral-700 dark:text-neutral-300">No matches found for "{search}"</p>
+              <p className="text-xs text-neutral-400 max-w-sm">No matched orders, items or ledger records. Try adjusting your query keywords.</p>
+            </div>
+          ) : (
+            <div id="workspace-search-results" role="listbox" aria-label="Search results" className="space-y-4 py-2">
+              {Object.keys(groupedItems).map((catName) => (
+                <div key={catName} role="group" aria-label={catName} className="space-y-1">
+                  {/* Section Category Title */}
+                  <div className="flex items-center justify-between px-3 py-1.5">
+                    <span className="text-[10px] font-black text-emerald-700 dark:text-emerald-400 pointer-events-none tracking-widest uppercase">
+                      {catName}
+                    </span>
+                    <span className="text-[8px] text-neutral-400 dark:text-neutral-500 font-mono">
+                      {groupedItems[catName].length} Result{groupedItems[catName].length > 1 ? 's' : ''}
+                    </span>
+                  </div>
+
+                  {/* Section Items */}
+                  <div className="space-y-0.5">
+                    {groupedItems[catName].map((item) => {
+                      // Find flat list active index for rendering backgrounds
+                      const flatIndex = orderedItems.indexOf(item);
+                      const isSelected = flatIndex === activeIndex;
+                      const IconComponent = item.icon || FileText;
+
+                      return (
+                        <div
+                          key={item.id}
+                          id={'workspace-search-option-' + flatIndex}
+                          role="option"
+                          aria-selected={isSelected}
+                          onClick={() => handleItemSelect(item)}
+                          onMouseEnter={() => setSelectedIndex(flatIndex)}
+                          className={cn(
+                            "w-full flex items-center justify-between gap-4 px-3.5 py-2.5 rounded-xl transition-all cursor-pointer select-none text-left",
+                            isSelected
+                              ? "bg-primary text-white shadow-md shadow-primary/10 scale-[1.006]"
+                              : "hover:bg-neutral-50 dark:hover:bg-neutral-800/60 text-neutral-800 dark:text-neutral-200"
+                          )}
+                        >
+                          <div className="flex items-center gap-3.5 min-w-0">
+                            <div className={cn(
+                              "p-2 rounded-lg shrink-0 flex items-center justify-center transition-colors",
+                              isSelected
+                                ? "bg-white/20 text-white"
+                                : "bg-neutral-100 dark:bg-neutral-800 text-neutral-500 dark:text-neutral-400"
+                            )}>
+                              <IconComponent className="w-4 h-4 shrink-0" />
+                            </div>
+                            <div className="min-w-0">
+                              <h4 className="text-xs font-bold leading-normal truncate">
+                                {item.title}
+                              </h4>
+                              {item.subtitle && (
+                                <p className={cn(
+                                  "text-[10px] leading-normal font-medium mt-0.5 truncate",
+                                  isSelected ? "text-white/80" : "text-neutral-400 dark:text-neutral-500"
+                                )}>
+                                  {item.subtitle}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="shrink-0 flex items-center gap-1.5">
+                            {isSelected ? (
+                              <div className="flex items-center gap-1 text-[9px] font-black uppercase tracking-widest text-white animate-fade-in">
+                                <span>Select</span>
+                                <CornerDownLeft className="w-3 h-3" />
+                              </div>
+                            ) : (
+                              <ArrowRight className="w-3.5 h-3.5 text-neutral-300 dark:text-neutral-700 transition-transform" />
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Custom Command Bar Footer Guide */}
+        <div className="bg-neutral-50 dark:bg-neutral-900 border-t border-neutral-100 dark:border-neutral-800 p-3 shrink-0 flex items-center justify-between text-[10px] text-neutral-400 dark:text-neutral-500 select-none">
+          <div className="hidden sm:flex items-center gap-4">
+            <span className="flex items-center gap-1 font-medium select-none">
+              <kbd className="bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded px-1.5 py-0.5 font-mono shadow-xs">▲</kbd>
+              <kbd className="bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded px-1.5 py-0.5 font-mono shadow-xs">▼</kbd>
+              Navigate
+            </span>
+            <span className="flex items-center gap-1 font-medium select-none">
+              <kbd className="bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700 rounded px-1.5 py-0.5 font-mono shadow-xs">Enter</kbd>
+              Open Page
+            </span>
+          </div>
+          <div className="flex items-center gap-1">
+            <Command className="w-3 h-3" />
+            <span className="font-semibold tracking-wider uppercase">Procurement OS</span>
+          </div>
+        </div>
+      </div>
+    </dialog>
   );
 }

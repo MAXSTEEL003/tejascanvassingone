@@ -47,11 +47,13 @@ import {
   generatePattiBookPdf, 
   generateSinglePattiPdf,
   getLocalExportHistory,
+  subscribePattiExports,
   formatCurrencyForPdf,
   formatNumberForPdf
 } from '../utils/pattiBookManager';
 import PattiDigitalBook from '../components/PattiDigitalBook';
 import PattiFormDisplay from '../components/PattiFormDisplay';
+import PageFallback from '../components/PageFallback';
 import { cn, formatINR } from '../lib/utils';
 import { normalizeDate } from '../utils/dateUtils';
 
@@ -128,29 +130,39 @@ export default function PattiBookView() {
   }, []);
 
   // Load Cleared Payments & Export History
+  const [syncFailed, setSyncFailed] = useState(false);
+  const loadVersion = React.useRef(0);
   const loadPattiData = useCallback(async () => {
+    const version = ++loadVersion.current;
     setIsLoading(true);
     try {
       const data = await getClearedPattiRecords();
+      if (version !== loadVersion.current) return;
       setRecords(data);
       const history = getLocalExportHistory();
       setExportHistory(history);
     } catch (err) {
       console.error('Failed loading Patti Book cleared records:', err);
     } finally {
-      setIsLoading(false);
+      if (version === loadVersion.current) setIsLoading(false);
     }
   }, []);
 
   useEffect(() => {
     loadPattiData();
 
+    const stop = subscribePattiExports(() => {
+      setSyncFailed(false);
+      void loadPattiData();
+    }, () => setSyncFailed(true));
     const handleRegistryUpdated = () => loadPattiData();
     window.addEventListener('patti-registry-updated', handleRegistryUpdated);
     window.addEventListener('patti-export-recorded', handleRegistryUpdated);
     window.addEventListener('storage', handleRegistryUpdated);
 
     return () => {
+      stop();
+      ++loadVersion.current;
       window.removeEventListener('patti-registry-updated', handleRegistryUpdated);
       window.removeEventListener('patti-export-recorded', handleRegistryUpdated);
       window.removeEventListener('storage', handleRegistryUpdated);
@@ -375,7 +387,8 @@ export default function PattiBookView() {
         layout: pdfLayout
       });
 
-      // Clean anchor download (never blocked by popup blockers)
+      await recordPattiExport(targetRecords, separatePagesPerMiller, pdfLayout, result.filename, result.totalPages);
+      // Release the generated PDF only after the cloud transaction succeeds.
       const link = document.createElement('a');
       link.href = result.blobUrl;
       link.download = result.filename;
@@ -383,8 +396,7 @@ export default function PattiBookView() {
       link.click();
       document.body.removeChild(link);
 
-      // Record export in audit history (does NOT alter financial balances)
-      await recordPattiExport(targetRecords, separatePagesPerMiller, pdfLayout);
+
 
       const layoutName = pdfLayout === '1x4' ? '1×4 Stack' : '2×2 Grid';
       setExportSuccessMessage(`Downloaded ${result.filename} (${targetRecords.length} Pattis across ${result.totalPages} pages in ${layoutName} layout)`);
@@ -405,6 +417,7 @@ export default function PattiBookView() {
   const handleDownloadSinglePatti = async (patti: PattiRecordItem) => {
     try {
       const result = await generateSinglePattiPdf(patti, logoBase64);
+      await recordPattiExport([patti], false, pdfLayout, result.filename, 1);
       const link = document.createElement('a');
       link.href = result.blobUrl;
       link.download = result.filename;
@@ -412,7 +425,7 @@ export default function PattiBookView() {
       link.click();
       document.body.removeChild(link);
 
-      await recordPattiExport([patti], false, pdfLayout);
+
       setExportSuccessMessage(`Downloaded ${result.filename}`);
       await loadPattiData();
       setTimeout(() => setExportSuccessMessage(null), 4000);
@@ -455,6 +468,7 @@ export default function PattiBookView() {
 
   return (
     <div className="min-h-screen bg-slate-50/70 dark:bg-[#09090b] text-slate-900 dark:text-slate-100 p-3 sm:p-6 lg:p-8 space-y-6 admin-font font-sf">
+      {syncFailed && <p role="alert">Cloud sync unavailable. Export history may be out of date.</p>}
       {/* Feedback Alert Toast */}
       <AnimatePresence>
         {exportSuccessMessage && (
@@ -633,8 +647,8 @@ export default function PattiBookView() {
       </div>
 
       {/* Tab Navigation Strip */}
-      <div className="flex items-center justify-between border-b border-slate-200 dark:border-white/10 pb-2">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap min-w-0 items-center justify-between border-b border-slate-200 dark:border-white/10 pb-2">
+        <div className="flex flex-wrap min-w-0 items-center gap-2">
           <button
             onClick={() => setActiveTab('today')}
             className={cn(
@@ -1009,10 +1023,7 @@ export default function PattiBookView() {
             /* 2. STRUCTURED TABULAR AUDIT MATRIX VIEW */
             <div className="bg-white/90 dark:bg-[#0d1e15]/80 border border-slate-200/80 dark:border-white/10 rounded-3xl shadow-sm overflow-hidden">
               {isLoading ? (
-                <div className="py-20 text-center text-slate-400">
-                  <RefreshCw className="w-8 h-8 animate-spin mx-auto mb-2 opacity-50" />
-                  <p className="text-xs font-semibold">Loading cleared transactions...</p>
-                </div>
+                <PageFallback fullScreen={false} label="Loading transactions..." />
               ) : filteredRecords.length === 0 ? (
                 <div className="py-20 text-center text-slate-400">
                   <AlertCircle className="w-10 h-10 mx-auto mb-2 opacity-40" />

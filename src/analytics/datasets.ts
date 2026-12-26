@@ -1,6 +1,12 @@
 import { organizeArrivalSheetsByMonth, isMeaningfulRow, type ArrivalSheet } from '../utils/arrivalSheetsManager';
 import { getDeletedArrivalIds, getDeletedSheetIds } from '../lib/utils';
-import { parseOperationalDate, type OperationalPO } from '../utils/orderOperations';
+import { type OperationalPO } from '../utils/orderOperations';
+import {
+  dateKeyToUtcMidnightMs,
+  formatDateKeyIST,
+  parseCalendarOnlyDayKey,
+  resolveOrderOriginalPlacementDay,
+} from '../utils/orderChronology';
 import type { PattiRecordItem } from '../utils/pattiBookManager';
 import type {
   DataQualityReport,
@@ -402,16 +408,10 @@ export function buildArrivalDataset(input: BuildArrivalDatasetInput): ArrivalDat
       const chequeNo = extractArrivalChequeNumber(row);
       const chequeAmount = extractArrivalChequeAmount(row);
       const bank = extractArrivalBank(row);
-      const hasAnyChqDetail = chequeAmount > 0 || chequeNo !== '' || chequeDate !== '' || bank !== '';
-
       const rawStatusText = String(row.noOfDayRec ?? '').trim();
       const rawDaysText = String(row.noOfDays ?? '').trim();
       const rowStatusField = String(row.status ?? '').trim();
-      const isCleared =
-        /^(cleared|clear|paid|settled)$/i.test(rawStatusText) ||
-        /^(cleared|clear|paid|settled)$/i.test(rawDaysText) ||
-        /^(cleared|clear|paid|settled)$/i.test(rowStatusField) ||
-        hasAnyChqDetail;
+      const isCleared = /^(cleared|clear|paid|settled)$/i.test(rawStatusText || rawDaysText || rowStatusField);
 
       // Guard against legacy records where payment discount was accidentally copied into cc
       const rawCc = toFiniteNumber(row.cc ?? row.cC ?? row.commission);
@@ -508,6 +508,7 @@ export function buildArrivalDataset(input: BuildArrivalDatasetInput): ArrivalDat
         shortage,
         diffIn,
         netAmount,
+        partialPaid: !isCleared && row.paymentBaseline ? chequeAmount : 0,
         chequeAmount: isCleared && chequeAmount <= 0 ? netAmount : chequeAmount,
         chequeNo,
         chequeDate,
@@ -560,7 +561,8 @@ export function buildPoOperationsDataset(
   referenceNow: Date = new Date()
 ): NormalizedPoRecord[] {
   if (!Array.isArray(operationalOrders)) return [];
-  const todayUtc = Date.UTC(referenceNow.getFullYear(), referenceNow.getMonth(), referenceNow.getDate());
+  const todayKeyIST = formatDateKeyIST(referenceNow);
+  const todayUtc = dateKeyToUtcMidnightMs(todayKeyIST) || Date.UTC(referenceNow.getFullYear(), referenceNow.getMonth(), referenceNow.getDate());
   const dayMs = 86400000;
 
   return operationalOrders
@@ -572,23 +574,19 @@ export function buildPoOperationsDataset(
       const rate = toFiniteNumber(po.rate);
       const poValue = poQtl > 0 && rate > 0 ? poQtl * rate : 0;
 
-      const rawDateSource = po.rawOrder?.date || po.rawOrder?.placedAt || po.date;
-      const canonical = parseCanonicalDate(rawDateSource);
-      const opParsed = po.dateTimestamp ? null : parseOperationalDate(rawDateSource);
-      const ts = po.dateTimestamp || canonical.timestamp || opParsed?.timestamp || 0;
+      // Resolve PO placement date strictly from immutable placement sources (Asia/Kolkata).
+      // Never use Gmail/WhatsApp retry timestamps or fabricate today's date for ambiguous POs.
+      const rawPlacement = po.rawOrder ? resolveOrderOriginalPlacementDay(po.rawOrder) : null;
+      const derivedKey =
+        (rawPlacement && !rawPlacement.isAmbiguous && rawPlacement.dayKey) ||
+        parseCalendarOnlyDayKey(po.date) ||
+        (typeof po.dateTimestamp === 'number' && po.dateTimestamp > 0 ? formatDateKeyIST(po.dateTimestamp) : null);
 
-      let monthKey = canonical.monthKey;
-      let monthLabel = canonical.monthLabel;
-      let dateIso = canonical.iso;
-      if (!canonical.hasValidDate && ts > 0) {
-        const d = new Date(ts);
-        const y = d.getFullYear();
-        const m = d.getMonth() + 1;
-        dateIso = `${y}-${String(m).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-        const fromTs = parseCanonicalDate(dateIso);
-        monthKey = fromTs.monthKey;
-        monthLabel = fromTs.monthLabel;
-      }
+      const canonical = derivedKey ? parseCanonicalDate(derivedKey) : parseCanonicalDate('');
+      const ts = canonical.hasValidDate ? canonical.timestamp : 0;
+      const monthKey = canonical.monthKey;
+      const monthLabel = canonical.monthLabel;
+      const dateIso = canonical.iso;
 
       const ageingDays = ts > 0 ? Math.max(0, Math.floor((todayUtc - ts) / dayMs)) : null;
 

@@ -1,8 +1,21 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import {archiveOrders} from '../lib/orderArchive';
+import { receiveOrder, publishReceipt } from '../lib/receiveOrder';
+import { fetchAdmin } from '../lib/auth';
+import {
+  isOrderArrived, isOrderDelivered, isOrderDispatched, isOrderConfirmed,
+  matchesBuyerOrder, normalizeBuyerOrderSearch, type BuyerOrderStatus,
+} from '../utils/buyerOrderFilters';
+
+export { isOrderArrived, isOrderDelivered, isOrderDispatched, isOrderConfirmed } from '../utils/buyerOrderFilters';
+import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
+import { getPoEmailStatus, getPoWhatsAppStatus, recordPoDraftOpened } from '../utils/poNotificationStatus';
+import { buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
+import React, { useState, useEffect, useMemo, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
 import { 
   Package, 
+  ClipboardList,
   Truck, 
   Clock, 
   MapPin, 
@@ -45,38 +58,39 @@ import {
   PlusCircle,
   RotateCcw,
   Pencil,
-  History
+  History,
+  ArrowUpDown
 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import { cn, formatINR, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds, addDeletedPlacedOrderIds, removeDeletedPlacedOrderId, addDeletedProcurementIds, resolveBuyerProfile as resolveActiveBuyerProfile } from '../lib/utils';
-import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, markLedgerEntriesAsArrived, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, removeArrivalEntryForSubOrder, db, runPlacedOrderTransaction } from '../lib/firebase';
+import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, invalidateCollectionCache, db, runPlacedOrderTransaction, seedCollectionCache, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
+import { onAuthStateChanged } from 'firebase/auth';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard, applyWhatsAppFailureGuard } from '../utils/orderNotificationMerge';
 import {
   applySubOrderArrivalUpdate,
-  applySubOrderArrivalRevert,
+
   calculateGroupedPoTotalAmount,
   getSubOrderCompositeKey,
   resolveUniqueSubOrderIndex,
   type SubOrderArrivalSpec
 } from '../utils/arrivalOrderMerge';
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { cacheCommitted, canonical, commitArrivals } from '../lib/arrivalTransactions';
+import { collection, getDocsFromServer, onSnapshot, query, where } from 'firebase/firestore';
 import { verifyActionWithServer, getVerifiedUserRole, getValidAuthToken } from '../lib/auth';
 import { generateSupplierPOEmailHtml, generateSupplierPOA4PrintHtml, printPoDocument, resolveBuyerProfile, formatPoDate, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
-import { buildPoPdfDocument, getPoPdfFileName } from '../utils/poPdfGenerator';
-import { TC_COMPANY_LOGO_BASE64 } from '../utils/logoBase64';
-import EmailTrackingModal, { getStatusBadgeConfig } from '../components/EmailTrackingModal';
+import EmailTrackingModal from '../components/EmailTrackingModal';
 import { dispatchPurchaseOrderEmail } from '../services/poEmailClient';
 import { dispatchOrderPlacedWhatsApp } from '../lib/whatsapp';
-import SupplierPortalSyncModal from '../components/SupplierPortalSyncModal';
-import BuyerLedgerModal from '../components/BuyerLedgerModal';
-import EditPlacedOrderModal from '../components/EditPlacedOrderModal';
-import PlacedOrderChangeLogsModal from '../components/PlacedOrderChangeLogsModal';
+import { retryDurableOrderNotifications } from '../services/durableNotificationClient';
+import { sortOrdersByPlacement, sortOrdersNewestPlacementFirst, type OrderPlacementSortDirection } from '../utils/orderChronology';
 import type { CorrectionPlan } from '../services/placedOrderCorrectionService';
-import { 
-  purgeOperationalAndLedgerRecords, 
-  purgeAllOperationalAndLedgerRecords, 
+
+const SupplierPortalSyncModal = lazy(() => import('../components/SupplierPortalSyncModal'));
+const BuyerLedgerModal = lazy(() => import('../components/BuyerLedgerModal'));
+const EditPlacedOrderModal = lazy(() => import('../components/EditPlacedOrderModal'));
+const PlacedOrderChangeLogsModal = lazy(() => import('../components/PlacedOrderChangeLogsModal'));
+const OfflineOrderComposer = lazy(() => import('../components/OfflineOrderComposer'));
+import { motion, AnimatePresence } from 'motion/react';
+import {
   resolveSubOrderNumber, 
   resolveGroupedPoNumber, 
   normalizePlacedOrdersSequential, 
@@ -85,6 +99,8 @@ import {
   parseOperationalDate,
   getValidDeduplicatedPlacedOrders
 } from '../utils/orderOperations';
+import { perfMark, perfStart, perfEnd } from '../utils/perfMonitor';
+import PageFallback from '../components/PageFallback';
 
 const BUYER_PROFILES: Record<string, { address: string; gstin: string; phone: string; email: string }> = {};
 
@@ -271,65 +287,11 @@ export const getOrderBagImage = (order: any): string => {
   return '/images/keshar_kali.png';
 };
 
-export const isOrderArrived = (order: any): boolean => {
-  if (!order) return false;
-  const statusStr = String(order.status || '').toLowerCase().trim();
-  const progress = Number(order.progress) || 0;
-  if (statusStr === 'arrived' || statusStr === 'delivered' || progress >= 100) {
-    return true;
-  }
-  if (order.arrivalHistory && Array.isArray(order.arrivalHistory) && order.arrivalHistory.length > 0) {
-    const totalArrived = order.arrivalHistory.reduce((sum: number, h: any) => sum + (Number(h.qty) || 0), 0);
-    const ordered = Number(order.totalQty || order.qty) || 0;
-    if (ordered > 0 && totalArrived >= ordered) return true;
-  }
-  return false;
-};
-
-export const isOrderDelivered = (order: any): boolean => {
-  if (!order) return false;
-  const s = String(order.status || '').toLowerCase().trim();
-  const p = Number(order.progress) || 0;
-  return isOrderArrived(order) || s === 'arrived' || s === 'delivered' || s === 'unloaded' || s === 'completed' || p >= 100;
-};
-
-export const isOrderDispatched = (order: any): boolean => {
-  if (!order) return false;
-  if (isOrderDelivered(order)) return true;
-  const s = String(order.status || '').toLowerCase().trim();
-  const p = Number(order.progress) || 0;
-  const hasTruck = Boolean(order.truckNo || order.vehicleNo || order.lorryNo);
-  return s === 'in transit' || s === 'dispatched' || s === 'loaded' || s === 'partial arrival' || (p >= 50 && p < 100) || hasTruck;
-};
-
 export const isOrderApproaching = (order: any): boolean => {
   if (!order) return false;
   const s = String(order.status || '').toLowerCase().trim();
   const p = Number(order.progress) || 0;
   return s === 'out for delivery' || s === 'approaching' || (s === 'in transit' && p >= 75);
-};
-
-export const isOrderConfirmed = (order: any): boolean => {
-  if (!order) return false;
-  if (isOrderDispatched(order)) return true;
-  const s = String(order.status || '').toLowerCase().trim();
-  const p = Number(order.progress) || 0;
-  return (
-    s === 'confirmed' ||
-    s === 'accepted' ||
-    s === 'approved' ||
-    s === 'awaiting grouping' ||
-    s === 'awaiting settlement' ||
-    s === 'pending loading' ||
-    s === 'po sent' ||
-    s === 'po generated' ||
-    s === 'po dispatched' ||
-    Boolean(order.parentBatchId) ||
-    Boolean(order.isGroupedBatch) ||
-    Boolean(order.poAcknowledged) ||
-    Boolean(order.acknowledgedAt) ||
-    p >= 25
-  );
 };
 
 export const buildOrderTimelineSteps = (order: any) => {
@@ -401,41 +363,34 @@ export const buildOrderTimelineSteps = (order: any) => {
   ];
 };
 
-function MerchantOrdersView({ 
-  orders, 
-  isLoading, 
+type BuyerOrderFilters = { search: string; status: BuyerOrderStatus };
+type BuyerOrderIssue = 'session' | 'access' | 'unavailable' | 'load-more';
+const emptyBuyerOrderFilters: BuyerOrderFilters = { search: '', status: 'ALL' };
+
+function MerchantOrdersView({
+  orders,
+  isLoading,
+  issue,
+  filters,
+  onFilterChange,
   onRefresh,
-}: { 
-  orders: any[], 
-  isLoading: boolean, 
-  onRefresh: () => void,
+  onLoadMore,
+  sortOrder,
+  onSortOrderChange,
+}: {
+  orders: any[];
+  isLoading: boolean;
+  issue: BuyerOrderIssue | null;
+  filters: BuyerOrderFilters;
+  onFilterChange: (filters: BuyerOrderFilters, debounce?: boolean) => void;
+  onRefresh: () => void;
+  onLoadMore?: () => void;
+  sortOrder: OrderPlacementSortDirection;
+  onSortOrderChange: (nextSort: OrderPlacementSortDirection) => void;
 }) {
   const [expandedOrderId, setExpandedOrderId] = useState<string | null>(null);
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'PENDING' | 'CONFIRMED' | 'DISPATCHED' | 'DELIVERED'>('ALL');
-  const [searchQuery, setSearchQuery] = useState('');
   const navigate = useNavigate();
-
-  // Filtered orders list using comprehensive status checking
-  const filteredOrders = orders.filter(order => {
-    const isDelivered = isOrderDelivered(order);
-    const isDispatched = isOrderDispatched(order);
-    const isConfirmed = isOrderConfirmed(order);
-    const isPending = !isDelivered && !isDispatched && !isConfirmed;
-
-    if (statusFilter === 'PENDING' && !isPending) return false;
-    if (statusFilter === 'CONFIRMED' && !isConfirmed) return false;
-    if (statusFilter === 'DISPATCHED' && !isDispatched) return false;
-    if (statusFilter === 'DELIVERED' && !isDelivered) return false;
-
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      const matchBill = String(order.billNo ?? order.id ?? '').toLowerCase().includes(q);
-      const matchItems = String(order.items ?? order.product ?? '').toLowerCase().includes(q);
-      const matchSupplier = String(order.supplier ?? '').toLowerCase().includes(q);
-      if (!matchBill && !matchItems && !matchSupplier) return false;
-    }
-    return true;
-  });
+  const hasFilters = filters.search.trim() !== '' || filters.status !== 'ALL';
 
   const getOrderStatusPill = (statusStr: string, progress: number = 0, order?: any) => {
     if (order) {
@@ -504,20 +459,21 @@ function MerchantOrdersView({
 
       {/* Filter Pills matching Screen 7 */}
       <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
-        {[
-          { id: 'ALL', label: `All (${orders.length})` },
+        {([
+          { id: 'ALL', label: 'All' },
           { id: 'PENDING', label: 'Pending' },
           { id: 'CONFIRMED', label: 'Confirmed' },
           { id: 'DISPATCHED', label: 'Dispatched' },
           { id: 'DELIVERED', label: 'Delivered' },
-        ].map((f) => (
+        ] as const).map((f) => (
           <button
             key={f.id}
             type="button"
-            onClick={() => setStatusFilter(f.id as any)}
+            onClick={() => onFilterChange({ ...filters, status: f.id })}
+            aria-pressed={filters.status === f.id}
             className={cn(
               "px-3 py-1.5 rounded-full text-xs font-bold transition-all whitespace-nowrap cursor-pointer",
-              statusFilter === f.id
+              filters.status === f.id
                 ? "bg-[#C22424] text-white shadow-xs"
                 : "bg-white dark:bg-[#141414] text-[#111827] dark:text-neutral-300 border border-[#E5E7EB] dark:border-[#262626] hover:bg-neutral-50"
             )}
@@ -527,39 +483,76 @@ function MerchantOrdersView({
         ))}
       </div>
 
-      {/* Search Bar */}
-      <div className="relative">
-        <Search className="w-4 h-4 text-[#6B7280] absolute left-3.5 top-1/2 -translate-y-1/2" />
-        <input
-          type="text"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search by Order ID, rice variety..."
-          className="w-full pl-9 pr-4 py-2 bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-xl text-xs text-[#111827] dark:text-white outline-none focus:border-[#C22424] shadow-2xs"
-        />
+      {/* Search & Sort Bar */}
+      <div className="flex items-center gap-2">
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-[#6B7280] absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="search"
+            aria-label="Search your orders"
+            maxLength={160}
+            value={filters.search}
+            onChange={event => onFilterChange({ ...filters, search: event.target.value }, true)}
+            placeholder="Search by Order ID, rice variety..."
+            className="w-full pl-9 pr-4 py-2 bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-xl text-xs text-[#111827] dark:text-white outline-none focus:border-[#C22424] shadow-2xs"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={() => onSortOrderChange(sortOrder === 'newest' ? 'oldest' : 'newest')}
+          aria-label="Toggle order sort direction"
+          className="px-3 py-2 bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-xl text-xs font-bold text-[#111827] dark:text-neutral-200 hover:border-[#C22424] flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-2xs transition-colors"
+          title={sortOrder === 'newest' ? 'Showing Newest to Oldest' : 'Showing Oldest to Newest'}
+        >
+          <ArrowUpDown className="w-3.5 h-3.5 text-[#C22424]" />
+          <span>{sortOrder === 'newest' ? 'Newest First' : 'Oldest First'}</span>
+        </button>
       </div>
 
-      {/* Orders List matching Screen 7 Cards */}
+      {issue && (
+        <div className="space-y-3 rounded-2xl border border-outline-variant bg-surface p-5 text-on-surface">
+          <div role="alert">
+            <h2 className="text-sm font-bold">
+              {issue === 'session' ? 'Your session has expired' : issue === 'access' ? 'Order access unavailable' : issue === 'load-more' ? 'Couldn’t load more orders' : 'Couldn’t load your order history'}
+            </h2>
+            <p className="mt-1 text-sm text-secondary">
+              {issue === 'session' ? 'Sign in again to view your orders.' : issue === 'access' ? 'This account doesn’t have access to buyer orders. Contact the Broker Desk for help.' : issue === 'unavailable' && orders.length > 0 ? 'Showing your available requests. Your full order history is temporarily unavailable.' : 'Check your connection and try again.'}
+            </p>
+          </div>
+          {issue === 'access' ? (
+            <a href="tel:+919916416995" className="inline-flex min-h-11 items-center text-sm font-semibold text-primary underline underline-offset-4">Call the Broker Desk</a>
+          ) : (
+            <button
+              type="button"
+              disabled={isLoading}
+              onClick={issue === 'session' ? () => navigate('/login?portal=merchant&redirect=%2Fmy-orders') : issue === 'load-more' ? onLoadMore : onRefresh}
+              className="min-h-11 rounded-lg bg-[#C22424] px-4 text-sm font-semibold text-white disabled:opacity-60"
+            >
+              {issue === 'session' ? 'Sign in again' : 'Retry'}
+            </button>
+          )}
+        </div>
+      )}
+
       {isLoading && orders.length === 0 ? (
-        <div className="py-20 text-center space-y-3">
-          <Loader2 className="w-8 h-8 mx-auto text-[#C22424] animate-spin" />
-          <p className="text-xs font-bold text-[#6B7280]">Loading orders...</p>
-        </div>
-      ) : filteredOrders.length === 0 ? (
-        <div className="bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-2xl p-8 text-center space-y-3 shadow-xs">
-          <Package className="w-8 h-8 mx-auto text-neutral-300" />
-          <p className="text-xs font-bold text-[#6B7280]">No orders found matching this filter.</p>
-          <button
-            type="button"
-            onClick={() => navigate('/store')}
-            className="text-xs font-bold text-[#C22424] hover:underline cursor-pointer"
-          >
-            Explore Rice Catalog
-          </button>
-        </div>
+        <PageFallback fullScreen={false} label="Loading orders..." />
+      ) : orders.length === 0 ? (
+        !issue && (
+          <div className="space-y-3 rounded-2xl border border-outline-variant bg-surface p-8 text-center text-on-surface">
+            <Package aria-hidden="true" className="mx-auto size-8 text-secondary" />
+            <p role="status" className="text-sm font-semibold">{hasFilters ? 'No orders match these filters.' : 'You haven’t placed any orders yet.'}</p>
+            <button
+              type="button"
+              onClick={() => hasFilters ? onFilterChange(emptyBuyerOrderFilters) : navigate('/store')}
+              className="min-h-11 rounded-lg px-3 text-sm font-semibold text-primary underline underline-offset-4"
+            >
+              {hasFilters ? 'Clear filters' : 'Explore Rice Catalog'}
+            </button>
+          </div>
+        )
       ) : (
         <div className="space-y-3">
-          {filteredOrders.map((order) => {
+          {orders.map((order) => {
             const parseNum = (val: any): number => {
               if (typeof val === 'number') return isNaN(val) ? 0 : val;
               if (!val) return 0;
@@ -807,15 +800,22 @@ function MerchantOrdersView({
           })}
         </div>
       )}
+      {onLoadMore && issue !== 'load-more' && (
+        <button type="button" disabled={isLoading} onClick={onLoadMore}
+          className="mx-auto block rounded-xl bg-[#C22424] px-5 py-3 text-sm font-semibold text-white disabled:opacity-60">
+          {isLoading ? 'Loading…' : 'Load More Orders'}
+        </button>
+      )}
     </div>
   );
 }
 
 interface PlacedOrdersProps {
   forceMerchantView?: boolean;
+  offlineOnly?: boolean;
 }
 
-export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = {}) {
+export default function PlacedOrders({ forceMerchantView, offlineOnly = false }: PlacedOrdersProps = {}) {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
@@ -832,30 +832,28 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   );
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [currentPlacedOrders, setCurrentPlacedOrders] = useState<any[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(isMerchant);
   const [supplierFilter, setSupplierFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'arrived' | 'in_transit'>('all');
+  const [sortOrder, setSortOrder] = useState<OrderPlacementSortDirection>('newest');
+  const sortOrderRef = React.useRef<OrderPlacementSortDirection>('newest');
   const [showAutoSentBanner, setShowAutoSentBanner] = useState(false);
+  const [offlineContactOrder, setOfflineContactOrder] = useState<any>(null);
+  const [isOfflineOrderComposerOpen, setIsOfflineOrderComposerOpen] = useState(false);
 
   // Email Tracking states (Section 7, 10)
   const [selectedBuyerForLedger, setSelectedBuyerForLedger] = useState<string | null>(null);
   const [selectedOrderForTracking, setSelectedOrderForTracking] = useState<any | null>(null);
   const [selectedOrderForPortalSync, setSelectedOrderForPortalSync] = useState<any | null>(null);
   const [trackingRecordMap, setTrackingRecordMap] = useState<Record<string, any>>({});
+  const [orderSearch, setOrderSearch] = useState('');
   const [emailFilter, setEmailFilter] = useState<'all' | 'queued' | 'sent_unconfirmed' | 'delivered' | 'bounced' | 'awaiting_ack' | 'acknowledged'>('all');
   const [retryingOrderEmail, setRetryingOrderEmail] = useState<string | null>(null);
   const [retryingOrderWhatsApp, setRetryingOrderWhatsApp] = useState<string | null>(null);
 
-  const handleMarkPoEmailSent = async (orderId: string) => {
-    try {
-      await fetch(`/api/po-tracking/${encodeURIComponent(orderId)}/mark-sent`, { method: 'POST' }).catch(() => {});
-      fetchTrackingRecords();
-    } catch {}
-  };
-
   const fetchTrackingRecords = async () => {
     try {
-      const res = await fetch('/api/po-tracking?_path=/api/po-tracking', {
+      const res = await fetchAdmin('/api/po-tracking?_path=/api/po-tracking', {
         headers: { 'x-requested-path': '/api/po-tracking' }
       });
       if (res.ok) {
@@ -875,8 +873,9 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
               const updated = placed.map((p: any) => {
                 const trkRec = map[p.id];
                 if (trkRec) {
-                  const emailSent = Boolean(trkRec.status === 'Sent' || trkRec.gmailMessageId);
-                  const emailFailed = Boolean(trkRec.status === 'Failed');
+                  const trackedEmail = getPoEmailStatus({}, trkRec);
+                  const emailSent = ['Sent', 'Delivered', 'Acknowledged', 'Opened', 'Delivery unconfirmed'].includes(trackedEmail);
+                  const emailFailed = trackedEmail === 'Failed';
                   const waSent = Boolean(trkRec.whatsappSent || trkRec.whatsappMessageId || trkRec.whatsappStatus === 'Accepted' || trkRec.whatsappStatus === 'Delivered');
                   const waFailed = Boolean(trkRec.whatsappStatus === 'Failed');
                   const needsEmailUpdate = (emailSent && (!p.purchaseOrderSent || p.poEmailStatus !== 'Sent' || p.poEmailError)) || (emailFailed && p.poEmailStatus !== 'Failed');
@@ -886,7 +885,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                     return {
                       ...p,
                       purchaseOrderSent: emailSent ? true : (emailFailed ? false : p.purchaseOrderSent),
-                      purchaseOrderSentAt: trkRec.sentAt || p.purchaseOrderSentAt || (emailSent ? new Date().toISOString() : undefined),
+                      purchaseOrderSentAt: (emailSent ? trkRec.sentAt : undefined) || p.purchaseOrderSentAt,
                       poEmailStatus: emailSent ? 'Sent' : (emailFailed ? 'Failed' : p.poEmailStatus),
                       poEmailError: emailFailed ? (trkRec.error || p.poEmailError) : (emailSent ? null : p.poEmailError),
                       smtpMessageId: trkRec.gmailMessageId || p.smtpMessageId,
@@ -914,14 +913,17 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   };
 
   useEffect(() => {
-    fetchTrackingRecords();
+    // Cancel a superseded mount before starting a network request.
+    let active = true;
+    queueMicrotask(() => { if (active) void fetchTrackingRecords(); });
+    return () => { active = false; };
   }, []);
 
   const [isCheckingBounces, setIsCheckingBounces] = useState(false);
   const handleCheckBounces = async () => {
     setIsCheckingBounces(true);
     try {
-      const res = await fetch('/api/po-tracking/check-bounces');
+      const res = await fetchAdmin('/api/po-tracking/check-bounces');
       const data = await res.json();
       await fetchTrackingRecords();
       setToastMessage(`Gmail mailbox scan complete. Bounces updated: ${data.bouncesFound || 0}`);
@@ -935,6 +937,11 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   const handleRetryEmail = async (order: any, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     if (!order || !order.id) return;
+    if (isOfflinePlacedOrder(order)) {
+      setOfflineContactOrder(order);
+      return;
+    }
+
 
     setRetryingOrderEmail(order.id);
     try {
@@ -971,36 +978,60 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
 
       const emailHtml = generateSupplierPOEmailHtml(supplierName, order, subOrders);
       const poSender = order.companyEmail || localStorage.getItem('companyEmail') || 'nani@tejasc.in';
+      const poSubject = `Tejas Canvassing: Purchase Order #${order.id} - ${supplierName}`;
 
-      const dispatchRes = await dispatchPurchaseOrderEmail({
-        to: poRecipient,
-        from: poSender,
-        subject: `Tejas Canvassing: Purchase Order #${order.id} - ${supplierName}`,
-        html: emailHtml,
+      const durableRes = await retryDurableOrderNotifications({
         orderId: order.id,
         poNumber: order.id,
-        batchId: order.id,
-        supplierName: supplierName,
-        orderDetails: order,
+        channel: 'email',
+        forceResendEmail: true,
+        emailRequest: {
+          to: poRecipient,
+          from: poSender,
+          subject: poSubject,
+          html: emailHtml,
+          supplierName,
+          poNumber: order.id,
+        },
       });
 
-      if (dispatchRes.success && (dispatchRes.isLiveSent || dispatchRes.status === 'Sent')) {
+      const emailOutcome = durableRes.emailResult;
+      const isEmailSent = Boolean(emailOutcome && emailOutcome.status === 'Sent');
+      const isEmailSimulated = Boolean(emailOutcome && emailOutcome.status === 'Simulated');
+
+      if (isEmailSimulated) {
+        const emailDryRunFields = {
+          purchaseOrderSent: false,
+          poEmailStatus: 'Simulated' as const,
+          poEmailDryRun: true,
+          poEmailError: null,
+          lastEmailDispatchedAt: new Date().toISOString(),
+          smtpMessageId: emailOutcome?.messageId || null,
+        };
+        setCurrentPlacedOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...emailDryRunFields } : o));
+      } else if (isEmailSent) {
+        const nowIso = new Date().toISOString();
         const emailSuccessFields = {
           purchaseOrderSent: true,
-          purchaseOrderSentAt: new Date().toISOString(),
+          // Preserve original purchaseOrderSentAt and NEVER overwrite officialPlacedAt / placedAt / createdAt
+          purchaseOrderSentAt: order.purchaseOrderSentAt || nowIso,
+          lastEmailDispatchedAt: nowIso,
           poEmailStatus: 'Sent' as const,
           poEmailError: null,
-          smtpMessageId: dispatchRes.messageId || null,
+          smtpMessageId: emailOutcome?.messageId || order.smtpMessageId || null,
           sellerEmail: poRecipient
         };
-        await runPlacedOrderTransaction(order.id, () => ({
-          updateFields: emailSuccessFields
+        await runPlacedOrderTransaction(order.id, (currentDoc) => ({
+          updateFields: {
+            ...emailSuccessFields,
+            purchaseOrderSentAt: currentDoc?.purchaseOrderSentAt || emailSuccessFields.purchaseOrderSentAt,
+          }
         }));
         setCurrentPlacedOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...emailSuccessFields } : o));
         fetchTrackingRecords();
       } else {
-        let errorMsg = dispatchRes.error || 'Live email transmission failed.';
-        if (errorMsg.toLowerCase().includes('unauthorized') || errorMsg.toLowerCase().includes('admin privileges')) {
+        let errorMsg = emailOutcome?.error || durableRes.error || 'Live email transmission failed.';
+        if (errorMsg.toLowerCase().includes('unauthorized') || errorMsg.toLowerCase().includes('admin privileges') || durableRes.httpStatus === 401) {
           errorMsg = 'Admin authentication required. Please sign in with an authorized Admin account to dispatch purchase orders.';
         }
 
@@ -1049,26 +1080,115 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     }
   };
 
+  const handleConfirmPlacedBuyerNumber = async (order: any, sub: any) => {
+    const entered = window.prompt(`Enter the WhatsApp mobile number for ${sub.buyer}.`, getManualWhatsAppRecipient(sub));
+    if (entered === null) return;
+    const number = normalizeManualWhatsAppPhone(entered);
+    if (!number) {
+      setToastMessage('Enter a valid Indian mobile number.');
+      return;
+    }
+    const buyer = buyerRecipientKey(sub.buyer);
+    const key = getSubOrderStableKey(sub);
+    const contact = { phone: number.slice(2), whatsappRecipientBuyer: buyer };
+    try {
+      const saved = await runPlacedOrderTransaction(order.id, (current) => {
+        if (!current) return { shouldAbort: true };
+        const children = Array.isArray(current.originalOrders) && current.originalOrders.length ? current.originalOrders : null;
+        const previous = children ? children.find((item: any) => getSubOrderStableKey(item) === key) : current;
+        if (!previous || !isManualOrder(previous) || buyerRecipientKey(previous.buyer) !== buyer) return { shouldAbort: true };
+        const fields = children ? { originalOrders: children.map((item: any) => item === previous ? { ...item, ...contact } : item) } : contact;
+        return { updateFields: fields, result: fields };
+      });
+      if (!saved || saved.aborted || !saved.result) {
+        setToastMessage('The order changed. Refresh and confirm the current buyer number.');
+        return;
+      }
+      setCurrentPlacedOrders(prev => prev.map(item => item.id === order.id ? { ...item, ...saved.result } : item));
+      setToastMessage('Buyer WhatsApp number saved.');
+    } catch {
+      setToastMessage('Could not save the buyer number. Check the connection and try again.');
+    }
+  };
+
   const handleRetryWhatsApp = async (order: any, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     if (!order || !order.id) return;
+    if (isOfflinePlacedOrder(order)) {
+      setOfflineContactOrder(order);
+      return;
+    }
 
-    setRetryingOrderWhatsApp(order.id);
+
+    if (retryingOrderWhatsApp === order.id) return;
     try {
       const subs = order.originalOrders && Array.isArray(order.originalOrders) && order.originalOrders.length > 0
         ? order.originalOrders
         : [order];
 
-      const updatedSubsOutcomes = await Promise.all(subs.map(async (sub: any) => {
-        const stableKey = getSubOrderStableKey(sub);
+      const whatsappRetryPayloads = subs.map((sub: any) => {
         const buyerName = (sub.buyer || order.buyer || '').trim();
         const prof = buyerName ? resolveBuyerProfile(buyerName) : null;
         const rawPhone = String(sub.phone || (prof ? prof.phone : '') || '').replace(/\D/g, '');
         let targetPhone = '';
         if (rawPhone.length === 10) targetPhone = `91${rawPhone}`;
         else if (rawPhone.length === 12 && rawPhone.startsWith('91')) targetPhone = rawPhone;
+        if (isManualOrder(sub)) targetPhone = getManualWhatsAppRecipient(sub);
 
-        if (!targetPhone) {
+        const brand = (sub.brand || sub.product || order.brand || order.product || 'Rice').replace(/\(\d+.*$/, '').trim();
+        const qty = String(parseFloat(sub.qty || order.qty || 0) || sub.qty || order.qty || '');
+        const rate = String(parseFloat(sub.rate || order.rate || 0) || sub.rate || order.rate || '');
+
+        return {
+          to: targetPhone,
+          buyerName: buyerName || 'Valued Buyer',
+          brand,
+          qty,
+          rate,
+          poNumber: order.id,
+          subOrderId: sub.id,
+          supplierSubOrderNo: sub.supplierSubOrderNo,
+          subOrderNo: sub.subOrderNo,
+          buyerRequestNo: sub.buyerRequestNo,
+          orderNo: sub.orderNo,
+        };
+      }).filter((request: { to: string }) => Boolean(request.to));
+
+      if (whatsappRetryPayloads.length === 0) {
+        setToastMessage(missingManualWhatsAppRecipient);
+        return;
+      }
+
+      const selectedManual = subs.filter(isManualOrder);
+      if (selectedManual.length && !window.confirm(
+        `Send WhatsApp to these recipients?\n\n${whatsappRetryPayloads.map((recipient: { buyerName: string; to: string }) => `${recipient.buyerName} · +${recipient.to}`).join('\n')}`
+      )) return;
+      setRetryingOrderWhatsApp(order.id);
+
+      const durableRes = await retryDurableOrderNotifications({
+        orderId: order.id,
+        poNumber: order.id,
+        channel: 'whatsapp',
+        whatsappRequests: whatsappRetryPayloads,
+      });
+
+      if (durableRes.httpStatus === 401 || durableRes.httpStatus === 403 || (durableRes.error && durableRes.whatsappResults.length === 0)) {
+        throw new Error(durableRes.error || 'Admin authentication required to retry WhatsApp notifications.');
+      }
+
+      const updatedSubsOutcomes = subs.map((sub: any) => {
+        if (isManualOrder(sub) && !getManualWhatsAppRecipient(sub)) {
+          return { stableKey: getSubOrderStableKey(sub), subId: sub.id || null, whatsappSent: false, whatsappStatus: 'Failed' as const, whatsappError: missingManualWhatsAppRecipient };
+        }
+        const stableKey = getSubOrderStableKey(sub);
+        const match = durableRes.whatsappResults.find(
+          (w) =>
+            (sub.id && w.subOrderId === sub.id) ||
+            (sub.supplierSubOrderNo && w.supplierSubOrderNo === sub.supplierSubOrderNo) ||
+            w.jobId?.endsWith(`__${stableKey}`)
+        );
+        if (!match) {
+          const alreadyOk = sub.whatsappStatus === 'Delivered' || sub.whatsappStatus === 'Accepted' || sub.whatsappSent;
           return {
             stableKey,
             subId: sub.id || null,
@@ -1076,29 +1196,26 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
             subOrderNo: sub.subOrderNo || null,
             buyerRequestNo: sub.buyerRequestNo || null,
             orderNo: sub.orderNo || null,
-            phone: '',
-            whatsappSent: false,
-            whatsappStatus: 'Failed' as const,
-            whatsappError: `No valid 10-digit phone number found for buyer "${buyerName || 'Unknown'}"`
+            phone: sub.phone || '',
+            whatsappSent: alreadyOk,
+            whatsappStatus: alreadyOk ? (sub.whatsappStatus || 'Accepted') : ('Failed' as const),
+            whatsappError: alreadyOk ? undefined : (durableRes.error || 'No retry outcome recorded'),
+            whatsappMessageId: sub.whatsappMessageId,
+            whatsappSentAt: sub.whatsappSentAt,
           };
         }
 
-        const brand = (sub.brand || sub.product || order.brand || order.product || 'Rice').replace(/\(\d+.*$/, '').trim();
-        const qty = parseFloat(sub.qty || order.qty || 0);
-        const rate = parseFloat(sub.rate || order.rate || 0);
-        const poNum = order.id;
+        const isSimulated = match.status === 'Simulated';
+        const isAccepted = !isSimulated && (match.status === 'Accepted' || match.status === 'Sent' || match.status === 'Delivered' || match.status === 'Read');
+        const mappedStatus =
+          isSimulated
+            ? ('Simulated' as const)
+            : match.status === 'Delivered' || match.status === 'Read'
+            ? ('Delivered' as const)
+            : isAccepted
+            ? ('Accepted' as const)
+            : ('Failed' as const);
 
-        const waRes = await dispatchOrderPlacedWhatsApp({
-          phone: targetPhone,
-          buyerName: buyerName || 'Valued Buyer',
-          orderId: poNum,
-          brand,
-          qty,
-          rate,
-          poNumber: poNum
-        });
-
-        const isAccepted = waRes.success && (waRes.deliveryStatus === 'Accepted' || waRes.status === 200);
         return {
           stableKey,
           subId: sub.id || null,
@@ -1106,14 +1223,14 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           subOrderNo: sub.subOrderNo || null,
           buyerRequestNo: sub.buyerRequestNo || null,
           orderNo: sub.orderNo || null,
-          phone: targetPhone,
+          phone: match.recipient || sub.phone || '',
           whatsappSent: isAccepted,
-          whatsappStatus: waRes.deliveryStatus || (isAccepted ? ('Accepted' as const) : ('Failed' as const)),
-          whatsappError: waRes.error,
-          whatsappMessageId: waRes.messageId,
-          whatsappSentAt: isAccepted ? new Date().toISOString() : sub.whatsappSentAt
+          whatsappStatus: mappedStatus,
+          whatsappError: (isAccepted || isSimulated) ? undefined : (match.error || 'WhatsApp notification failed'),
+          whatsappMessageId: match.messageId || sub.whatsappMessageId,
+          whatsappSentAt: isAccepted ? (sub.whatsappSentAt || new Date().toISOString()) : sub.whatsappSentAt,
         };
-      }));
+      });
 
       // Atomic transaction: Read fresh document inside transaction, match sub-orders strictly by stable unique ID,
       // and update notification outcomes without overwriting concurrent sub-order modifications.
@@ -1128,12 +1245,14 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           currentDoc
         );
 
+        const isWaDryRun = durableRes.whatsappResults.length > 0 && durableRes.whatsappResults.every((w) => w.status === 'Simulated');
         const waNotificationFields = {
           originalOrders: mergedSubOrders,
-          whatsappSent: overallWaStatus === 'Delivered' || overallWaStatus === 'Accepted',
-          whatsappStatus: overallWaStatus,
-          whatsappError: overallWaError,
-          whatsappSentAt: (overallWaStatus === 'Delivered' || overallWaStatus === 'Accepted')
+          whatsappSent: isWaDryRun ? false : (overallWaStatus === 'Delivered' || overallWaStatus === 'Accepted'),
+          whatsappStatus: isWaDryRun ? ('Simulated' as const) : overallWaStatus,
+          whatsappDryRun: isWaDryRun,
+          whatsappError: isWaDryRun ? null : overallWaError,
+          whatsappSentAt: (!isWaDryRun && (overallWaStatus === 'Delivered' || overallWaStatus === 'Accepted'))
             ? (currentDoc?.whatsappSentAt || order.whatsappSentAt || new Date().toISOString())
             : (currentDoc?.whatsappSentAt || order.whatsappSentAt || null)
         };
@@ -1203,98 +1322,26 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     }
   }, []);
 
-  // Automatic Self-Healing Cleanup for accidentally cascaded sub-orders (e.g. BRI-0007 inheriting bill 1300 from BRI-0006)
-  useEffect(() => {
-    const cleanupGhostSubOrders = async () => {
-      try {
-        const cleanupKey = 'cleanup_duplicate_1300_suborders_done_v4';
-        if (sessionStorage.getItem(cleanupKey)) return;
-
-        const rawPlaced = localStorage.getItem('placed_orders');
-        if (!rawPlaced) return;
-        const orders = JSON.parse(rawPlaced);
-        if (!Array.isArray(orders)) return;
-
-        let hadModifications = false;
-        const modifiedOrders = orders.map((order: any) => {
-          if (!order.originalOrders || !Array.isArray(order.originalOrders) || order.originalOrders.length <= 1) {
-            return order;
-          }
-
-          // Check if multiple sub-orders in the same batch duplicate the exact same bill number (e.g. 1300)
-          const billCounts: { [b: string]: number } = {};
-          order.originalOrders.forEach((sub: any) => {
-            const b = (sub.billNo || sub.actualSupplierBillNo || '').trim();
-            if (b) billCounts[b] = (billCounts[b] || 0) + 1;
-          });
-
-          const duplicatedBills = Object.keys(billCounts).filter(b => billCounts[b] > 1);
-          if (duplicatedBills.length === 0) return order;
-
-          hadModifications = true;
-          const seenBills = new Set<string>();
-          const cleanedSubs = order.originalOrders.map((sub: any, sIdx: number) => {
-            const bill = (sub.billNo || sub.actualSupplierBillNo || '').trim();
-            if (!bill || !duplicatedBills.includes(bill)) return sub;
-
-            if (!seenBills.has(bill)) {
-              // Keep the first sub-order that received the bill
-              seenBills.add(bill);
-              return sub;
-            }
-
-            // Subsequent sub-orders sharing this same bill are accidental cascades! Revert them!
-            removeArrivalEntryForSubOrder(order.id, sub.id || sub.supplierSubOrderNo || `sub-${sIdx}`, bill, sub.buyer);
-            const { actualSupplierBillNo, billNo, arrivedAt, arrivedQty, settledRate, lh, lhPerQtl, lhAccepted, ...rest } = sub;
-            return {
-              ...rest,
-              isArrived: false,
-              status: 'Approved'
-            };
-          });
-
-          const remainingArrived = cleanedSubs.filter((s: any) => s.isArrived === true || s.status === 'Arrived').length;
-          return {
-            ...order,
-            status: remainingArrived === cleanedSubs.length ? 'Arrived' : (remainingArrived > 0 ? 'In Transit' : 'Approved'),
-            progress: remainingArrived === 0 ? 50 : Math.round((remainingArrived / cleanedSubs.length) * 100),
-            originalOrders: cleanedSubs
-          };
-        });
-
-        if (hadModifications) {
-          localStorage.setItem('placed_orders', JSON.stringify(modifiedOrders));
-          setCurrentPlacedOrders(modifiedOrders);
-          sessionStorage.setItem(cleanupKey, 'true');
-          modifiedOrders.forEach((o: any) => {
-            setCollectionDoc('placed_orders', o.id, o).catch(() => {});
-          });
-        } else {
-          sessionStorage.setItem(cleanupKey, 'true');
-        }
-      } catch (e) {
-        console.warn("Auto cleanup ghost sub-orders error:", e);
-      }
-    };
-
-    cleanupGhostSubOrders();
-  }, []);
+  const ordersInView = React.useMemo(
+    () => offlineOnly ? currentPlacedOrders.filter((order) => isOfflinePlacedOrder(order)) : currentPlacedOrders,
+    [currentPlacedOrders, offlineOnly],
+  );
 
   const totalVolumeAll = React.useMemo(() => {
-    return currentPlacedOrders.reduce((sum, ord) => {
+    return ordersInView.reduce((sum, ord) => {
       return sum + getPlacedOrderVolume(ord);
     }, 0);
-  }, [currentPlacedOrders]);
+  }, [ordersInView]);
 
   const totalValueAll = React.useMemo(() => {
-    return currentPlacedOrders.reduce((sum, ord) => {
+    return ordersInView.reduce((sum, ord) => {
       return sum + calculateGroupedPoTotalAmount(ord);
     }, 0);
-  }, [currentPlacedOrders]);
+  }, [ordersInView]);
 
   const allSuppliers = React.useMemo(() => {
     const suppliersSet = new Set<string>();
-    currentPlacedOrders.forEach(o => {
+    ordersInView.forEach(o => {
       if (o.supplier) {
         suppliersSet.add(o.supplier);
       }
@@ -1306,12 +1353,12 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
       }
     });
     return Array.from(suppliersSet).filter(Boolean).sort();
-  }, [currentPlacedOrders]);
+  }, [ordersInView]);
 
   const counts = React.useMemo(() => {
     let arrived = 0;
     let inTransit = 0;
-    currentPlacedOrders.forEach(o => {
+    ordersInView.forEach(o => {
       if (isOrderArrived(o)) {
         arrived++;
       } else {
@@ -1319,11 +1366,11 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
       }
     });
     return {
-      all: currentPlacedOrders.length,
+      all: ordersInView.length,
       arrived,
       inTransit
     };
-  }, [currentPlacedOrders]);
+  }, [ordersInView]);
 
   const emailCounts = React.useMemo(() => {
     let queued = 0;
@@ -1333,21 +1380,21 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     let awaitingAck = 0;
     let acknowledged = 0;
 
-    currentPlacedOrders.forEach(o => {
+    ordersInView.forEach(o => {
       const trk = trackingRecordMap[o.id];
-      const status = trk?.status || (o.purchaseOrderSent ? 'Sent' : 'Queued');
+      const status = getPoEmailStatus(o, trk);
       const acked = Boolean(trk?.acknowledgedAt);
 
       if (status === 'Queued' || status === 'Sending') queued++;
       if (status === 'Sent' || status === 'Delivery unconfirmed') sentUnconfirmed++;
       if (status === 'Delivered') delivered++;
-      if (status === 'Bounced/Failed') bounced++;
+      if (status === 'Failed') bounced++;
       if (!acked && (status === 'Sent' || status === 'Delivery unconfirmed' || status === 'Opened')) awaitingAck++;
       if (status === 'Acknowledged' || acked) acknowledged++;
     });
 
     return {
-      all: currentPlacedOrders.length,
+      all: ordersInView.length,
       queued,
       sentUnconfirmed,
       delivered,
@@ -1355,10 +1402,10 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
       awaitingAck,
       acknowledged
     };
-  }, [currentPlacedOrders, trackingRecordMap]);
+  }, [ordersInView, trackingRecordMap]);
 
   const filteredPlacedOrders = React.useMemo(() => {
-    let list = currentPlacedOrders;
+    let list = ordersInView;
 
     // Arrived status filter
     if (statusFilter === 'arrived') {
@@ -1371,7 +1418,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     if (emailFilter !== 'all') {
       list = list.filter(o => {
         const trk = trackingRecordMap[o.id];
-        const status = trk?.status || (o.purchaseOrderSent ? 'Sent' : 'Queued');
+        const status = getPoEmailStatus(o, trk);
         const acked = Boolean(trk?.acknowledgedAt);
 
         if (emailFilter === 'queued') {
@@ -1384,7 +1431,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           return status === 'Delivered';
         }
         if (emailFilter === 'bounced') {
-          return status === 'Bounced/Failed';
+          return status === 'Failed';
         }
         if (emailFilter === 'awaiting_ack') {
           return !acked && (status === 'Sent' || status === 'Delivery unconfirmed' || status === 'Opened');
@@ -1411,8 +1458,29 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         return false;
       });
     }
-    return list;
-  }, [currentPlacedOrders, statusFilter, emailFilter, supplierFilter, trackingRecordMap]);
+    const search = orderSearch.trim().toLowerCase();
+    if (search) {
+      const matches = (entry: any) => [
+        entry.id, entry.poNumber, entry.supplier, entry.buyer, entry.product,
+        entry.brand, entry.orderNo, entry.subOrderNo, entry.supplierSubOrderNo,
+      ].some((value) => String(value ?? '').toLowerCase().includes(search));
+      list = list.filter((order) =>
+        matches(order) || (Array.isArray(order.originalOrders) && order.originalOrders.some(matches)) ||
+        resolveGroupedPoNumber(order).toLowerCase().includes(search)
+      );
+    }
+    return sortOrdersByPlacement(list, sortOrder);
+  }, [ordersInView, statusFilter, emailFilter, supplierFilter, trackingRecordMap, sortOrder, orderSearch]);
+
+  const [visibleCardCount, setVisibleCardCount] = useState(30);
+  useEffect(() => {
+    setVisibleCardCount(30);
+  }, [statusFilter, emailFilter, supplierFilter, sortOrder, orderSearch]);
+
+  const displayedPlacedOrders = React.useMemo(
+    () => filteredPlacedOrders.slice(0, visibleCardCount),
+    [filteredPlacedOrders, visibleCardCount]
+  );
 
   // Modal states
   const [shareOrder, setShareOrder] = useState<any | null>(null);
@@ -1467,25 +1535,9 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   const [poLogs, setPoLogs] = useState<string[]>([]);
   const [sendingSuccess, setSendingSuccess] = useState(false);
 
-  // Load orders from Firestore + local fallback
-  const parseCustomDate = (obj: any): number => {
-    if (!obj) return 0;
-    const dateStr = obj.purchaseOrderSentAt || obj.createdAt || obj.placedAt || obj.date;
-    if (!dateStr) return 0;
-    if (typeof dateStr === 'number') return dateStr;
-    const parsed = Date.parse(dateStr);
-    if (!isNaN(parsed)) return parsed;
-    return parseOperationalDate(dateStr)?.timestamp || 0;
-  };
-
-  const sortNewestFirst = (arr: any[]) => {
-    return [...arr].sort((a: any, b: any) => {
-      const timeA = parseCustomDate(a);
-      const timeB = parseCustomDate(b);
-      if (timeA !== timeB) return timeB - timeA;
-      return String(b.id || '').localeCompare(String(a.id || ''));
-    });
-  };
+  // Sort permanently by immutable original placement time (newest first);
+  // NEVER re-sort on email/WhatsApp resend or order/ledger edits.
+  const sortNewestFirst = (arr: any[]) => sortOrdersNewestPlacementFirst(arr);
 
   const buildMerchantOrders = (
     placedList: any[], 
@@ -1788,110 +1840,29 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     return sortNewestFirst(mappedUnique);
   };
 
-  // Permanently delete a single placed order (both batch and constituent sub-orders)
-  const handleDeleteSinglePlacedOrder = async (order: any, e?: React.MouseEvent) => {
-    if (e) {
-      e.preventDefault();
-      e.stopPropagation();
-    }
-    if (!order || !order.id) return;
-
-    const displayId = String(order.id).trim().replace(/^#/, '');
-    const isConfirmed = window.confirm(
-      `Are you sure you want to permanently delete Placed Order #${displayId}?\n\nThis will remove it from Placed Orders and delete all associated records.`
-    );
-    if (!isConfirmed) return;
-
-    setIsLoading(true);
+  async function archiveSelected(selected:any[]) {
+    const ids=selected.map(o=>String(o.id||'').trim().replace(/^#/,''));
+    const ledgerIds=await archiveOrders(db,ids);
+    invalidateCollectionCache();
+    setCurrentPlacedOrders(prev=>prev.filter(o=>!ids.includes(String(o.id).replace(/^#/,''))));
     try {
-      // 1. Gather all associated IDs (the main order ID and any sub-order IDs)
-      const idsToDelete: string[] = [order.id, displayId, `#${displayId}`];
-      if (Array.isArray(order.originalOrders)) {
-        order.originalOrders.forEach((sub: any) => {
-          if (sub?.id) {
-            const subRaw = String(sub.id).trim();
-            const subNorm = subRaw.replace(/^#/, '');
-            idsToDelete.push(subRaw, subNorm, `#${subNorm}`);
-          }
-        });
+      addDeletedPlacedOrderIds(ids);
+      for(const [key,removed] of [['placed_orders',ids],['ledgers',ledgerIds]] as const) {
+        const raw=localStorage.getItem(key);
+        if(raw) localStorage.setItem(key,JSON.stringify(JSON.parse(raw).filter((r:any)=>!removed.includes(r.id))));
       }
-
-      const uniqueIdsToDelete = Array.from(new Set(idsToDelete.filter(Boolean)));
-
-      // 2. Mark permanently in deleted sets
-      addDeletedPlacedOrderIds(uniqueIdsToDelete);
-      addDeletedProcurementIds(uniqueIdsToDelete);
-
-      // 3. Delete from Firestore in placed_orders AND procurement_requests
-      const deletePromises: Promise<any>[] = [];
-      uniqueIdsToDelete.forEach(id => {
-        deletePromises.push(deleteCollectionDoc('placed_orders', id).catch(() => {}));
-        deletePromises.push(deleteCollectionDoc('procurement_requests', id).catch(() => {}));
-      });
-      await Promise.allSettled(deletePromises);
-
-      // Purge corresponding details in Pending Loadings and Ledger across Firestore & LocalStorage
-      await purgeOperationalAndLedgerRecords(uniqueIdsToDelete);
-
-      // 4. Purge from localStorage placed_orders
-      try {
-        const rawPlaced = localStorage.getItem('placed_orders');
-        if (rawPlaced) {
-          const parsed = JSON.parse(rawPlaced);
-          if (Array.isArray(parsed)) {
-            const normDelSet = new Set(uniqueIdsToDelete.map(id => String(id).trim().toLowerCase().replace(/^#/, '')));
-            const filtered = parsed.filter((item: any) => {
-              if (!item || !item.id) return false;
-              const itemNorm = String(item.id).trim().toLowerCase().replace(/^#/, '');
-              if (normDelSet.has(itemNorm)) return false;
-              if (Array.isArray(item.originalOrders)) {
-                item.originalOrders = item.originalOrders.filter((sub: any) => {
-                  const subNorm = String(sub?.id || '').trim().toLowerCase().replace(/^#/, '');
-                  return !normDelSet.has(subNorm);
-                });
-                if (item.originalOrders.length === 0 && (String(item.id).startsWith('TC-') || item.isGroupedBatch)) {
-                  return false;
-                }
-              }
-              return true;
-            });
-            localStorage.setItem('placed_orders', JSON.stringify(filtered));
-          }
-        }
-      } catch (e) {}
-
-      // 5. Purge from localStorage procurement_requests
-      try {
-        const rawProc = localStorage.getItem('procurement_requests');
-        if (rawProc) {
-          const parsed = JSON.parse(rawProc);
-          if (Array.isArray(parsed)) {
-            const normDelSet = new Set(uniqueIdsToDelete.map(id => String(id).trim().toLowerCase().replace(/^#/, '')));
-            const filtered = parsed.filter((item: any) => {
-              const itemNorm = String(item?.id || '').trim().toLowerCase().replace(/^#/, '');
-              return !normDelSet.has(itemNorm);
-            });
-            localStorage.setItem('procurement_requests', JSON.stringify(filtered));
-          }
-        }
-      } catch (e) {}
-
-      // 6. Update local state immediately
-      const normDelSet = new Set(uniqueIdsToDelete.map(id => String(id).trim().toLowerCase().replace(/^#/, '')));
-      setCurrentPlacedOrders(prev => prev.filter(o => {
-        const oNorm = String(o?.id || '').trim().toLowerCase().replace(/^#/, '');
-        return !normDelSet.has(oNorm);
-      }));
-
-      setToastMessage(`Placed order #${displayId} permanently deleted.`);
-      setTimeout(() => setToastMessage(null), 4000);
-    } catch (err) {
-      console.error(`Failed to delete placed order #${displayId}:`, err);
-      setToastMessage(`Error deleting order #${displayId}. Please try again.`);
-      setTimeout(() => setToastMessage(null), 4000);
-    } finally {
-      setIsLoading(false);
-    }
+      setToastMessage('Archived '+ids.length+' order(s).');
+    } catch {setToastMessage('Archived in cloud. Reload to refresh local records.')}
+    setTimeout(()=>setToastMessage(null),4000);
+  }
+  const handleDeleteSinglePlacedOrder = async (order:any,e?:React.MouseEvent)=>{
+    e?.preventDefault();
+    e?.stopPropagation();
+    if(!order?.id || !window.confirm('Archive order '+order.id+' and its unfulfilled ledger entries?')) return;
+    setIsLoading(true);
+    try {await archiveSelected([order])}
+    catch(err){setToastMessage(err instanceof Error?err.message:'Archive failed.')}
+    finally{setIsLoading(false)}
   };
 
   const handleDeleteWholePlacedOrders = async (e: React.FormEvent) => {
@@ -1907,118 +1878,44 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     }
 
     try {
-      // 1. Gather all order IDs and sub-order IDs currently present in state
-      const allIdsToDelete: string[] = [];
-      currentPlacedOrders.forEach(o => {
-        if (o?.id) allIdsToDelete.push(String(o.id).trim());
-        if (Array.isArray(o?.originalOrders)) {
-          o.originalOrders.forEach((sub: any) => {
-            if (sub?.id) allIdsToDelete.push(String(sub.id).trim());
-          });
-        }
-      });
-
-      // 2. Fetch all cloud placed orders and cloud procurement requests
-      const [cloudPlaced, cloudProcurements] = await Promise.all([
-        getCollectionDocs('placed_orders').catch(() => []),
-        getCollectionDocs('procurement_requests').catch(() => [])
-      ]);
-
-      (cloudPlaced || []).forEach((doc: any) => {
-        if (doc?.id) allIdsToDelete.push(String(doc.id).trim());
-        if (Array.isArray(doc?.originalOrders)) {
-          doc.originalOrders.forEach((sub: any) => {
-            if (sub?.id) allIdsToDelete.push(String(sub.id).trim());
-          });
-        }
-      });
-
-      const isApprovedStatus = (s: any) => {
-        const norm = String(s || '').trim().toLowerCase();
-        return (
-          norm === 'approved' ||
-          norm === 'accepted' ||
-          norm === 'awaiting settlement' ||
-          norm === 'confirmed' ||
-          norm === 'in transit' ||
-          norm === 'dispatched' ||
-          norm === 'arrived' ||
-          norm === 'unloaded' ||
-          norm === 'delivered' ||
-          norm === 'completed'
-        );
-      };
-
-      // Also gather approved procurement requests from Firestore
-      (cloudProcurements || []).forEach((p: any) => {
-        if (p && isApprovedStatus(p.status) && p.id) {
-          allIdsToDelete.push(String(p.id).trim());
-        }
-      });
-
-      const uniqueIdsToDelete = Array.from(new Set(allIdsToDelete.filter(Boolean)));
-
-      // 3. Persistently mark all IDs in deleted sets
-      addDeletedPlacedOrderIds(uniqueIdsToDelete);
-      addDeletedProcurementIds(uniqueIdsToDelete);
-
-      // 4. Delete all documents in placed_orders and matching procurement_requests in Firestore
-      const deletePromises: Promise<any>[] = [];
-      (cloudPlaced || []).forEach((doc: any) => {
-        if (doc?.id) deletePromises.push(deleteCollectionDoc('placed_orders', doc.id).catch(() => {}));
-      });
-      uniqueIdsToDelete.forEach(id => {
-        deletePromises.push(deleteCollectionDoc('placed_orders', id).catch(() => {}));
-        deletePromises.push(deleteCollectionDoc('procurement_requests', id).catch(() => {}));
-      });
-      await Promise.allSettled(deletePromises);
-
-      // Purge all corresponding details in Pending Loadings and Ledger
-      await purgeAllOperationalAndLedgerRecords();
-
-      // 5. Clear local storage records
-      localStorage.removeItem('placed_orders');
-      localStorage.setItem('placed_orders', '[]');
-      localStorage.setItem('placed_orders_cleared_all', 'true');
-      localStorage.setItem('cleared_placed_orders', 'true');
-      localStorage.removeItem('just_placed_order');
-
-      // Purge approved procurements from local procurement_requests
-      try {
-        const savedProc = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
-        const normDelSet = new Set(uniqueIdsToDelete.map(id => String(id).trim().toLowerCase().replace(/^#/, '')));
-        const remainingProc = savedProc.filter((p: any) => {
-          const normId = String(p?.id || '').trim().toLowerCase().replace(/^#/, '');
-          return !normDelSet.has(normId) && !isApprovedStatus(p?.status);
-        });
-        localStorage.setItem('procurement_requests', JSON.stringify(remainingProc));
-      } catch (e) {}
-
-      // Also mark pending loadings cleared flag so pending loadings reflects the wipe
-      localStorage.setItem('pending_loadings_cleared_all', 'true');
-      localStorage.setItem('cleared_pending_loadings', 'true');
-
-      // 6. Clear local state
-      setCurrentPlacedOrders([]);
+      await archiveSelected(ordersInView);
       setIsDeleteAllModalOpen(false);
       setDeletePassword('');
       setShowPassword(false);
-      setToastMessage('All placed orders have been permanently deleted.');
-      setTimeout(() => setToastMessage(null), 4000);
     } catch (err) {
-      console.error('Failed to wipe placed orders:', err);
-      setPasswordError('Error deleting records from server. Please try again.');
+      setPasswordError(err instanceof Error?err.message:'Archive failed.');
     } finally {
       setIsDeletingAll(false);
     }
   };
 
-  const loadOrders = async () => {
+  const [buyerAfter, setBuyerAfter] = useState<string | null>(null);
+  const [buyerIssue, setBuyerIssue] = useState<BuyerOrderIssue | null>(null);
+  const [buyerFilters, setBuyerFilters] = useState(emptyBuyerOrderFilters);
+  const buyerFiltersRef = React.useRef(emptyBuyerOrderFilters);
+  const buyerSearchTimer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const buyerRequest = React.useRef(0);
+  const buyerSession = React.useRef('');
+  const sessionKey = () => JSON.stringify([auth.currentUser?.uid, localStorage.getItem('userId')]);
+
+  const loadOrders = async (
+    forceRefresh = false,
+    after: string | null = null,
+    sortOrderOverride?: OrderPlacementSortDirection
+  ) => {
+    const activeSort: OrderPlacementSortDirection = sortOrderOverride ?? sortOrderRef.current;
+    const request = ++buyerRequest.current;
+    const loadStartedAt = perfStart();
+    perfMark('placed_orders:load_start');
     try {
       // Verified Buyers use the server-side buyer projection (/api/buyer/my-orders) exclusively
       // so grouped PO documents never cross the Firestore wire with sibling buyers' private fields.
       if (isMerchant) {
+        clearTimeout(buyerSearchTimer.current);
+        const { search, status } = buyerFiltersRef.current;
+        const normalizedSearch = normalizeBuyerOrderSearch(search);
         setIsLoading(true);
+        setBuyerIssue(null);
         let token: string | null = null;
         try {
           if (typeof auth.authStateReady === 'function') {
@@ -2030,26 +1927,53 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           token = (await auth.currentUser?.getIdToken().catch(() => null)) || (await getValidAuthToken());
         } catch {}
 
-        if (token) {
-          try {
-            const res = await fetch('/api/buyer/my-orders?limit=50', {
-              headers: { Authorization: `Bearer ${token}` },
-              cache: 'no-store',
-            });
-            if (res.ok) {
-              const payload = await res.json();
-              if (payload?.success && Array.isArray(payload.orders)) {
-                setCurrentPlacedOrders(payload.orders);
-                return;
-              }
-            }
-            if (res.status === 401 || res.status === 403) {
-              setCurrentPlacedOrders([]);
+        if (request !== buyerRequest.current) return;
+        const session = sessionKey();
+        const stillCurrent = () => request === buyerRequest.current && sessionKey() === session;
+        if (session !== buyerSession.current) {
+          buyerSession.current = session;
+          setCurrentPlacedOrders([]);
+          after = null;
+        }
+        if (!after) setBuyerAfter(null);
+        if (!token) {
+          setCurrentPlacedOrders([]);
+          setBuyerAfter(null);
+          setBuyerIssue('session');
+          return;
+        }
+        try {
+          const query = new URLSearchParams({ limit: '50', sortOrder: activeSort });
+          if (normalizedSearch) query.set('q', normalizedSearch);
+          if (status !== 'ALL') query.set('status', status);
+          if (after) query.set('after', after);
+          const res = await fetch(`/api/buyer/my-orders?${query}`, {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
+          });
+          if (!stillCurrent()) return;
+          if (res.ok) {
+            const payload = await res.json();
+            if (!stillCurrent()) return;
+            if (payload?.success && Array.isArray(payload.orders)) {
+              setCurrentPlacedOrders(prev => after ? [...prev, ...payload.orders] : payload.orders);
+              setBuyerAfter(payload.nextAfter ?? null);
               return;
             }
-          } catch (apiErr) {
-            console.warn('Buyer My Orders projection endpoint unavailable:', apiErr);
           }
+          if (res.status === 401 || res.status === 403) {
+            setBuyerAfter(null);
+            setCurrentPlacedOrders([]);
+            setBuyerIssue(res.status === 401 ? 'session' : 'access');
+            return;
+          }
+        } catch (apiErr) {
+          console.warn('Buyer My Orders projection endpoint unavailable:', apiErr);
+        }
+        if (!stillCurrent()) return;
+        if (after) {
+          setBuyerIssue('load-more');
+          return;
         }
 
         // Strict offline/startup fallback: own procurement_requests ONLY (never unscoped placed_orders)
@@ -2057,8 +1981,12 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         const ownProcs = await getCollectionDocs('procurement_requests', false).catch(() => []);
         const filteredOwnProcs = (ownProcs || []).filter(
           (p: any) => p && uid && (String(p.buyerId || '') === uid || String(p.userId || '') === uid)
+            && matchesBuyerOrder(p, normalizedSearch, status)
         );
-        setCurrentPlacedOrders(filteredOwnProcs);
+        if (stillCurrent()) {
+          setCurrentPlacedOrders(sortOrdersByPlacement(filteredOwnProcs, activeSort));
+          setBuyerIssue('unavailable');
+        }
         return;
       }
 
@@ -2084,11 +2012,12 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         setIsLoading(true);
       }
 
-      // 2. Fetch Firestore documents in PARALLEL with forceFresh
+      // 2. Fetch Firestore documents via SWR cache by default (reusing Dashboard's live cache in 0ms;
+      // forceRefresh=true is reserved for manual refresh and post-mutation sync).
       const [cloudPlacedRaw, cloudProcurementsRaw, cloudArrivals] = await Promise.all([
-        getCollectionDocs('placed_orders', true).catch(() => []),
-        getCollectionDocs('procurement_requests', true).catch(() => []),
-        getCollectionDocs('arrival_entries', true).catch(() => [])
+        getCollectionDocs('placed_orders', forceRefresh).catch(() => []),
+        getCollectionDocs('procurement_requests', forceRefresh).catch(() => []),
+        getCollectionDocs('arrival_entries', forceRefresh).catch(() => [])
       ]);
 
       if (cloudPlacedRaw && cloudPlacedRaw.length > 0) {
@@ -2185,53 +2114,139 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         : buildAdminOrders(mergedPlaced, mergedProc, finalArrivals);
 
       setCurrentPlacedOrders(cloudOrders);
+      perfMark('placed_orders:data_ready');
+      perfEnd('placed_orders:load', loadStartedAt, { rows: cloudOrders.length });
     } catch (e) {
       console.error('Failed to load placed orders:', e);
     } finally {
-      setIsLoading(false);
+      if (request === buyerRequest.current) setIsLoading(false);
     }
   };
 
+  const updateBuyerFilters = (filters: BuyerOrderFilters, debounce = false) => {
+    const previous = buyerFiltersRef.current;
+    buyerFiltersRef.current = filters;
+    setBuyerFilters(filters);
+    if (previous.status === filters.status &&
+        normalizeBuyerOrderSearch(previous.search) === normalizeBuyerOrderSearch(filters.search)) return;
+
+    clearTimeout(buyerSearchTimer.current);
+    buyerRequest.current++;
+    setCurrentPlacedOrders([]);
+    setBuyerAfter(null);
+    setBuyerIssue(null);
+    setIsLoading(true);
+    if (debounce) buyerSearchTimer.current = setTimeout(() => { void loadOrders(); }, 300);
+    else void loadOrders();
+  };
+
   useEffect(() => {
+    perfMark('placed_orders:mounted');
     loadOrders();
+    return () => {
+      clearTimeout(buyerSearchTimer.current);
+      buyerRequest.current++;
+    };
   }, [isMerchant]);
 
-  // Real-time Firestore listeners for immediate cross-device sync
+  // Real-time Firestore listeners for immediate cross-device sync (debounced & seeded without redundant forceFresh downloads)
   useEffect(() => {
     let isMounted = true;
     let unsubPlaced: (() => void) | null = null;
     let unsubProc: (() => void) | null = null;
+    let debounceTimer: any = null;
+    let initialPlaced = true;
+    let initialProc = true;
 
-    try {
-      const uid = auth.currentUser?.uid;
-      // Buyers never listen directly on placed_orders (multi-buyer docs blocked by Firestore rules);
-      // their procurement_requests updates re-trigger loadOrders() -> /api/buyer/my-orders.
-      const placedTarget = isMerchant
-        ? null
-        : collection(db, 'placed_orders');
-      const procTarget = isMerchant
-        ? (uid ? query(collection(db, 'procurement_requests'), where('buyerId', '==', uid)) : null)
-        : collection(db, 'procurement_requests');
+    const scheduleReload = () => {
+      if (!isMounted) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (isMounted) loadOrders(false);
+      }, 250);
+    };
 
-      if (placedTarget) {
-        unsubPlaced = onSnapshot(placedTarget, () => {
-          if (isMounted) loadOrders();
-        }, (err) => console.warn('Placed orders snapshot notice:', err?.message || err));
+    const detachListeners = () => {
+      if (unsubPlaced) {
+        unsubPlaced();
+        unsubPlaced = null;
       }
-
-      if (procTarget) {
-        unsubProc = onSnapshot(procTarget, () => {
-          if (isMounted) loadOrders();
-        }, (err) => console.warn('Procurement requests snapshot notice in PlacedOrders:', err?.message || err));
+      if (unsubProc) {
+        unsubProc();
+        unsubProc = null;
       }
-    } catch (e) {
-      console.warn('Real-time listener setup notice in PlacedOrders:', e);
-    }
+    };
+
+    const attachListeners = () => {
+      if (!isMounted || unsubPlaced || unsubProc) return;
+      try {
+        const uid = auth.currentUser?.uid;
+        if (!uid) return;
+        // Buyers never listen directly on placed_orders (multi-buyer docs blocked by Firestore rules);
+        // their procurement_requests updates re-trigger loadOrders() -> /api/buyer/my-orders.
+        const placedTarget = isMerchant
+          ? null
+          : collection(db, 'placed_orders');
+        const procTarget = isMerchant
+          ? query(collection(db, 'procurement_requests'), where('buyerId', '==', uid))
+          : collection(db, 'procurement_requests');
+
+        if (placedTarget) {
+          unsubPlaced = onSnapshot(placedTarget, (snap) => {
+            if (!isMounted) return;
+            if (!snap.metadata?.fromCache) {
+              const docs = snap.docs.map((d) => ({ id: d.id.replace(/^#/, ''), ...d.data() }));
+              seedCollectionCache('placed_orders', docs);
+            }
+            if (initialPlaced) {
+              initialPlaced = false;
+              if (snap.metadata?.fromCache) return;
+            }
+            scheduleReload();
+          }, (err) => console.warn('Placed orders snapshot notice:', err?.message || err));
+        }
+
+        if (procTarget) {
+          unsubProc = onSnapshot(procTarget, (snap) => {
+            if (!isMounted) return;
+            if (!isMerchant && !snap.metadata?.fromCache) {
+              const docs = snap.docs.map((d) => ({ id: d.id.replace(/^#/, ''), ...d.data() }));
+              seedCollectionCache('procurement_requests', docs);
+            }
+            if (initialProc) {
+              initialProc = false;
+              return;
+            }
+            scheduleReload();
+          }, (err) => console.warn('Procurement requests snapshot notice in PlacedOrders:', err?.message || err));
+        }
+      } catch (e) {
+        console.warn('Real-time listener setup notice in PlacedOrders:', e);
+      }
+    };
+
+    let unsubAuthState: (() => void) | null = null;
+    (async () => {
+      const fbAuth = await waitForAuthenticatedFirebaseUser();
+      if (!isMounted) return;
+      if (fbAuth.authenticated) {
+        attachListeners();
+      }
+      unsubAuthState = onAuthStateChanged(auth, (fbUser) => {
+        if (!isMounted) return;
+        if (fbUser) {
+          attachListeners();
+        } else {
+          detachListeners();
+        }
+      });
+    })();
 
     return () => {
       isMounted = false;
-      if (unsubPlaced) unsubPlaced();
-      if (unsubProc) unsubProc();
+      if (unsubAuthState) unsubAuthState();
+      if (debounceTimer) clearTimeout(debounceTimer);
+      detachListeners();
     };
   }, [isMerchant]);
 
@@ -2410,8 +2425,9 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     setA4PreviewSubOrders(subOrders);
   };
 
-  const handleDownloadPoPdf = (order: any, subOrders: any[]) => {
+  const handleDownloadPoPdf = async (order: any, subOrders: any[]) => {
     try {
+      const { buildPoPdfDocument, getPoPdfFileName } = await import('../utils/poPdfGenerator');
       const doc = buildPoPdfDocument(order, subOrders);
       const fileName = getPoPdfFileName(order);
       doc.save(fileName);
@@ -2582,21 +2598,31 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         batchId: poOrder.id,
         supplierName: supplierName,
         orderDetails: poOrder,
+        manualOfflineSend: isOfflinePlacedOrder(poOrder),
       });
 
       if (dispatchRes.success && (dispatchRes.isLiveSent || dispatchRes.status === 'Sent')) {
         setPoLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] Dispatch Success: PO email transmitted (${dispatchRes.method || 'SMTP'}) - ID: ${dispatchRes.messageId || 'OK'}`]);
 
+        const nowIso = new Date().toISOString();
         const emailNotificationFields = {
           purchaseOrderSent: true,
-          purchaseOrderSentAt: new Date().toISOString(),
+          purchaseOrderSentAt: poOrder.purchaseOrderSentAt || nowIso,
+          lastEmailDispatchedAt: nowIso,
           poEmailStatus: 'Sent' as const,
           poEmailError: null,
           companyEmail: poSender || 'nani@tejasc.in',
           sellerEmail: poRecipient
         };
 
-        await setCollectionDoc('placed_orders', poOrder.id, emailNotificationFields);
+        await runPlacedOrderTransaction(poOrder.id, (currentDoc) => ({
+          updateFields: {
+            ...emailNotificationFields,
+            purchaseOrderSentAt: currentDoc?.purchaseOrderSentAt || emailNotificationFields.purchaseOrderSentAt,
+          }
+        })).catch(async () => {
+          await setCollectionDoc('placed_orders', poOrder.id, emailNotificationFields);
+        });
         setCurrentPlacedOrders(prev => prev.map(o => o.id === poOrder.id ? { ...o, ...emailNotificationFields } : o));
         
         const saved = JSON.parse(localStorage.getItem('placed_orders') || '[]');
@@ -2812,83 +2838,21 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         return;
       }
 
-      // Perform concurrency-safe Firestore transaction BEFORE finalizing local cache so stale state never overwrites other buyers
-      let canonicalUpdatedOrder = localOutcome.data;
-      try {
-        const txnRes = await runPlacedOrderTransaction(orderId, (currentDoc) => {
-          return applySubOrderArrivalUpdate(currentDoc, mergeOptions);
-        });
-        if (txnRes?.aborted) {
-          setToastMessage(txnRes.abortReason || 'Arrival update aborted to prevent overwriting conflicting order data.');
-          setTimeout(() => setToastMessage(null), 5000);
-          return;
-        }
-        if (txnRes?.data) {
-          canonicalUpdatedOrder = txnRes.data;
-        } else if (txnRes === null) {
-          // Order exists locally but not yet in Firestore; persist the validated update
-          await setCollectionDoc('placed_orders', orderId, canonicalUpdatedOrder).catch(() => {});
-        }
-      } catch (txnErr) {
-        console.warn('Firestore arrival transaction notice (falling back to validated local state):', txnErr);
-      }
-
-      const resolvedTargetSubId = specs.length === 1 && targetSubId
-        ? (specs[0].id || specs[0].supplierSubOrderNo || specs[0].targetKey || targetSubId)
-        : undefined;
-
-      // 1. Update React state with the reconciled transaction result
-      setCurrentPlacedOrders(prev => {
-        const exists = prev.some(o => {
-          const oId = String(o?.id || '').trim().toLowerCase().replace(/^#/, '');
-          const oPo = String(o?.purchaseOrderNo || o?.poNumber || '').trim().toLowerCase().replace(/^#/, '');
-          return oId === normOrderId || (oPo && oPo === normOrderId);
-        });
-        if (exists) {
-          return prev.map(o => {
-            const oId = String(o?.id || '').trim().toLowerCase().replace(/^#/, '');
-            const oPo = String(o?.purchaseOrderNo || o?.poNumber || '').trim().toLowerCase().replace(/^#/, '');
-            return (oId === normOrderId || (oPo && oPo === normOrderId)) ? canonicalUpdatedOrder : o;
-          });
-        }
-        return [canonicalUpdatedOrder, ...prev];
-      });
-
-      // 2. Update localStorage IMMEDIATELY with the reconciled order
-      const saved = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-      let matched = false;
-      const updatedSaved = saved.map((o: any) => {
-        const oId = String(o?.id || '').trim().toLowerCase().replace(/^#/, '');
-        const oPo = String(o?.purchaseOrderNo || o?.poNumber || '').trim().toLowerCase().replace(/^#/, '');
-        if (oId === normOrderId || (oPo && oPo === normOrderId)) {
-          matched = true;
-          return canonicalUpdatedOrder;
-        }
-        return o;
-      });
-      if (!matched) {
-        updatedSaved.unshift(canonicalUpdatedOrder);
-      }
-      localStorage.setItem('placed_orders', JSON.stringify(updatedSaved));
-
-      // 3. Ensure local Arrival Entry logs and sheets are updated with calculated L.H and sub-order bill numbers
-      await autoCreateArrivalEntryForIncomingLog(orderId, canonicalUpdatedOrder, customQtys, customRates, billMapToUse, lhRateToUse, resolvedTargetSubId).catch(err => {
-        console.error("Arrival Registry automatic auto-creation error:", err);
-      });
-
-      // 4. Sync ledger entries in background
-      markLedgerEntriesAsArrived(orderId, canonicalUpdatedOrder, customQtys, customRates, resolvedTargetSubId).catch(err => {
-        console.error("Ledger automatic arrival sync error:", err);
-      });
-
+      const receipt = await receiveOrder(db,targetOrder.id,mergeOptions);
+      for (const name of ['arrival_entries','arrival_sheets','placed_orders','ledgers']) invalidateCollectionCache(name);
+      publishReceipt(receipt);
+      setCurrentPlacedOrders(prev => prev.map(o=>o.id===targetOrder.id?receipt.order:o));
+      window.dispatchEvent(new Event('arrival-entry-updated'));
       // Invalidate operational orders cache and notify ledger views
       invalidateOperationalOrdersCache();
       window.dispatchEvent(new Event('storage'));
 
       setToastMessage(targetSubId ? "Arrival Entry recorded for sub-order!" : "Order marked as Arrived!");
       setTimeout(() => setToastMessage(null), 4000);
+      return true;
     } catch (err) {
-      console.error("Failed to mark order as arrived:", err);
+      window.alert("Arrival unconfirmed. Refresh the order and check references before retrying.");
+      return false;
     }
   };
 
@@ -2903,53 +2867,21 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
       const orderId = order.id;
       const stableKey = getSubOrderStableKey(sub) || sub.id || sub.supplierSubOrderNo;
       const subParty = sub.buyer || 'Sub-Order';
-      const subBill = (sub.actualSupplierBillNo || sub.billNo || '').trim();
-
-      const revertOpts = {
-        subOrderId: sub.id || stableKey,
-        supplierSubOrderNo: sub.supplierSubOrderNo,
-        subOrderNo: sub.subOrderNo,
-        compositeKey: getSubOrderCompositeKey(sub),
-        billNo: subBill,
-        partyName: subParty
-      };
-
-      const localOutcome = applySubOrderArrivalRevert(order, revertOpts);
-      if (localOutcome.shouldAbort || !localOutcome.data) {
-        setToastMessage(localOutcome.abortReason || 'Cannot uniquely identify sub-order to revert.');
-        setTimeout(() => setToastMessage(null), 4000);
-        return;
-      }
-
-      let canonicalUpdatedOrder = localOutcome.data;
-      try {
-        const txnRes = await runPlacedOrderTransaction(orderId, (currentDoc) => {
-          return applySubOrderArrivalRevert(currentDoc, revertOpts);
-        });
-        if (txnRes?.aborted) {
-          setToastMessage(txnRes.abortReason || 'Revert aborted to prevent modifying wrong sub-order.');
-          setTimeout(() => setToastMessage(null), 4000);
-          return;
-        }
-        if (txnRes?.data) {
-          canonicalUpdatedOrder = txnRes.data;
-        } else if (txnRes === null) {
-          await setCollectionDoc('placed_orders', orderId, canonicalUpdatedOrder).catch(() => {});
-        }
-      } catch (err) {
-        console.error("Cloud revert placed_order transaction error:", err);
-      }
-
-      // 3. Update React state immediately
-      setCurrentPlacedOrders(prev => prev.map(o => o.id === orderId ? canonicalUpdatedOrder : o));
-
-      // 4. Update localStorage
-      const saved = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-      const updatedSaved = saved.map((o: any) => o.id === orderId ? canonicalUpdatedOrder : o);
-      localStorage.setItem('placed_orders', JSON.stringify(updatedSaved));
-
-      // 5. Remove the arrival row from sheets and Firestore
-      await removeArrivalEntryForSubOrder(orderId, stableKey || sub.id, subBill, subParty);
+      const ids = [stableKey,sub.id,sub.supplierSubOrderNo,sub.subOrderNo].filter(Boolean);
+      const arrivals = await getDocsFromServer(collection(db,'arrival_entries'));
+      const matches = arrivals.docs.filter(d => {
+        const row = d.data();
+        return canonical(row.purchaseOrderNo || row.mainPoNo).toLowerCase() === canonical(orderId).toLowerCase()
+          && ids.includes(row.subOrderId);
+      });
+      if (matches.length !== 1) throw new Error('Select an exact arrival in Arrival Entry.');
+      const target = matches[0];
+      const changes = await commitArrivals(db,[{...target.data(),id:target.id}],{kind:'delete'});
+      invalidateCollectionCache('arrival_entries');
+      invalidateCollectionCache('placed_orders');
+      setCurrentPlacedOrders(prev => prev.map(o => changes.orders.get(canonical(o.id)) ?? o));
+      cacheCommitted(changes);
+      window.dispatchEvent(new Event('arrival-entry-updated'));
 
       // Invalidate operational orders cache and notify ledger views
       invalidateOperationalOrdersCache();
@@ -3250,7 +3182,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
               </div>
               <div className="flex-1 min-w-0">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-lg font-black text-on-surface tracking-tight">Delete Whole Placed Orders</h3>
+                  <h3 className="text-lg font-black text-on-surface tracking-tight">Archive Orders in View</h3>
                   <button
                     onClick={() => {
                       setIsDeleteAllModalOpen(false);
@@ -3264,7 +3196,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                   </button>
                 </div>
                 <p className="text-xs text-secondary mt-1">
-                  Permanent action. Master authorization password verification is required to erase all placed order records.
+                  Enter the authorization password to archive eligible orders.
                 </p>
               </div>
             </div>
@@ -3274,12 +3206,12 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
               <div className="p-4 rounded-2xl bg-red-500/5 border border-red-500/20 space-y-3">
                 <div className="flex items-center gap-2 text-xs font-bold text-red-600 dark:text-red-400">
                   <AlertTriangle className="w-4 h-4 shrink-0" />
-                  <span>The following records will be permanently erased:</span>
+                  <span>Archive the orders in this view?</span>
                 </div>
                 <div className="grid grid-cols-3 gap-3 pt-1">
                   <div className="p-3 bg-surface rounded-xl border border-red-500/20 text-center">
                     <span className="text-[10px] font-bold text-secondary uppercase block">Orders</span>
-                    <span className="text-sm font-black text-on-surface font-mono mt-0.5 block">{currentPlacedOrders.length}</span>
+                    <span className="text-sm font-black text-on-surface font-mono mt-0.5 block">{ordersInView.length}</span>
                   </div>
                   <div className="p-3 bg-surface rounded-xl border border-red-500/20 text-center">
                     <span className="text-[10px] font-bold text-secondary uppercase block">Volume</span>
@@ -3291,7 +3223,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                   </div>
                 </div>
                 <p className="text-[11px] text-secondary leading-relaxed font-medium">
-                  This will purge all placed order documents from both Cloud Firestore and browser storage. This operation cannot be reversed.
+                  Linked activity or settlement history will block the entire archive.
                 </p>
               </div>
 
@@ -3355,12 +3287,12 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                   {isDeletingAll ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Deleting Whole Placed Orders...</span>
+                      <span>Archiving orders...</span>
                     </>
                   ) : (
                     <>
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span>Permanently Delete All</span>
+                      <span>Archive Orders</span>
                     </>
                   )}
                 </button>
@@ -3395,7 +3327,19 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         <MerchantOrdersView 
           orders={currentPlacedOrders} 
           isLoading={isLoading} 
-          onRefresh={loadOrders}
+          issue={buyerIssue}
+          filters={buyerFilters}
+          onFilterChange={updateBuyerFilters}
+          onRefresh={() => loadOrders(true)}
+          onLoadMore={buyerAfter ? () => loadOrders(false, buyerAfter) : undefined}
+          sortOrder={sortOrder}
+          onSortOrderChange={(nextSort) => {
+            sortOrderRef.current = nextSort;
+            setSortOrder(nextSort);
+            setCurrentPlacedOrders([]);
+            setBuyerAfter(null);
+            loadOrders(true, null, nextSort);
+          }}
         />
         {renderToast()}
       </>
@@ -3403,14 +3347,25 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
   }
 
   return (
-    <div className="p-8 space-y-8 max-w-7xl mx-auto pb-32">
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+    <div className="p-4 sm:p-8 space-y-8 max-w-7xl mx-auto pb-32">
+      <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
         <div className="space-y-1">
-          <h1 className="text-3xl font-black tracking-tight">Logistics Pipeline</h1>
-          <p className="text-secondary text-sm font-medium">Tracking and history of all procurement shipments with Firestore integration.</p>
+          <h1 className="flex items-center gap-2.5 text-3xl font-black tracking-tight">
+            {offlineOnly && <ClipboardList className="h-7 w-7 text-sky-600 dark:text-sky-400" />}
+            {offlineOnly ? 'Offline Orders' : 'Logistics Pipeline'}
+          </h1>
+          <p className="text-sm font-medium text-secondary">
+            {offlineOnly ? 'Tracking and history of offline procurement shipments.' : 'Tracking and history of all procurement shipments with Firestore integration.'}
+          </p>
         </div>
         <div className="flex items-center gap-3 flex-wrap">
-          <button 
+          {offlineOnly && (
+            <button type="button" onClick={() => setIsOfflineOrderComposerOpen(true)}
+              className="flex items-center gap-2 rounded-xl bg-sky-700 px-4 py-2 text-xs font-black uppercase tracking-wider text-white hover:bg-sky-800">
+              <PlusCircle className="size-4" /> Create Offline Order
+            </button>
+          )}
+          {!offlineOnly && <button
             type="button"
             onClick={() => {
               setIsDeleteAllModalOpen(true);
@@ -3419,22 +3374,27 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
               setShowPassword(false);
             }}
             className="flex items-center gap-2 px-4 py-2 bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 rounded-xl text-xs font-black transition-all border border-red-500/25 shadow-sm hover:border-red-500/40 cursor-pointer"
-            title="Delete Whole Placed Orders"
+            title="Archive Orders in View"
           >
             <Trash2 className="w-3.5 h-3.5 text-red-500" />
-            <span>Delete Whole Placed Orders</span>
-          </button>
+            <span>Archive Orders in View</span>
+          </button>}
           <button 
-            onClick={loadOrders}
-            className="px-4 py-2 border border-outline-variant bg-surface rounded-xl text-xs font-black uppercase tracking-wider hover:bg-surface-container transition-all text-primary flex items-center gap-2 shadow-sm cursor-pointer"
+            onClick={() => loadOrders(true)}
+            className={cn(
+              "px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2 shadow-sm cursor-pointer",
+              offlineOnly
+                ? "border border-sky-500/25 bg-sky-500/5 text-sky-700 hover:bg-sky-500/10 dark:text-sky-300"
+                : "border border-outline-variant bg-surface hover:bg-surface-container text-primary",
+            )}
           >
-            {isLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : "Refresh Pipeline"}
+            {isLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : offlineOnly ? "Refresh Offline Orders" : "Refresh Pipeline"}
           </button>
         </div>
       </div>
 
       <AnimatePresence>
-        {showAutoSentBanner && (
+        {!offlineOnly && showAutoSentBanner && (
           <motion.div
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
@@ -3467,12 +3427,15 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         initial={{ opacity: 0, y: 16, scale: 0.99 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.42, ease: [0.16, 1, 0.3, 1] }}
-        className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 liquid-glass p-4 rounded-2xl premium-border shadow-sm"
+        className={cn(
+          "flex flex-col lg:flex-row lg:items-center justify-between gap-3 liquid-glass p-3.5 sm:p-4 rounded-2xl shadow-sm",
+          "premium-border",
+        )}
       >
         {/* Status / Arrived Filter Tabs */}
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1.5 text-xs font-black text-secondary uppercase tracking-widest mr-1">
-            <Filter className="w-4 h-4 text-primary" />
+            <Filter className={cn("w-4 h-4", "text-primary")} />
             <span>Filter:</span>
           </div>
 
@@ -3485,6 +3448,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                 ? "bg-primary text-on-primary border-primary shadow-sm"
                 : "bg-surface text-secondary hover:bg-surface-container border-outline-variant/40"
             )}
+            aria-pressed={statusFilter === 'all'}
           >
             <span>All Orders</span>
             <span className={cn(
@@ -3504,6 +3468,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                 ? "bg-emerald-600 text-white border-emerald-600 shadow-md shadow-emerald-600/20"
                 : "bg-surface text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10 border-outline-variant/40"
             )}
+            aria-pressed={statusFilter === 'arrived'}
           >
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
             <span>Arrived</span>
@@ -3524,6 +3489,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                 ? "bg-amber-600 text-white border-amber-600 shadow-md shadow-amber-600/20"
                 : "bg-surface text-secondary hover:bg-surface-container border-outline-variant/40"
             )}
+            aria-pressed={statusFilter === 'in_transit'}
           >
             <Truck className="w-3.5 h-3.5 text-amber-500" />
             <span>In Transit</span>
@@ -3537,9 +3503,36 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         </div>
 
         {/* Dropdown Selectors */}
-        <div className="flex flex-wrap sm:flex-nowrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label className="relative w-full sm:w-48">
+            <Search aria-hidden="true" className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-secondary" />
+            <input
+              aria-label="Search placed orders"
+              value={orderSearch}
+              onChange={(event) => setOrderSearch(event.target.value)}
+              placeholder="Search PO, buyer, brand…"
+              className="w-full rounded-xl border border-outline-variant bg-surface-container py-2.5 pl-9 pr-3 text-xs text-on-surface focus:outline-none focus:ring-1 focus:ring-primary"
+            />
+          </label>
+          {/* Date Sort Order Dropdown */}
+          <div className="w-full sm:w-40">
+            <select
+              aria-label="Sort placed orders by date"
+              value={sortOrder}
+              onChange={(e) => {
+                const nextSort = e.target.value as OrderPlacementSortDirection;
+                sortOrderRef.current = nextSort;
+                setSortOrder(nextSort);
+              }}
+              className="w-full bg-surface-container text-on-surface text-xs font-bold px-3 py-2.5 rounded-xl border border-outline-variant focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer tracking-wider"
+            >
+              <option value="newest">Newest First</option>
+              <option value="oldest">Oldest First</option>
+            </select>
+          </div>
+
           {/* Status Dropdown Filter */}
-          <div className="w-full sm:w-48">
+          <div className="w-full sm:w-44">
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value as any)}
@@ -3553,7 +3546,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
 
           {/* Supplier Dropdown Filter */}
           {allSuppliers.length > 0 && (
-            <div className="w-full sm:w-60">
+            <div className="w-full sm:w-52">
               <select
                 value={supplierFilter}
                 onChange={(e) => setSupplierFilter(e.target.value)}
@@ -3568,6 +3561,27 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
           )}
         </div>
       </motion.div>
+
+      {(isOfflineOrderComposerOpen || offlineContactOrder) && (
+        <Suspense fallback={<PageFallback fullScreen={false} label="Opening offline order form…" />}>
+          <OfflineOrderComposer
+            supplierOptions={allSuppliers}
+            initialOrder={offlineContactOrder}
+            onClose={() => {
+              setIsOfflineOrderComposerOpen(false);
+              setOfflineContactOrder(null);
+            }}
+            onPlaced={(order) => {
+              setCurrentPlacedOrders((current) => [order, ...current.filter((item) => String(item.id) !== String(order.id))]);
+              setStatusFilter('all');
+              setOrderSearch('');
+              setSupplierFilter('all');
+              setEmailFilter('all');
+              setVisibleCardCount(30);
+            }}
+          />
+        </Suspense>
+      )}
 
       {/* PO Email Tracking Filter Sub-Bar */}
       <motion.div
@@ -3631,34 +3645,29 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
         </div>
       </motion.div>
 
-      <div className="grid grid-cols-12 gap-8 font-sans">
+      <div className="grid grid-cols-12 gap-2 sm:gap-8 font-sans">
         <div className="col-span-12 space-y-6">
-          {isLoading && currentPlacedOrders.length === 0 ? (
-            <div className="p-16 text-center select-none bg-surface border border-outline-variant rounded-2xl flex flex-col items-center justify-center gap-4">
-              <Loader2 className="w-8 h-8 text-primary animate-spin" />
-              <p className="text-sm font-bold text-secondary">Retrieving online state logs...</p>
-            </div>
-          ) : currentPlacedOrders.length === 0 ? (
+          {isLoading && ordersInView.length === 0 ? (
+            <PageFallback fullScreen={false} label="Loading orders..." />
+          ) : ordersInView.length === 0 ? (
             <div className="p-16 text-center select-none bg-surface border border-dashed border-outline-variant rounded-2xl">
-              <p className="text-sm text-secondary italic">No orders placed yet. Group active requests in the Orders view to begin.</p>
+              <p className="text-sm text-secondary italic">
+                {offlineOnly ? 'No offline POs yet. Create one here when an order was agreed outside the app.' : 'No orders placed yet. Group active requests in the Orders view to begin.'}
+              </p>
             </div>
           ) : filteredPlacedOrders.length === 0 ? (
             <div className="p-16 text-center select-none bg-surface border border-dashed border-outline-variant rounded-2xl space-y-3">
               <p className="text-xs text-secondary italic font-bold uppercase tracking-wider">
-                {statusFilter === 'arrived' && supplierFilter !== 'all'
-                  ? `No arrived shipments found for supplier "${supplierFilter}".`
-                  : statusFilter === 'arrived'
-                  ? 'No shipments with "Arrived" status found.'
-                  : statusFilter === 'in_transit'
-                  ? 'No shipments currently in transit.'
-                  : `No shipments match supplier: "${supplierFilter}"`}
+                No orders match the current filters.
               </p>
-              {(statusFilter !== 'all' || supplierFilter !== 'all') && (
+              {(statusFilter !== 'all' || supplierFilter !== 'all' || emailFilter !== 'all' || orderSearch.trim()) && (
                 <button
                   type="button"
                   onClick={() => {
                     setStatusFilter('all');
                     setSupplierFilter('all');
+                    setEmailFilter('all');
+                    setOrderSearch('');
                   }}
                   className="px-4 py-1.5 bg-primary/10 hover:bg-primary/20 text-primary rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer"
                 >
@@ -3667,20 +3676,22 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
               )}
             </div>
           ) : (
-            filteredPlacedOrders.map((order: any, idx: number) => {
+            displayedPlacedOrders.map((order: any, idx: number) => {
               const calculatedAmt = calculateGroupedPoTotalAmount(order);
               const displayTotalStr = calculatedAmt > 0 ? `₹ ${formatINR(calculatedAmt)}` : (typeof order.total === 'number' ? `₹ ${formatINR(order.total)}` : (order.total || '₹ 0'));
 
               return (
                 <motion.div 
                   key={order.id}
-                  initial={{ opacity: 0, y: 22, scale: 0.985 }}
+                  layout="position"
+                  initial={{ opacity: 0, y: 10, scale: 0.99 }}
                   animate={{ opacity: 1, y: 0, scale: 1 }}
-                  whileHover={{ y: -4, transition: { duration: 0.22, ease: "easeOut" } }}
-                  transition={{ 
-                    duration: 0.48, 
-                    delay: idx * 0.05,
-                    ease: [0.16, 1, 0.3, 1] 
+                  whileHover={{ y: -3, transition: { type: 'spring', stiffness: 360, damping: 28 } }}
+                  transition={{
+                    layout: { type: 'spring', stiffness: 320, damping: 32 },
+                    opacity: { duration: 0.2, delay: Math.min(idx, 6) * 0.018, ease: 'easeOut' },
+                    y: { type: 'spring', stiffness: 280, damping: 26, delay: Math.min(idx, 6) * 0.018 },
+                    scale: { duration: 0.2, delay: Math.min(idx, 6) * 0.018, ease: 'easeOut' },
                   }}
                   className="floating-card liquid-glass p-6 rounded-2xl flex flex-col gap-6 relative overflow-hidden group interactive-card premium-border transition-all duration-300"
                 >
@@ -3700,124 +3711,6 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                        order.status === 'In Transit' ? <Truck className="w-8 h-8 text-primary" /> : <Package className="w-8 h-8 text-secondary" />}
                     </div>
 
-                    {/* Dispatch Notification Status Icons (Mail & WhatsApp) positioned directly under the icon */}
-                    {(() => {
-                      const trk = trackingRecordMap[order.id];
-
-                      // 1. MAIL NOTIFICATION STATUS:
-                      // Green: Gmail API confirms successful email submission.
-                      // Blue: Email dispatch is currently in progress.
-                      // Red: Email dispatch failed.
-                      // Grey: Email has not been attempted.
-                      const isEmailInProgress = retryingOrderEmail === order.id || order.poEmailStatus === 'Sending' || order.poEmailStatus === 'In Progress';
-                      const isEmailSent = !isEmailInProgress && Boolean(
-                        order.poEmailStatus === 'Sent' || 
-                        trk?.status === 'Sent' || 
-                        trk?.gmailMessageId || 
-                        (order.purchaseOrderSent && order.poEmailStatus !== 'Failed' && trk?.status !== 'Failed')
-                      );
-                      const isEmailFailed = !isEmailInProgress && !isEmailSent && Boolean(
-                        order.poEmailStatus === 'Failed' || 
-                        trk?.status === 'Failed'
-                      );
-                      const emailState: 'green' | 'blue' | 'red' | 'grey' = 
-                        isEmailInProgress ? 'blue' : 
-                        isEmailSent ? 'green' : 
-                        isEmailFailed ? 'red' : 'grey';
-
-                      const emailTooltip = 
-                        emailState === 'green' ? "Gmail API confirmed: Purchase order email submitted successfully" :
-                        emailState === 'blue' ? "PO email dispatch is currently in progress..." :
-                        emailState === 'red' ? (order.poEmailError || trk?.error ? `PO email failed: ${order.poEmailError || trk?.error}` : "PO email dispatch failed") :
-                        "PO email has not been attempted";
-
-                      // 2. WHATSAPP NOTIFICATION STATUS:
-                      // Green: Meta WhatsApp Cloud API successfully accepted the message.
-                      // Blue: WhatsApp dispatch is in progress.
-                      // Red: WhatsApp dispatch failed.
-                      // Grey: WhatsApp dispatch has not been attempted.
-                      // Important: "Accepted" means accepted by Meta Cloud API; "Delivered" requires confirmed delivery webhook.
-                      const isWaInProgress = retryingOrderWhatsApp === order.id || order.whatsappStatus === 'Sending' || order.whatsappStatus === 'In Progress';
-                      const isWaDelivered = Boolean(order.whatsappStatus === 'Delivered' || trk?.whatsappStatus === 'Delivered');
-                      const isWaAccepted = !isWaInProgress && Boolean(
-                        isWaDelivered || 
-                        order.whatsappStatus === 'Accepted' || 
-                        trk?.whatsappStatus === 'Accepted' || 
-                        (order.whatsappSent && order.whatsappStatus !== 'Failed' && trk?.whatsappStatus !== 'Failed')
-                      );
-                      const isWaFailed = !isWaInProgress && !isWaAccepted && Boolean(
-                        order.whatsappStatus === 'Failed' || 
-                        trk?.whatsappStatus === 'Failed' ||
-                        (order.originalOrders && order.originalOrders.some((s: any) => s.whatsappStatus === 'Failed'))
-                      );
-                      const waState: 'green' | 'blue' | 'red' | 'grey' = 
-                        isWaInProgress ? 'blue' : 
-                        isWaAccepted ? 'green' : 
-                        isWaFailed ? 'red' : 'grey';
-
-                      const waTooltip = 
-                        waState === 'green' ? (isWaDelivered ? "Meta WhatsApp: Delivery confirmed to customer device" : "Meta WhatsApp: Message accepted by Cloud API") :
-                        waState === 'blue' ? "WhatsApp dispatch is currently in progress..." :
-                        waState === 'red' ? (order.whatsappError || trk?.whatsappError ? `WhatsApp failed: ${order.whatsappError || trk?.whatsappError}` : "WhatsApp dispatch failed") :
-                        "WhatsApp dispatch has not been attempted";
-
-                      return (
-                        <div className="flex flex-row md:flex-col items-center gap-1.5 w-auto md:w-full">
-                          {/* MAIL STATUS INDICATOR */}
-                          <div 
-                            className={cn(
-                              "w-full inline-flex items-center justify-center gap-1 py-1 px-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider border transition-all select-none cursor-default",
-                              emailState === 'green' && "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30 shadow-2xs",
-                              emailState === 'blue' && "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30 shadow-2xs animate-pulse",
-                              emailState === 'red' && "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30 shadow-2xs",
-                              emailState === 'grey' && "bg-neutral-100 dark:bg-neutral-800/40 text-neutral-400 dark:text-neutral-500 border-neutral-200 dark:border-neutral-800 opacity-60"
-                            )}
-                            title={emailTooltip}
-                          >
-                            <Mail className={cn(
-                              "w-3 h-3 shrink-0",
-                              emailState === 'green' && "text-emerald-600 dark:text-emerald-400",
-                              emailState === 'blue' && "text-blue-600 dark:text-blue-400",
-                              emailState === 'red' && "text-red-600 dark:text-red-400",
-                              emailState === 'grey' && "text-neutral-400 dark:text-neutral-500"
-                            )} />
-                            <span>Mail</span>
-                            {emailState === 'green' && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />}
-                            {emailState === 'blue' && <Loader2 className="w-2.5 h-2.5 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />}
-                            {emailState === 'red' && <span className="w-1.5 h-1.5 rounded-full bg-red-500 shrink-0" />}
-                          </div>
-
-                          {/* WHATSAPP STATUS INDICATOR */}
-                          <div 
-                            className={cn(
-                              "w-full inline-flex items-center justify-center gap-1 py-1 px-1.5 rounded-lg text-[9px] font-black uppercase tracking-wider border transition-all select-none cursor-default",
-                              waState === 'green' && "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30 shadow-2xs",
-                              waState === 'blue' && "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30 shadow-2xs animate-pulse",
-                              waState === 'red' && "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30 shadow-2xs",
-                              waState === 'grey' && "bg-neutral-100 dark:bg-neutral-800/40 text-neutral-400 dark:text-neutral-500 border-neutral-200 dark:border-neutral-800 opacity-60"
-                            )}
-                            title={waTooltip}
-                          >
-                            <svg 
-                              className={cn(
-                                "w-3 h-3 fill-current shrink-0",
-                                waState === 'green' && "text-emerald-600 dark:text-emerald-400",
-                                waState === 'blue' && "text-blue-600 dark:text-blue-400",
-                                waState === 'red' && "text-red-600 dark:text-red-400",
-                                waState === 'grey' && "text-neutral-400 dark:text-neutral-500"
-                              )} 
-                              viewBox="0 0 24 24"
-                            >
-                              <path d="M.057 24l1.687-6.163c-1.041-1.804-1.588-3.849-1.587-5.946.003-6.556 5.338-11.891 11.893-11.891 3.181.001 6.167 1.24 8.413 3.488 2.245 2.248 3.481 5.236 3.48 8.414-.003 6.557-5.338 11.892-11.893 11.892-1.99-.001-3.951-.5-5.688-1.448l-6.305 1.654zm6.597-3.807c1.676.995 3.276 1.591 5.392 1.592 5.448 0 9.886-4.434 9.889-9.885.002-5.462-4.415-9.89-9.881-9.892-5.452 0-9.887 4.434-9.889 9.884-.001 2.225.651 3.891 1.746 5.634l-.999 3.648 3.742-.981zm11.387-5.464c-.074-.124-.272-.198-.57-.347-.297-.149-1.758-.868-2.031-.967-.272-.099-.47-.149-.669.149-.198.297-.768.967-.941 1.165-.173.198-.347.223-.644.074-.297-.149-1.255-.462-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.297-.347.446-.521.151-.172.2-.296.3-.495.099-.198.05-.372-.025-.521-.075-.148-.669-1.611-.916-2.206-.242-.579-.487-.501-.669-.51l-.57-.01c-.198 0-.52.074-.792.372s-1.04 1.016-1.04 2.479 1.065 2.876 1.213 3.074c.149.198 2.095 3.2 5.076 4.487.709.306 1.263.489 1.694.626.712.226 1.36.194 1.872.118.571-.085 1.758-.719 2.006-1.413.248-.695.248-1.29.173-1.414z"/>
-                            </svg>
-                            <span className="truncate">WhatsApp</span>
-                            {waState === 'green' && <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />}
-                            {waState === 'blue' && <Loader2 className="w-2.5 h-2.5 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />}
-                            {waState === 'red' && <span className="w-1.5 h-1.5 rounded-full bg-red-500 shrink-0" />}
-                          </div>
-                        </div>
-                      );
-                    })()}
                   </div>
 
                   <div className="flex-1 space-y-4 pr-12">
@@ -3827,39 +3720,16 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                           <span className="font-mono text-primary font-black tracking-wide text-lg" title="Encrypted Confidential Purchase Order Reference">
                             {resolveGroupedPoNumber(order)}
                           </span>
+                        {isOfflinePlacedOrder(order) && (
+                          <span className="rounded-full border border-sky-500/20 bg-sky-500/10 px-2.5 py-0.5 text-[9px] font-black uppercase tracking-wider text-sky-700 dark:text-sky-300">
+                            Offline PO
+                          </span>
+                        )}
                           {order.supplierSubOrderNo && (
                             <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded bg-blue-50 dark:bg-blue-900/30 border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300" title="Supplier Sub-Order Reference">
                               {order.supplierSubOrderNo}
                             </span>
                           )}
-                          {(() => {
-                            const trk = trackingRecordMap[order.id];
-                            const status = trk?.status || (order.purchaseOrderSent || order.poEmailStatus === 'Sent' ? 'Sent' : 'Queued');
-                            const cfg = getStatusBadgeConfig(status);
-                            const supplierEmail = trk?.recipientEmail || order.sellerEmail || '';
-                            const isQueued = status === 'Queued' || status === 'Ready' || status === 'Pending';
-                            const remarksStr = order.remarks || (order.originalOrders && order.originalOrders[0]?.remarks) || 'Standard dispatch';
-                            const gmailComposeUrl = supplierEmail ? `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(supplierEmail)}&cc=nani@tejasc.in&su=${encodeURIComponent(`Tejas Canvassing: Purchase Order ${order.id} - ${order.supplier || 'Supplier'}`)}&body=${encodeURIComponent(`Official Purchase Order ${order.id}\nSupplier: ${order.supplier || 'Supplier'}\nTotal: ${order.total}\nRemarks: ${remarksStr}\n\nPlease confirm delivery.`)}` : '';
-
-                            return (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setSelectedOrderForTracking(order);
-                                }}
-                                className={cn(
-                                  "text-[10px] px-2.5 py-0.5 rounded-full font-black uppercase tracking-wider flex items-center gap-1.5 border transition-all cursor-pointer hover:opacity-90 shadow-2xs",
-                                  cfg.bg
-                                )}
-                                title="Click to view Email Delivery & Acknowledgement Tracking"
-                              >
-                                <Mail className="w-3 h-3" />
-                                <span>PO Email: {status}</span>
-                                {trk?.acknowledgedAt && <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />}
-                              </button>
-                            );
-                          })()}
                         </h3>
                         {(() => {
                           let qtyDisplay = String(order.items || '').trim();
@@ -3942,32 +3812,13 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                     {(() => {
                       const trk = trackingRecordMap[order.id];
 
-                      // 1. Supplier PO Email: Sent / Failed / Pending
-                      const emailStatus: 'Sent' | 'Failed' | 'Pending' = (() => {
-                        if (order.purchaseOrderSent || order.poEmailStatus === 'Sent' || trk?.status === 'Sent' || trk?.gmailMessageId) {
-                          return 'Sent';
-                        }
-                        if (order.poEmailStatus === 'Failed' || trk?.status === 'Failed') {
-                          return 'Failed';
-                        }
-                        return 'Pending';
-                      })();
-                      const emailError = order.poEmailError || trk?.error || '';
-
-                      // 2. Customer WhatsApp: Accepted / Delivered / Failed / Pending
-                      // NOTE: We do NOT claim delivery solely because Meta accepted a message.
-                      const waStatus: 'Accepted' | 'Delivered' | 'Failed' | 'Pending' = (() => {
-                        if (order.whatsappStatus === 'Delivered' || trk?.whatsappStatus === 'Delivered') {
-                          return 'Delivered';
-                        }
-                        if (order.whatsappStatus === 'Accepted' || trk?.whatsappStatus === 'Accepted' || (order.whatsappSent && !order.whatsappStatus)) {
-                          return 'Accepted';
-                        }
-                        if (order.whatsappStatus === 'Failed' || trk?.whatsappStatus === 'Failed') {
-                          return 'Failed';
-                        }
-                        return 'Pending';
-                      })();
+                      const emailStatus = getPoEmailStatus(order, trk, retryingOrderEmail === order.id);
+                      const emailError = order.poEmailError || trk?.failureReason || trk?.error || '';
+                      const recipients = order.originalOrders?.length ? order.originalOrders : [order];
+                      const allMissingManualNumbers = recipients.every((item: any) => isManualOrder(item) && !getManualWhatsAppRecipient(item));
+                      const trackedWhatsAppStatus = getPoWhatsAppStatus(order, trk, retryingOrderWhatsApp === order.id);
+                      const waStatus = allMissingManualNumbers && ['Failed', 'Queued', 'Not attempted'].includes(trackedWhatsAppStatus)
+                        ? 'Unavailable' : trackedWhatsAppStatus;
                       const waError = order.whatsappError || trk?.whatsappError || '';
 
                       const activeEmailError = emailStatus === 'Failed' ? (emailError || 'PO email dispatch failed') : '';
@@ -3990,8 +3841,8 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                         return '';
                       })();
 
-                      const canRetryEmail = emailStatus !== 'Sent';
-                      const canRetryWhatsApp = waStatus !== 'Delivered' && waStatus !== 'Accepted';
+                      const canRetryEmail = ['Queued', 'Failed', 'Not attempted', 'Simulated'].includes(emailStatus);
+                      const canRetryWhatsApp = ['Queued', 'Failed', 'Not attempted', 'Simulated'].includes(waStatus);
 
                       return (
                         <div className="bg-surface-container-low/70 dark:bg-neutral-900/50 p-3.5 rounded-xl border border-outline-variant/30 space-y-2.5">
@@ -4007,11 +3858,13 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                                 "inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border shadow-2xs",
                                 emailStatus === 'Sent'
                                   ? "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30"
+                                  : emailStatus === 'Simulated'
+                                  ? "bg-violet-500/10 text-violet-700 dark:text-violet-300 border-violet-500/30"
                                   : emailStatus === 'Failed'
                                   ? "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30"
                                   : "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30"
                               )}
-                              title={emailError ? `Supplier PO Email: ${emailStatus} - ${emailError}` : `Supplier PO Email: ${emailStatus}`}
+                              title={emailStatus === 'Simulated' ? 'Preview Dry-Run: Supplier PO Email simulated (not actually sent)' : emailError ? `Supplier PO Email: ${emailStatus} - ${emailError}` : `Supplier PO Email: ${emailStatus}`}
                               >
                                 <Mail className="w-3 h-3" />
                                 <span>PO Email: {emailStatus}</span>
@@ -4026,11 +3879,13 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                                   ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
                                   : waStatus === 'Accepted'
                                   ? "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30"
+                                  : waStatus === 'Simulated'
+                                  ? "bg-violet-500/10 text-violet-700 dark:text-violet-300 border-violet-500/30"
                                   : waStatus === 'Failed'
                                   ? "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30"
                                   : "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30"
                               )}
-                              title={waError ? `Customer WhatsApp: ${waStatus} - ${waError}` : `Customer WhatsApp: ${waStatus}`}
+                              title={waStatus === 'Simulated' ? 'Preview Dry-Run: Customer WhatsApp simulated (not actually sent)' : waError ? `Customer WhatsApp: ${waStatus} - ${waError}` : `Customer WhatsApp: ${waStatus}`}
                               >
                                 <MessageSquare className="w-3 h-3" />
                                 <span>Customer WhatsApp: {waStatus}</span>
@@ -4039,6 +3894,10 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                                 {waStatus === 'Failed' && <XCircle className="w-2.5 h-2.5 text-red-600 dark:text-red-400" />}
                               </span>
                             </div>
+
+                            {waStatus === 'Unavailable' && (
+                              <p className="text-xs text-secondary">{missingManualWhatsAppRecipient}</p>
+                            )}
 
                             {/* Retry Buttons */}
                             <div className="flex items-center gap-2">
@@ -4320,7 +4179,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                           type="button"
                           onClick={(e) => handleDeleteSinglePlacedOrder(order, e)}
                           className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-500/10 hover:bg-red-600 text-red-600 dark:text-red-400 hover:text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all border border-red-500/20 shadow-2xs cursor-pointer"
-                          title={`Permanently delete placed order #${String(order.id).replace(/^#/, '')}`}
+                          title={`Archive placed order #${String(order.id).replace(/^#/, '')}`}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                           Delete
@@ -4533,13 +4392,23 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                                        const subBuyer = (sub.buyer || order.buyer || '').trim();
                                        const prof = subBuyer ? resolveBuyerProfile(subBuyer) : null;
                                        const rawPhone = (sub.phone || '').replace(/[^0-9]/g, '');
-                                       const cleanPhone = (rawPhone.length >= 10 && rawPhone !== '9845012345' && rawPhone !== '9845000000')
+                                       const manual = isManualOrder(sub);
+                                       const cleanPhone = manual ? getManualWhatsAppRecipient(sub) : (rawPhone.length >= 10 && rawPhone !== '9845012345' && rawPhone !== '9845000000')
                                          ? (rawPhone.length === 10 ? `91${rawPhone}` : rawPhone)
                                          : (prof?.phone ? (prof.phone.length === 10 ? `91${prof.phone}` : prof.phone) : '');
                                        const subItemBrand = (subBrand || 'Rice').replace(/\(\d+.*$/, '').trim();
                                        const waMsg = encodeURIComponent(
                                          `Hello ${subBuyer},\n\nOrder placed successfully.\n\nBrand: ${subItemBrand}\nQuantity: ${subQty.toFixed(2)} QTL\nRate: ₹${formatINR(subRate)}/QTL\n\nThank you,\nTejas Canvassing`
                                        );
+
+                                       if (manual && !cleanPhone) {
+                                         return (
+                                           <button type="button" onClick={() => handleConfirmPlacedBuyerNumber(order, sub)}
+                                             className="rounded-lg border border-outline-variant px-3 py-2 text-xs font-semibold text-on-surface">
+                                             Add WhatsApp number
+                                           </button>
+                                         );
+                                       }
 
                                        return (
                                          <div className="flex flex-col items-end gap-1 shrink-0">
@@ -4550,6 +4419,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                                              rel="noopener noreferrer"
                                              onClick={(e) => {
                                                e.stopPropagation();
+                                               if (manual && cleanPhone && !window.confirm(`Open WhatsApp for ${subBuyer} at +${cleanPhone}?`)) e.preventDefault();
                                                if (!cleanPhone) {
                                                  e.preventDefault();
                                                  alert(`No valid phone number found for buyer "${subBuyer || 'Buyer'}".`);
@@ -4582,6 +4452,29 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
               </motion.div>
               );
             })
+          )}
+          {filteredPlacedOrders.length > displayedPlacedOrders.length && (
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 p-4 rounded-2xl bg-surface-container-low border border-outline-variant/30">
+              <span className="text-xs font-semibold text-secondary">
+                Showing {displayedPlacedOrders.length} of {filteredPlacedOrders.length} placed purchase orders
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setVisibleCardCount((c) => c + 40)}
+                  className="px-4 py-1.5 rounded-xl bg-primary text-white text-xs font-bold hover:opacity-90 transition-all cursor-pointer"
+                >
+                  Load +40 More
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVisibleCardCount(filteredPlacedOrders.length)}
+                  className="px-4 py-1.5 rounded-xl bg-surface border border-outline-variant text-xs font-bold text-on-surface hover:bg-surface-container transition-all cursor-pointer"
+                >
+                  Show All ({filteredPlacedOrders.length})
+                </button>
+              </div>
+            </div>
           )}
         </div>
       </div>
@@ -4729,7 +4622,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-surface border border-outline-variant w-full max-w-5xl rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
+              className="bg-surface border border-outline-variant w-full max-w-5xl rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[calc(100dvh-2rem)]"
             >
               <div className="p-6 border-b border-outline-variant flex items-center justify-between shrink-0">
                 <div className="flex items-center gap-2.5">
@@ -4767,7 +4660,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                             value={poSender}
                             onChange={(e) => setPoSender(e.target.value)}
                             placeholder="nani@tejasc.in"
-                            className="w-full pl-10 pr-4 py-2.5 bg-surface border border-outline-variant rounded-xl text-xs font-bold outline-none focus:border-primary focus:ring-2 focus:ring-primary/10"
+                            className="w-full pl-10 pr-4 py-2.5 bg-surface text-on-surface border border-outline-variant rounded-xl text-xs font-bold outline-none focus:border-primary focus:ring-2 focus:ring-primary/10"
                           />
                         </div>
                       </div>
@@ -4794,7 +4687,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                             onChange={(e) => setPoRecipient(e.target.value)}
                             placeholder="e.g. saitejapbrm@gmail.com"
                             className={cn(
-                              "w-full pl-10 pr-4 py-2.5 bg-surface border rounded-xl text-xs font-bold outline-none focus:ring-2",
+                              "w-full pl-10 pr-4 py-2.5 bg-surface text-on-surface border rounded-xl text-xs font-bold outline-none focus:ring-2",
                               !isAuthenticSupplierEmail(poRecipient)
                                 ? "border-amber-500/60 focus:border-amber-500 focus:ring-amber-500/10"
                                 : "border-outline-variant focus:border-primary focus:ring-primary/10"
@@ -4817,7 +4710,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                         value={poSubject}
                         onChange={(e) => setPoSubject(e.target.value)}
                         placeholder="Subject"
-                        className="w-full px-4 py-2.5 bg-surface border border-outline-variant rounded-xl text-xs font-bold outline-none focus:border-primary focus:ring-2 focus:ring-primary/10"
+                        className="w-full px-4 py-2.5 bg-surface text-on-surface border border-outline-variant rounded-xl text-xs font-bold outline-none focus:border-primary focus:ring-2 focus:ring-primary/10"
                       />
                     </div>
 
@@ -5093,8 +4986,10 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                 )}
               </div>
 
-              <div className="p-6 bg-surface-container border-t border-outline-variant shrink-0 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="p-3 sm:p-6 bg-surface-container border-t border-outline-variant shrink-0 flex flex-col gap-3">
+                <details className="text-sm text-on-surface">
+                  <summary className="cursor-pointer font-semibold">Other ways to send</summary>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
                   {(() => {
                     const phoneVal = (poOrder?.phone || localStorage.getItem('userPhone') || '').replace(/[^0-9]/g, '');
                     const waDigits = phoneVal.length === 10 ? `91${phoneVal}` : phoneVal;
@@ -5118,12 +5013,13 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                         </a>
                         <a
                           href={gmailUrl}
+                          onClick={() => recordPoDraftOpened(poOrder.id)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="px-3.5 py-2.5 bg-rose-600/10 hover:bg-rose-600/20 text-rose-700 dark:text-rose-300 rounded-xl text-xs font-bold transition-all border border-rose-500/30 flex items-center gap-1.5 no-underline"
                         >
                           <Mail className="w-4 h-4 text-rose-600" />
-                          Open Gmail
+                          Open draft in Gmail
                         </a>
                         <a
                           href={mailtoUrl}
@@ -5135,10 +5031,11 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                       </>
                     );
                   })()}
-                </div>
+                  </div>
+                </details>
 
                 {!sendingSuccess ? (
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={handlePrintPO}
@@ -5156,33 +5053,21 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                     >
                       Cancel
                     </button>
-                    {poRecipient && (
-                      <a
-                        href={`https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(poRecipient)}&cc=nani@tejasc.in&su=${encodeURIComponent(poSubject)}&body=${encodeURIComponent(`Official Purchase Order ${poOrder.id}\nSupplier: ${poOrder.supplier || 'Supplier'}\nTotal: ${poOrder.total || ''}\nRemarks: ${poOrder.remarks || 'Standard dispatch'}\n\nPlease confirm delivery.`)}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="px-4 py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md flex items-center gap-1.5 cursor-pointer no-underline"
-                        title="Open prefilled official PO draft in Gmail Web Compose"
-                      >
-                        <Mail className="w-4 h-4" />
-                        Open in Gmail
-                      </a>
-                    )}
                     <button
                       type="button"
                       onClick={handleSendPO}
-                      className="px-5 py-2.5 bg-primary hover:bg-primary/95 text-white rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md shadow-primary/15 flex items-center gap-2 cursor-pointer"
+                      className="order-first w-full justify-center sm:order-none sm:w-auto px-5 min-h-11 py-2.5 bg-primary hover:bg-primary/95 text-on-primary rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md shadow-primary/15 flex items-center gap-2 cursor-pointer"
                       disabled={isSendingPO || !poRecipient}
                     >
                       {isSendingPO ? (
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" />
-                          Dispatching (SMTP & Phone)...
+                          Sending PO email…
                         </>
                       ) : (
                         <>
                           <Send className="w-4 h-4" />
-                          Dispatch Official PO
+                          Send PO email
                         </>
                       )}
                     </button>
@@ -5717,7 +5602,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                     onClick={async () => {
                       const orderId = arrivalConfirmOrder.id;
                       const lhRate = vehicleLhAccepted ? (parseFloat(vehicleLhRate) || 0) : 0;
-                      await handleMarkAsArrived(
+                      if (!await handleMarkAsArrived(
                         orderId, 
                         arrivalQuantities, 
                         arrivalRates, 
@@ -5725,7 +5610,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                         lhRate,
                         vehicleLhAccepted,
                         arrivalTargetSubId || undefined
-                      );
+                      )) return;
                       setArrivalConfirmOrder(null);
                       setArrivalTargetSubId(null);
                     }}
@@ -5739,7 +5624,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                     onClick={async () => {
                       const orderId = arrivalConfirmOrder.id;
                       const lhRate = vehicleLhAccepted ? (parseFloat(vehicleLhRate) || 0) : 0;
-                      await handleMarkAsArrived(
+                      if (!await handleMarkAsArrived(
                         orderId, 
                         arrivalQuantities, 
                         arrivalRates, 
@@ -5747,7 +5632,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                         lhRate,
                         vehicleLhAccepted,
                         arrivalTargetSubId || undefined
-                      );
+                      )) return;
                       const targetBill = (arrivalTargetSubId && (arrivalSupplierBillNos[arrivalTargetSubId] || ''))
                         ? arrivalSupplierBillNos[arrivalTargetSubId].trim()
                         : (Object.values(arrivalSupplierBillNos).find(b => b && b.trim()) || orderId || '').trim();
@@ -6164,7 +6049,7 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
                     <div className="flex items-center justify-between pb-4 mb-4 border-b-2 border-slate-900">
                       <div className="flex items-center gap-3.5">
                         <img
-                          src={TC_COMPANY_LOGO_BASE64}
+                          src="/logo.png"
                           alt="TC"
                           className="w-12 h-12 object-contain rounded-lg shadow-sm"
                         />
@@ -6323,31 +6208,41 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
     )}
 
       {selectedOrderForTracking && (
-        <EmailTrackingModal
-          order={selectedOrderForTracking}
-          isOpen={Boolean(selectedOrderForTracking)}
-          onClose={() => setSelectedOrderForTracking(null)}
-          onRefresh={fetchTrackingRecords}
-        />
+        <Suspense fallback={null}>
+          <EmailTrackingModal
+            order={selectedOrderForTracking}
+            onRetry={() => {
+              setSelectedOrderForTracking(null);
+              return handleRetryEmail(selectedOrderForTracking);
+            }}
+            isOpen={Boolean(selectedOrderForTracking)}
+            onClose={() => setSelectedOrderForTracking(null)}
+            onRefresh={fetchTrackingRecords}
+          />
+        </Suspense>
       )}
 
       {selectedOrderForPortalSync && (
-        <SupplierPortalSyncModal
-          order={selectedOrderForPortalSync}
-          isOpen={Boolean(selectedOrderForPortalSync)}
-          onClose={() => setSelectedOrderForPortalSync(null)}
-          onSyncSuccess={() => {
-            setCurrentPlacedOrders(prev => prev.map(o => o.id === selectedOrderForPortalSync.id ? { ...o, supplierPortalSynced: true } : o));
-          }}
-        />
+        <Suspense fallback={null}>
+          <SupplierPortalSyncModal
+            order={selectedOrderForPortalSync}
+            isOpen={Boolean(selectedOrderForPortalSync)}
+            onClose={() => setSelectedOrderForPortalSync(null)}
+            onSyncSuccess={() => {
+              setCurrentPlacedOrders(prev => prev.map(o => o.id === selectedOrderForPortalSync.id ? { ...o, supplierPortalSynced: true } : o));
+            }}
+          />
+        </Suspense>
       )}
 
       {selectedBuyerForLedger && (
-        <BuyerLedgerModal
-          buyerName={selectedBuyerForLedger}
-          onClose={() => setSelectedBuyerForLedger(null)}
-          initialTab="payments"
-        />
+        <Suspense fallback={null}>
+          <BuyerLedgerModal
+            buyerName={selectedBuyerForLedger}
+            onClose={() => setSelectedBuyerForLedger(null)}
+            initialTab="payments"
+          />
+        </Suspense>
       )}
 
       {/* Miller Attached Bill Viewer Modal */}
@@ -6406,46 +6301,50 @@ export default function PlacedOrders({ forceMerchantView }: PlacedOrdersProps = 
       )}
 
       {editingCorrectionOrder && (
-        <EditPlacedOrderModal
-          order={editingCorrectionOrder}
-          trackingRecord={trackingRecordMap[editingCorrectionOrder.id]}
-          isOpen={Boolean(editingCorrectionOrder)}
-          onClose={() => setEditingCorrectionOrder(null)}
-          onOrderUpdated={(updatedOrder: any) => {
-            setEditingCorrectionOrder(updatedOrder);
-            setCurrentPlacedOrders((prev) =>
-              prev.map((o) =>
-                String(o.id || '').replace(/^#/, '') ===
-                String(updatedOrder.id || '').replace(/^#/, '')
-                  ? updatedOrder
-                  : o
-              )
-            );
-          }}
-          onSuccess={(plan: CorrectionPlan) => {
-            setCurrentPlacedOrders((prev) =>
-              prev.map((o) =>
-                String(o.id || '').replace(/^#/, '') === plan.parentOrderId
-                  ? plan.mergedOrderData
-                  : o
-              )
-            );
-            setToastMessage(
-              plan.actionType === 'BUYER_TRANSFERRED'
-                ? `Buyer transferred (${plan.subOrderId}) & Ledger synchronized.`
-                : `Order ${plan.poNumber} corrected & Ledger synchronized.`
-            );
-            setTimeout(() => setToastMessage(null), 5000);
-          }}
-        />
+        <Suspense fallback={null}>
+          <EditPlacedOrderModal
+            order={editingCorrectionOrder}
+            trackingRecord={trackingRecordMap[editingCorrectionOrder.id]}
+            isOpen={Boolean(editingCorrectionOrder)}
+            onClose={() => setEditingCorrectionOrder(null)}
+            onOrderUpdated={(updatedOrder: any) => {
+              setEditingCorrectionOrder(updatedOrder);
+              setCurrentPlacedOrders((prev) =>
+                prev.map((o) =>
+                  String(o.id || '').replace(/^#/, '') ===
+                  String(updatedOrder.id || '').replace(/^#/, '')
+                    ? updatedOrder
+                    : o
+                )
+              );
+            }}
+            onSuccess={(plan: CorrectionPlan) => {
+              setCurrentPlacedOrders((prev) =>
+                prev.map((o) =>
+                  String(o.id || '').replace(/^#/, '') === plan.parentOrderId
+                    ? plan.mergedOrderData
+                    : o
+                )
+              );
+              setToastMessage(
+                plan.actionType === 'BUYER_TRANSFERRED'
+                  ? `Buyer transferred (${plan.subOrderId}) & Ledger synchronized.`
+                  : `Order ${plan.poNumber} corrected & Ledger synchronized.`
+              );
+              setTimeout(() => setToastMessage(null), 5000);
+            }}
+          />
+        </Suspense>
       )}
 
       {changeLogsOrder && (
-        <PlacedOrderChangeLogsModal
-          order={changeLogsOrder}
-          isOpen={Boolean(changeLogsOrder)}
-          onClose={() => setChangeLogsOrder(null)}
-        />
+        <Suspense fallback={null}>
+          <PlacedOrderChangeLogsModal
+            order={changeLogsOrder}
+            isOpen={Boolean(changeLogsOrder)}
+            onClose={() => setChangeLogsOrder(null)}
+          />
+        </Suspense>
       )}
 
       {renderDeleteAllModal()}

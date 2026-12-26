@@ -1,3 +1,4 @@
+import { testAdminPassword, testEmployeePassword } from './isolatedLoginFixture';
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -122,7 +123,7 @@ async function run() {
       const adminRes = await fetch(`${baseUrl}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: "tejasadinarayan", password: process.env.ADMIN_PASSWORD || "adinarayan1977", roleHint: "admin" }),
+        body: JSON.stringify({ username: "tejasadinarayan", password: testAdminPassword, roleHint: "admin" }),
       });
       assert.strictEqual(adminRes.status, 200);
       const adminJson = await adminRes.json();
@@ -135,7 +136,7 @@ async function run() {
       const empRes = await fetch(`${baseUrl}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: "employee", password: "adinarayan1977", roleHint: "employee" }),
+        body: JSON.stringify({ username: "employee", password: testEmployeePassword, roleHint: "employee" }),
       });
       assert.strictEqual(empRes.status, 200);
       const empJson = await empRes.json();
@@ -200,7 +201,10 @@ async function run() {
     });
 
     await test("9. App A <-> App B integration (/api/integration/miller-updates) remains active while Miller Portal is disabled", async () => {
-      const res = await fetch(`${baseUrl}/api/integration/miller-updates`);
+      const url = `${baseUrl}/api/integration/miller-updates`;
+      assert.strictEqual((await fetch(url)).status, 401);
+      const token = apiMod.createSignedToken({sub: 'staff-test', username: 'staff', role: 'employee', name: 'Test Staff', email: 'staff@example.test'});
+      const res = await fetch(url, {headers: {Authorization: 'Bearer ' + token}});
       assert.strictEqual(res.status, 200);
       const json = await res.json();
       assert.strictEqual(json.success, true);
@@ -223,7 +227,7 @@ async function run() {
       const adminRes = await fetch(`${baseUrl}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: "tejasadinarayan", password: process.env.ADMIN_PASSWORD || "adinarayan1977", roleHint: "admin" }),
+        body: JSON.stringify({ username: "tejasadinarayan", password: testAdminPassword, roleHint: "admin" }),
       });
       const adminJson = await adminRes.json();
       await fetch(`${baseUrl}/api/auth/manage-employee`, {
@@ -234,10 +238,22 @@ async function run() {
         },
         body: JSON.stringify({
           action: "create",
-          employee: { id: "EMP-TEMP-DIS", username: "tempdisabled", password: "pass1234", name: "Temp Staff" },
+          employee: { id: "EMP-TEMP-DIS", username: "tempdisabled", password: testEmployeePassword, name: "Temp Staff" },
         }),
       });
-      // Inject disabled state directly via employeeStore? Actually login fails if deleted; verify revoked/delete blocks access (401)
+      const disabled = await fetch(`${baseUrl}/api/auth/manage-employee`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminJson.token}` },
+        body: JSON.stringify({action: "update", employee: {username: "tempdisabled", disabled: true, password: testEmployeePassword}}),
+      });
+      assert.equal(disabled.status, 200);
+      const denied = await fetch(`${baseUrl}/api/auth/login`, {
+        method: "POST", headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({username: "tempdisabled", password: testEmployeePassword, roleHint: "employee"}),
+      });
+      assert.equal(denied.status, 403);
+      assert.equal((await denied.json()).firebaseCustomToken, undefined);
+      // Also verify deletion revokes login.
       await fetch(`${baseUrl}/api/auth/manage-employee`, {
         method: "POST",
         headers: {
@@ -249,7 +265,7 @@ async function run() {
       const revRes = await fetch(`${baseUrl}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: "tempdisabled", password: "pass1234", roleHint: "employee" }),
+        body: JSON.stringify({ username: "tempdisabled", password: testEmployeePassword, roleHint: "employee" }),
       });
       assert.strictEqual(revRes.status, 401);
     });
@@ -258,7 +274,7 @@ async function run() {
       const empRes = await fetch(`${baseUrl}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: "employee", password: "adinarayan1977", roleHint: "employee" }),
+        body: JSON.stringify({ username: "employee", password: testEmployeePassword, roleHint: "employee" }),
       });
       const empJson = await empRes.json();
       const verifyActionRes = await fetch(`${baseUrl}/api/auth/verify-action`, {

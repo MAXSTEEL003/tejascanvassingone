@@ -2,9 +2,51 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 import {defineConfig} from 'vite';
+import {isPreviewEnvironment, resolvePreviewFirebaseConfigFromEnv} from './src/utils/previewIsolation';
 
-export default defineConfig({
-  plugins: [react(), tailwindcss()],
+export default defineConfig(() => {
+  const previewMode = isPreviewEnvironment(process.env);
+  const previewWebConfig = previewMode
+    ? resolvePreviewFirebaseConfigFromEnv(process.env)
+    : null;
+
+  return {
+  define: {
+    'import.meta.env.VERCEL_ENV': JSON.stringify(process.env.VERCEL_ENV || ''),
+    'import.meta.env.FORCE_PREVIEW_ISOLATION': JSON.stringify(previewMode ? 'true' : ''),
+    ...(previewWebConfig
+      ? {
+          'import.meta.env.VITE_PREVIEW_FIREBASE_PROJECT_ID': JSON.stringify(previewWebConfig.projectId),
+          'import.meta.env.VITE_PREVIEW_FIREBASE_APP_ID': JSON.stringify(previewWebConfig.appId),
+          'import.meta.env.VITE_PREVIEW_FIREBASE_API_KEY': JSON.stringify(previewWebConfig.apiKey),
+          'import.meta.env.VITE_PREVIEW_FIREBASE_AUTH_DOMAIN': JSON.stringify(previewWebConfig.authDomain),
+          'import.meta.env.VITE_PREVIEW_FIREBASE_FIRESTORE_DATABASE_ID': JSON.stringify(previewWebConfig.firestoreDatabaseId || '(default)'),
+          'import.meta.env.VITE_PREVIEW_FIREBASE_STORAGE_BUCKET': JSON.stringify(previewWebConfig.storageBucket || ''),
+          'import.meta.env.VITE_PREVIEW_FIREBASE_MESSAGING_SENDER_ID': JSON.stringify(previewWebConfig.messagingSenderId || ''),
+          'import.meta.env.VITE_PREVIEW_FIREBASE_MEASUREMENT_ID': JSON.stringify(previewWebConfig.measurementId || ''),
+        }
+      : {}),
+    ...(process.env.NODE_ENV !== 'production' && process.env.VERCEL !== '1' && process.env.VITE_FIREBASE_AUTH_EMULATOR_HOST
+      ? { 'import.meta.env.VITE_FIREBASE_AUTH_EMULATOR_HOST': JSON.stringify(process.env.VITE_FIREBASE_AUTH_EMULATOR_HOST) }
+      : {}),
+    ...(process.env.NODE_ENV !== 'production' && process.env.VERCEL !== '1' && process.env.VITE_FIRESTORE_EMULATOR_HOST
+      ? { 'import.meta.env.VITE_FIRESTORE_EMULATOR_HOST': JSON.stringify(process.env.VITE_FIRESTORE_EMULATOR_HOST) }
+      : {}),
+  },
+  plugins: [
+    react(),
+    tailwindcss(),
+    {
+      name: 'preview-isolation-build-guard',
+      configResolved() {
+        if (isPreviewEnvironment(process.env)) {
+          // Fails the Vercel Preview build immediately if staging Firebase env vars are missing
+          // or point to Production ("tejascanavssingstore").
+          resolvePreviewFirebaseConfigFromEnv(process.env);
+        }
+      },
+    },
+  ],
   resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
@@ -61,4 +103,5 @@ export default defineConfig({
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
     },
+  };
 });

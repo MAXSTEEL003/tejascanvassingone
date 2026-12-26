@@ -1,11 +1,25 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "functions": {
-    "api/index.ts": {
-      "includeFiles": "{src/data/merchants_directory.json,firebase-applet-config.json}"
+  "git": {
+    "deploymentEnabled": {
+      "release/tejas-production-readiness": false
     }
   },
+  "functions": {
+    "api/index.ts": {
+      "includeFiles": "{src/data/merchants_directory.json,firebase-applet-config.json}",
+      "maxDuration": 30
+    }
+  },
+  "crons": [
+    {
+      "path": "/api/cron/recover-notifications",
+      "schedule": "0 2 * * *"
+    }
+  ],
   "rewrites": [
+    {"source": "/readyz", "destination": "/api?_path=/api/readyz"},
+    {"source": "/livez", "destination": "/api?_path=/api/health"},
     {
       "source": "/api",
       "destination": "/api"

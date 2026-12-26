@@ -1,10 +1,14 @@
+import { reserveManualDispatch } from './manualDispatch';
+import { matchesSecret, savePartnerSecret } from './partnerCredentials';
+import { activeStaff, findStaff, changeStaff, type StaffRecord } from './staffStore';
+import { recordOfflineReceipt } from './offlineReceipts';
+import { isOfflinePlacedOrder } from '../src/utils/offlineOrderPolicy';
 import express from "express";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
-import { GoogleGenAI } from "@google/genai";
 import {
   getStoredOAuthCredentials,
   saveOAuthCredentials,
@@ -51,6 +55,7 @@ import {
   getFirebaseAdminApp,
   mintFirebaseCustomToken,
 } from "./firebaseTokenVerifier.js";
+import { checkout, CheckoutConflict, InvalidCheckout } from './storeCheckout';
 import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
 import {
@@ -61,6 +66,26 @@ import {
 } from "./placedOrderCorrectionHandler.js";
 import { handleBuyerMyOrdersRequest } from "../src/server/buyerMyOrdersHandler.js";
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64.js";
+import { getBackendPreviewIsolationStatus } from "./firebaseAppletConfig.js";
+import {
+  isNotificationDryRunMode,
+  isPreviewEnvironment,
+  validatePreviewRecipient,
+} from "../src/utils/previewIsolation.js";
+import {
+  DurableStorageUnavailableError,
+  NotificationReliabilityService,
+  classifyProviderOutcomeError,
+  getDefaultNotificationAdapter,
+  validateIndianMobileForWhatsApp,
+  verifyDurableStorageStatus,
+  type EmailDispatchJobPayload,
+  type EmailProviderSendResult,
+  type NotificationActor,
+  type NotificationChannel,
+  type WhatsAppDispatchJobPayload,
+  type WhatsAppProviderSendResult,
+} from "../src/server/notificationReliabilityService.js";
 
 const currentDir = typeof __dirname !== "undefined" ? __dirname : process.cwd();
 const isVercel = Boolean(process.env.VERCEL || process.env.NOW_REGION || process.env.AWS_LAMBDA_FUNCTION_NAME);
@@ -83,11 +108,12 @@ const envCandidates = !isVercel && fs.existsSync(projectEnv) ? [projectEnv] : []
    SECTION 1: AUTHENTICATION & CREDENTIAL MANAGEMENT
    ========================================================================== */
 // Secret key for cryptographic HMAC-SHA256 session signatures
-const SERVER_AUTH_SECRET = process.env.AUTH_SECRET || process.env.JWT_SECRET || "tejas_secure_auth_secret_2026_salt_wholesalemandi";
+// Never accept a repository-wide signing key. Unconfigured local sessions expire on restart.
+const SERVER_AUTH_SECRET = process.env.AUTH_SECRET?.trim() || process.env.JWT_SECRET?.trim() || crypto.randomBytes(48).toString("hex");
 
 // Default admin configuration (can be overridden via environment variables)
 const DEFAULT_ADMIN_USER = (process.env.ADMIN_USERNAME || "tejasadinarayan").toLowerCase();
-const DEFAULT_ADMIN_PASS = process.env.ADMIN_PASSWORD || "adinarayan1977";
+const DEFAULT_ADMIN_PASS = process.env.ADMIN_PASSWORD || crypto.randomBytes(48).toString("hex");
 
 // Helper: Secure password hashing using PBKDF2
 export function hashPassword(password: string, salt?: string): { hash: string; salt: string } {
@@ -118,18 +144,14 @@ const adminPasswordRecord = envAdminHash
   : hashPassword(DEFAULT_ADMIN_PASS, adminSalt);
 
 // In-memory & disk-persisted store for staff & employee credentials
-interface EmployeeCredential {
-  id: string;
-  name: string;
-  username: string;
-  email: string;
-  role: string;
-  phone?: string;
-  status?: string;
-  disabled?: boolean;
-  passwordHash: string;
-  salt: string;
-  updatedAt: string;
+type EmployeeCredential = StaffRecord;
+function durableStaffEnabled() {
+  return process.env.STAFF_STORE === "firestore" || (process.env.NODE_ENV !== "test" && (isVercel || process.env.NODE_ENV === "production"));
+}
+function staffDb() {
+  const admin = getFirebaseAdminApp();
+  if (!admin) throw new Error("Staff storage unavailable");
+  return getAdminFirestore(admin);
 }
 
 const employeeStore = new Map<string, EmployeeCredential>();
@@ -147,6 +169,7 @@ function ensureDataDir() {
 }
 
 function savePersistedEmployees() {
+  if (process.env.NODE_ENV === "test") return;
   try {
     ensureDataDir();
     const list = Array.from(employeeStore.values()).map(e => {
@@ -160,6 +183,7 @@ function savePersistedEmployees() {
 }
 
 function loadPersistedEmployees() {
+  if (process.env.NODE_ENV === "test") return;
   try {
     ensureDataDir();
     if (fs.existsSync(EMP_CREDS_FILE)) {
@@ -181,12 +205,13 @@ function loadPersistedEmployees() {
 // Pre-seed default employee accounts with hashed passwords (never store plaintext)
 function seedDefaultEmployees() {
   const defaults = [
-    { id: "EMP-01", name: "Operations Employee", username: "employee", pass: "adinarayan1977", role: "Operations Staff", email: "employee@tejasc.in" },
-    { id: "EMP-02", name: "Senior Operations Staff", username: "employee1", pass: "employee1977", role: "Operations Staff", email: "employee1@tejasc.in" },
-    { id: "EMP-03", name: "Sortex Quality Officer", username: "sortex", pass: "sortex2026", role: "Quality Officer", email: "sortex@tejasc.in" }
+    { id: "EMP-01", name: "Operations Employee", username: "employee", pass: process.env.EMPLOYEE_PASSWORD || "", role: "Operations Staff", email: "employee@tejasc.in" },
+    { id: "EMP-02", name: "Senior Operations Staff", username: "employee1", pass: process.env.EMPLOYEE1_PASSWORD || "", role: "Operations Staff", email: "employee1@tejasc.in" },
+    { id: "EMP-03", name: "Sortex Quality Officer", username: "sortex", pass: process.env.SORTEX_PASSWORD || "", role: "Quality Officer", email: "sortex@tejasc.in" }
   ];
 
   defaults.forEach(d => {
+    if (!d.pass) return;
     const { hash, salt } = hashPassword(d.pass);
     employeeStore.set(d.username.toLowerCase(), {
       id: d.id,
@@ -201,7 +226,7 @@ function seedDefaultEmployees() {
   });
 
   // Also load any custom employees saved to disk
-  loadPersistedEmployees();
+  if (!durableStaffEnabled()) loadPersistedEmployees();
 }
 
 seedDefaultEmployees();
@@ -211,6 +236,7 @@ export interface AuthTokenPayload {
   sub: string;
   username: string;
   role: "admin" | "employee" | "merchant";
+  staffVersion?: string;
   email: string;
   name: string;
   exp: number;
@@ -305,7 +331,7 @@ authRouter.post("/login", async (req, res) => {
       "nani"
     ];
     const isAdminUser = validAdminUsers.includes(lowerUser);
-    const isAdminPass = verifyPassword(cleanPass, adminPasswordRecord.hash, adminPasswordRecord.salt);
+    const isAdminPass = isAdminUser && verifyPassword(cleanPass, adminPasswordRecord.hash, adminPasswordRecord.salt);
 
     // Check Admin Authentication
     if (roleHint === "admin" || isAdminUser) {
@@ -324,12 +350,17 @@ authRouter.post("/login", async (req, res) => {
           username: cleanUser || "tejasadinarayan",
         });
 
+        const firebaseAuthMessage =
+          fbCustom.error === "firebase_admin_not_configured"
+            ? "Backend Firebase Admin SDK (FIREBASE_SERVICE_ACCOUNT_KEY) is not configured on this server, so Firebase Auth custom tokens cannot be minted for username/password login. On localhost, use 'Sign in with Google' (authorized Admin email) or configure Firebase Admin / Auth Emulator."
+            : fbCustom.error;
+
         return res.json({
           success: true,
           token,
           firebaseCustomToken: fbCustom.token || undefined,
           firebaseAuthAvailable: Boolean(fbCustom.token),
-          ...(fbCustom.error ? { firebaseAuthError: fbCustom.error } : {}),
+          ...(fbCustom.error ? { firebaseAuthError: fbCustom.error, firebaseAuthMessage } : {}),
           user: {
             sub: "admin-tejas-01",
             role: "admin",
@@ -349,8 +380,8 @@ authRouter.post("/login", async (req, res) => {
     const isEmployeeIdentifier = ["employee", "employee1", "sortex", "staff", "operations", "weighbridge"].includes(lowerUser);
     if (roleHint === "employee" || isEmployeeIdentifier) {
       // Find employee by username, email, phone, or id
-      let empRecord = employeeStore.get(lowerUser);
-      if (!empRecord) {
+      let empRecord = durableStaffEnabled() ? await findStaff(staffDb(), lowerUser) : employeeStore.get(lowerUser);
+      if (!empRecord && !durableStaffEnabled()) {
         const lowerClean = cleanUser.toLowerCase();
         const digitsClean = cleanUser.replace(/\D/g, "");
         for (const record of employeeStore.values()) {
@@ -388,6 +419,7 @@ authRouter.post("/login", async (req, res) => {
           sub: empUid,
           username: empRecord.username || lowerUser,
           role: "employee",
+          staffVersion: empRecord.sessionVersion,
           email: displayEmail,
           name: displayName,
         });
@@ -395,6 +427,7 @@ authRouter.post("/login", async (req, res) => {
         const fbCustom = await mintFirebaseCustomToken(empUid, {
           role: "employee",
           staff: true,
+          staffVersion: empRecord.sessionVersion,
           username: empRecord.username || lowerUser,
         });
         if (fbCustom.error === "user_disabled") {
@@ -404,12 +437,17 @@ authRouter.post("/login", async (req, res) => {
           });
         }
 
+        const firebaseAuthMessage =
+          fbCustom.error === "firebase_admin_not_configured"
+            ? "Backend Firebase Admin SDK (FIREBASE_SERVICE_ACCOUNT_KEY) is not configured on this server, so Firebase Auth custom tokens cannot be minted for staff login. Configure Firebase Admin credentials or Firebase Auth Emulator."
+            : fbCustom.error;
+
         return res.json({
           success: true,
           token,
           firebaseCustomToken: fbCustom.token || undefined,
           firebaseAuthAvailable: Boolean(fbCustom.token),
-          ...(fbCustom.error ? { firebaseAuthError: fbCustom.error } : {}),
+          ...(fbCustom.error ? { firebaseAuthError: fbCustom.error, firebaseAuthMessage } : {}),
           user: {
             sub: empUid,
             role: "employee",
@@ -568,14 +606,18 @@ authRouter.post("/login", async (req, res) => {
             }
             const rawAssigned = String(b.password || b.assignedPassword || "").trim();
             const expectedPass = rawAssigned === "adinarayan1977" ? "" : rawAssigned;
-            if (!expectedPass) {
+            const stored = await adminDb.collection("private_partners").doc(docSnap.id).get();
+            if (!stored.exists && !expectedPass) {
               return res.status(401).json({
                 success: false,
                 code: "INVALID_CREDENTIALS",
                 error: "Password authentication is not configured for this Buyer profile. Sign in with verified Firebase credentials.",
               });
             }
-            if (expectedPass !== cleanPass) {
+            const validPassword = stored.exists
+              ? stored.get("type") === "buyers" && await matchesSecret(cleanPass, stored.data()!)
+              : expectedPass === cleanPass;
+            if (!validPassword) {
               return res.status(401).json({
                 success: false,
                 code: "WRONG_PASSWORD",
@@ -710,22 +752,31 @@ authRouter.post("/verify-action", (req, res) => {
   return res.status(403).json({ authorized: false, error: "Action unauthorized. Admin privileges required." });
 });
 
+authRouter.post("/partner-password", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, {disallowBodyPassword:true, failClosed:true}))) return res.sendStatus(403);
+  const {id, type, password, createProfile} = req.body || {};
+  if (typeof password !== "string" || !password.trim() || typeof id !== "string" ||
+      !id || id.includes("/") || !["buyers","suppliers"].includes(type)) return res.sendStatus(400);
+  try {
+    await savePartnerSecret(staffDb(), id, type, password, createProfile);
+    return res.json({success:true});
+  } catch {
+    return res.status(409).json({success:false,error:"Could not save profile credentials. Check profile and storage."});
+  }
+});
+
 // 4. POST /api/auth/manage-employee (Admin employee creation / update with secure server-side hashing)
-authRouter.post("/manage-employee", (req, res) => {
-  const authHeader = req.headers.authorization || req.headers["x-auth-token"];
-  const token = typeof authHeader === "string"
-    ? (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim())
-    : null;
-
-  const payload = token ? verifySignedToken(token) : null;
-  // Strictly enforce cryptographic admin role verification. No bypass headers allowed.
-  const isAuthorizedAdmin = Boolean(payload && payload.role === "admin");
-
+authRouter.post("/manage-employee", async (req, res) => {
+  const isAuthorizedAdmin = await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true });
   if (!isAuthorizedAdmin) {
     return res.status(403).json({ success: false, error: "Only Admin can manage employee credentials." });
   }
 
   const { action, employee } = req.body;
+  if (!["create", "update", "delete"].includes(action)) {
+    return res.status(400).json({ success: false, error: "Invalid employee action." });
+  }
   if (!employee || (!employee.username && !employee.name)) {
     return res.status(400).json({ success: false, error: "Employee username or name is required." });
   }
@@ -733,18 +784,50 @@ authRouter.post("/manage-employee", (req, res) => {
   const rawUser = employee.username || (employee.name ? String(employee.name).toLowerCase().replace(/\s+/g, "_") : `emp_${Date.now()}`);
   const lowerUser = String(rawUser).trim().toLowerCase();
 
+  if (durableStaffEnabled()) {
+    try {
+      const password = String(employee.password || "").trim();
+      if (action === "create" && !password) return res.status(400).json({success:false,error:"Employee password required."});
+      const result = await changeStaff(staffDb(), action, lowerUser, employee, password ? hashPassword(password) : undefined);
+      if (!result) return res.status(409).json({success:false,error:"Employee account missing or conflicting."});
+      return res.json({success:true, employee:result});
+    } catch {
+      return res.status(503).json({success:false,error:"Employee storage unavailable."});
+    }
+  }
+
   if (action === "delete") {
-    employeeStore.delete(lowerUser);
+    const account = employee.id
+      ? Array.from(employeeStore.values()).find(record => record.id === employee.id)
+      : employeeStore.get(lowerUser);
+    if (account) employeeStore.delete(account.username.toLowerCase());
     savePersistedEmployees();
     return res.json({ success: true, message: `Employee ${lowerUser} credentials deleted.` });
   }
 
-  // Create or Update
-  const pass = String(employee.password || "emp1977").trim();
-  const { hash, salt } = hashPassword(pass);
+  // Create or Update (never assign hardcoded default passwords on creation)
+  const existingRecord = employeeStore.get(lowerUser);
+  if (existingRecord && (action === "create" || (employee.id && existingRecord.id !== employee.id))) {
+    return res.status(409).json({ success: false, error: "Employee username already belongs to an account." });
+  }
+  if (!existingRecord && employee.id && Array.from(employeeStore.values()).some(record => record.id === employee.id)) {
+    return res.status(409).json({ success: false, error: "Use the existing employee login name." });
+  }
+  const suppliedPass = String(employee.password || "").trim();
+  if (action === "create" && !suppliedPass) {
+    return res.status(400).json({ success: false, error: "Explicit employee password is required." });
+  }
+  if (action === "update" && !suppliedPass && !existingRecord) {
+    return res.status(400).json({ success: false, error: "Explicit password is required when creating new employee record." });
+  }
+  const { hash, salt } = suppliedPass
+    ? hashPassword(suppliedPass)
+    : { hash: existingRecord!.passwordHash, salt: existingRecord!.salt };
 
   const cred: EmployeeCredential = {
-    id: employee.id || `EMP-${Date.now()}`,
+    id: existingRecord?.id || employee.id || `EMP-${Date.now()}`,
+    disabled: typeof employee.disabled === "boolean" ? employee.disabled : existingRecord?.disabled,
+    status: employee.status || existingRecord?.status,
     name: employee.name || "Operations Staff",
     username: lowerUser,
     email: employee.email || `${lowerUser}@tejasc.in`,
@@ -773,7 +856,7 @@ authRouter.post("/manage-employee", (req, res) => {
 });
 
 // 5. GET /api/auth/employees (List staff accounts without exposing passwords)
-authRouter.get("/employees", (req, res) => {
+authRouter.get("/employees", async (req, res) => {
   const authHeader = req.headers.authorization || req.headers["x-auth-token"];
   const token = typeof authHeader === "string"
     ? (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim())
@@ -784,7 +867,15 @@ authRouter.get("/employees", (req, res) => {
     return res.status(403).json({ success: false, error: "Staff authorization required." });
   }
 
-  const sanitized = Array.from(employeeStore.values()).map(e => ({
+  let employees = Array.from(employeeStore.values());
+  if (durableStaffEnabled()) {
+    try {
+      employees = (await staffDb().collection("private_staff").get()).docs.map(d => d.data() as StaffRecord).filter(e => !e.deleted);
+    } catch {
+      return res.status(503).json({success:false,error:"Employee storage unavailable."});
+    }
+  }
+  const sanitized = employees.map(e => ({
     id: e.id,
     name: e.name,
     username: e.username,
@@ -961,7 +1052,23 @@ export function verifyMetaSignature(
   appSecret: string | undefined | null
 ): { valid: boolean; error?: string; code?: number } {
   if (!appSecret) {
-    console.warn("[WhatsApp Webhook] META_APP_SECRET is not configured on server. Allowing webhook payload without HMAC signature verification. Set META_APP_SECRET in Vercel to enforce strict signature validation.");
+    const mustFailClosed =
+      process.env.VERCEL_ENV === "production" ||
+      process.env.VERCEL_ENV === "preview" ||
+      isPreviewEnvironment(process.env) ||
+      process.env.REQUIRE_META_WEBHOOK_SIGNATURE === "true" ||
+      process.env.NODE_ENV === "production" || Boolean(process.env.K_SERVICE || process.env.VERCEL);
+
+    if (mustFailClosed) {
+      console.error("[WhatsApp Webhook] Rejecting webhook: META_APP_SECRET is required in Production and Preview.");
+      return {
+        valid: false,
+        error: "Webhook signature verification misconfigured: META_APP_SECRET is missing.",
+        code: 500,
+      };
+    }
+
+    console.warn("[WhatsApp Webhook] META_APP_SECRET is not configured in non-production environment. Set META_APP_SECRET in Vercel to enforce strict HMAC signature validation.");
     return { valid: true };
   }
 
@@ -1024,9 +1131,7 @@ export function handleGetVerification(req: express.Request, res: express.Respons
   const token = req.query["hub.verify_token"] as string | undefined;
   const challenge = req.query["hub.challenge"] as string | undefined;
 
-  const expectedToken =
-    process.env.META_WHATSAPP_VERIFY_TOKEN ||
-    (process.env.NODE_ENV !== "test" ? "tejas_wa_verify_2026_mandi" : undefined);
+  const expectedToken = process.env.META_WHATSAPP_VERIFY_TOKEN;
 
   if (!expectedToken) {
     console.error("[WhatsApp Webhook] Verification failed: META_WHATSAPP_VERIFY_TOKEN is not configured on server.");
@@ -1048,13 +1153,14 @@ export function handleGetVerification(req: express.Request, res: express.Respons
   return res.status(403).type("text/plain").send("Forbidden: Invalid verification request or token mismatch.");
 }
 
-// Status update callback type
+// Status update callback type (may return Promise for durable Firestore persistence)
 export type StatusUpdateCallback = (
   metaMessageId: string,
   status: "sent" | "delivered" | "read" | "failed",
   timestamp: string,
-  errors?: any[]
-) => void;
+  errors?: any[],
+  recipientMasked?: string
+) => void | Promise<any>;
 
 let onStatusUpdateListener: StatusUpdateCallback | null = null;
 
@@ -1077,7 +1183,7 @@ export function extractRawBody(req: any): Buffer | null {
 }
 
 // POST Webhook Reception Handler
-export function handlePostWebhook(req: express.Request, res: express.Response) {
+export async function handlePostWebhook(req: express.Request, res: express.Response) {
   const sigHeader = (req.headers["x-hub-signature-256"] || req.get("x-hub-signature-256")) as string | undefined;
   const appSecret = process.env.META_APP_SECRET;
 
@@ -1113,6 +1219,7 @@ export function handlePostWebhook(req: express.Request, res: express.Response) {
   const entries = Array.isArray(payload.entry) ? payload.entry : [];
   let processedStatusesCount = 0;
   let processedMessagesCount = 0;
+  const pendingStatusPersists: Promise<any>[] = [];
 
   for (const entry of entries) {
     const changes = Array.isArray(entry.changes) ? entry.changes : [];
@@ -1163,10 +1270,22 @@ export function handlePostWebhook(req: express.Request, res: express.Response) {
             preview: `Status changed to ${statusState}`,
           });
 
-          // Notify listener to correlate with dispatchHistory
+          // Notify listener to correlate with dispatchHistory + persist to Firestore
           if (onStatusUpdateListener) {
             try {
-              onStatusUpdateListener(statusId, statusState, statusTime, status.errors);
+              const maybePromise = onStatusUpdateListener(
+                statusId,
+                statusState,
+                statusTime,
+                status.errors,
+                maskPhoneNumber(status.recipient_id)
+              );
+              if (maybePromise && typeof (maybePromise as Promise<any>).then === "function") {
+                pendingStatusPersists.push(Promise.resolve(maybePromise).catch(error => {
+                  processedEventCache.delete(dedupKey);
+                  throw error;
+                }));
+              }
             } catch (listenerErr) {
               console.warn("[WhatsApp Webhook] Status listener error:", listenerErr);
             }
@@ -1227,6 +1346,13 @@ export function handlePostWebhook(req: express.Request, res: express.Response) {
     }
   }
 
+  if (pendingStatusPersists.length > 0) {
+    const writes = await Promise.allSettled(pendingStatusPersists);
+    if (writes.some(write => write.status === "rejected")) {
+      return res.status(503).json({ success: false, error: "Delivery receipt storage unavailable." });
+    }
+  }
+
   // Prompt acknowledgement: Meta expects HTTP 200 within a few seconds
   return res.status(200).json({
     success: true,
@@ -1258,10 +1384,10 @@ const app = express();
 // Normalize req.url when rewritten by Vercel serverless proxy (/api/(.*) -> /api?_path=/api/$1)
 app.use((req, _res, next) => {
   let customPath = (
-    req.headers["x-requested-path"] || 
-    req.headers["x-original-url"] || 
-    req.headers["x-forwarded-uri"] || 
-    req.headers["x-invoke-path"] || 
+    req.headers["x-requested-path"] ||
+    req.headers["x-original-url"] ||
+    req.headers["x-forwarded-uri"] ||
+    req.headers["x-invoke-path"] ||
     (req.query?._path ? String(req.query._path) : undefined)
   ) as string | undefined;
 
@@ -1269,7 +1395,7 @@ app.use((req, _res, next) => {
     try {
       const parsedUrl = new URL(req.url, "http://localhost");
       customPath = parsedUrl.searchParams.get("_path") || undefined;
-    } catch {}
+    } catch { }
   }
 
   if (customPath && typeof customPath === "string" && customPath.startsWith("/")) {
@@ -1305,6 +1431,19 @@ app.use((req, _res, next) => {
   next();
 });
 
+app.use(async (req, res, next) => {
+  if (!durableStaffEnabled()) return next();
+  const raw = req.headers.authorization || req.get("x-auth-token");
+  const payload = raw && verifySignedToken(raw.replace(/^Bearer /, ""));
+  if (!payload || payload.role !== "employee") return next();
+  try {
+    if (await activeStaff(staffDb(), payload.sub, payload.staffVersion)) return next();
+    return res.status(401).json({valid:false,error:"Staff session expired. Sign in again."});
+  } catch {
+    return res.status(503).json({valid:false,error:"Cannot verify staff session."});
+  }
+});
+
 // Server-side Authentication & Session Authorization routes
 app.use(["/api/auth", "/auth"], authRouter);
 
@@ -1313,140 +1452,49 @@ app.use(["/api/auth", "/auth"], authRouter);
 app.use(["/api/webhooks/whatsapp", "/webhooks/whatsapp"], whatsappWebhookRouter);
 
 // Health check endpoints for container and Cloud Run readiness/liveness probes
-app.all(["/api/health", "/health", "/healthz", "/_ah/health", "/readyz", "/livez"], (req, res) => {
-  res.status(200).json({ status: "ok", timestamp: new Date().toISOString() });
+app.all(["/api/health", "/health", "/healthz", "/_ah/health", "/livez"], (req, res) => {
+  const storageHealth = verifyDurableStorageStatus();
+  const previewStatus = getBackendPreviewIsolationStatus();
+  res.status(200).json({
+    status: "ok",
+    timestamp: new Date().toISOString(),
+    previewIsolation: {
+      isPreview: previewStatus.isPreview,
+      configValid: previewStatus.valid,
+      dryRunEnforced: isNotificationDryRunMode(),
+      projectId: previewStatus.projectId,
+      error: previewStatus.error,
+    },
+    durableNotificationStorage: {
+      configured: storageHealth.configured,
+      adapterKind: storageHealth.adapterKind,
+      projectId: storageHealth.projectId,
+      failClosedProtected: storageHealth.failClosedProtected,
+    },
+  });
 });
 
-// AI Chat Bot endpoint for business data insights
-app.post(["/api/chat", "/chat"], async (req, res) => {
+app.get(["/readyz", "/api/readyz"], async (_req, res) => {
+  const storage = verifyDurableStorageStatus();
+  const preview = getBackendPreviewIsolationStatus();
+  const adminApp = storage.configured ? getFirebaseAdminApp() : null;
+  if (!preview.valid || !adminApp) {
+    return res.status(503).json({ status: "not_ready", durableNotificationStorage: false });
+  }
+
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    const { message, history, context } = req.body;
-
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.status(500).json({
-        error: "GEMINI_API_KEY environment variable is not configured. Please define it in your Secrets panel."
-      });
-    }
-
-    // Initialize the official Google GenAI SDK
-    const ai = new GoogleGenAI({
-      apiKey: apiKey,
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        }
-      }
-    });
-
-    // Construct a detailed system instruction for the LLM to ground it on business data
-    const systemInstruction = `You are "Mandi AI," a brilliant, highly capable, and localized Procurement AI companion for the RiceAggregator Procurement Portal (operated by Tejas Canvassing).
-Your goal is to answer client, trade, financial, and logistics-related analytics questions instantly and accurately, based purely on live business datasets provided in your data context.
-
-=== INSTRUCTIONS & STRATEGY ===
-1. **Pending Payments Queries**:
-   - Look at the "arrivals" list. Each arrival row represents a cargo shipment with dynamic values.
-   - If "noOfDayRec" is "Not Cleared" or "noOfDayRec" does not equal "Cleared", that shipment's payment is outstanding/pending!
-   - Under "arrivals", "partyName" represents the Buyer/Client (e.g. 'V.K FOODS', 'PLATINUM TRADERS'). "netAmt" or "amount" is the outstanding amount.
-   - Summarize the ledger records to say which Buyers/Clients have outstanding payments, what is their exact balance sum, and print a clear list sorted by balance size.
-   - Example clients from seed data: 'V.K FOODS', 'PLATINUM TRADERS', 'POPULAR TRADERS', etc.
-
-2. **Quantity Pending to be Loaded (Contracts & Placed Orders)**:
-   - Look at the "orders" list. Each order represents a contract agreement.
-   - When an order's status is "Placed" or "Confirmed", it means the cargo is active but hasn't arrived/finished loading at destination yet! (Only status === "Arrived" means it is loaded and delivered).
-   - Compute the sum of "qty" (quintals - QTLS) for the matching "buyer" or client where status is not "Arrived" yet.
-   - For example, if they ask: "For a certain client how much quantity is pending to be loaded?", find their orders with status !== "Arrived", aggregate the quantities, and summarize clearly.
-
-3. **General Business Search**:
-   - You have access to detailed arrivals, orders, and ledger information. Answer queries about millers (suppliers), brands (e.g., 'Royal Heritage', 'Golden Grains'), locations (e.g., 'Amritsar', 'Patiala'), or general volumes.
-   - Keep answers objective, highly technical, yet clean and friendly.
-   - NEVER invent/simulate data outside of the provided context. If a client is not found, respectfully say: "I couldn't find active matching records for that client, but here are the clients listed in our current base..."
-
-4. **Formatting**:
-   - Always format currency sums nicely in Indian Rupees (use ₹ and standard format like ₹ 8,70,000).
-   - Express grain quantities with the suffix QTLS (Quintals) (e.g., 220 QTLS).
-   - Use scannable markdown bullet lists and bold text highlights for high readability.
-
-=== ACTIVE BUSINESS DATA CONTEXT ===
-- Physical Arrivals (Spreadsheet): ${JSON.stringify(context?.arrivals || [])}
-- Placed Orders (Contracts): ${JSON.stringify(context?.orders || [])}
-- Ledger Accounts: ${JSON.stringify(context?.ledgers || [])}
-==================================
-Current Date/Time: ${new Date().toISOString()}
-User Identity: ${context?.userEmail || "Authorized Staff Member"}
-User Role Context: ${context?.userRole || "Administrator / Broker"}
-
-Write a polite, precise, and professional response that solves the user's specific request using the live context.`;
-
-    // Structure chat messages
-    const contents = [];
-    if (history && Array.isArray(history)) {
-      for (const msg of history) {
-        contents.push({
-          role: msg.role === "user" ? "user" : "model",
-          parts: [{ text: msg.text || msg.content }]
-        });
-      }
-    }
-    contents.push({
-      role: "user",
-      parts: [{ text: message }]
-    });
-
-    // Helper for calling Gemini with exponential backoff for rate limits (429 / RESOURCE_EXHAUSTED)
-    const callWithRetry = async (fn: () => Promise<any>, maxRetries = 3) => {
-      let delay = 1200;
-      for (let attempt = 0; attempt < maxRetries; attempt++) {
-        try {
-          return await fn();
-        } catch (err: any) {
-          const isRateLimit =
-            err?.status === 429 ||
-            err?.code === 429 ||
-            String(err?.message || "").toLowerCase().includes("rate") ||
-            String(err?.message || "").toLowerCase().includes("quota") ||
-            String(err?.message || "").toLowerCase().includes("resource_exhausted");
-
-          if (isRateLimit && attempt < maxRetries - 1) {
-            console.warn(`[Gemini API] Rate limit hit on /api/chat. Retrying in ${delay}ms (attempt ${attempt + 1}/${maxRetries})...`);
-            await new Promise((resolve) => setTimeout(resolve, delay));
-            delay *= 2;
-            continue;
-          }
-          throw err;
-        }
-      }
-    };
-
-    const response = await callWithRetry(() =>
-      ai.models.generateContent({
-        model: "gemini-3.8-flash",
-        contents: contents,
-        config: {
-          systemInstruction: systemInstruction,
-          temperature: 0.15,
-        }
-      })
-    );
-
-    res.json({ text: response.text });
-  } catch (error: any) {
-    console.error("Gemini API Error in Express router /api/chat:", error);
-    const isRateLimit =
-      error?.status === 429 ||
-      error?.code === 429 ||
-      String(error?.message || "").toLowerCase().includes("rate") ||
-      String(error?.message || "").toLowerCase().includes("quota") ||
-      String(error?.message || "").toLowerCase().includes("resource_exhausted");
-
-    if (isRateLimit) {
-      return res.status(429).json({
-        error: "AI request rate limit reached. Please wait a few seconds and try again.",
-        isRateLimit: true
-      });
-    }
-
-    res.status(500).json({ error: error.message || "Failed to generate AI insights." });
+    await Promise.race([
+      getAdminFirestore(adminApp).collection("notification_jobs").select().limit(1).get(),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("Readiness check timed out")), 2000);
+      }),
+    ]);
+    return res.status(200).json({ status: "ready", durableNotificationStorage: true });
+  } catch {
+    return res.status(503).json({ status: "not_ready", durableNotificationStorage: false });
+  } finally {
+    if (timeout) clearTimeout(timeout);
   }
 });
 
@@ -1459,7 +1507,7 @@ interface DispatchLogItem {
   subject?: string;
   message?: string;
   timestamp: string;
-  status: "sent" | "delivered" | "read" | "failed" | "delivered_real" | "delivered_simulated" | "accepted";
+  status: "sent" | "delivered" | "read" | "failed" | "delivered_real" | "delivered_simulated" | "accepted" | "simulated";
   details: string;
   directLink?: string;
   metaMessageId?: string;
@@ -1483,8 +1531,8 @@ function recordDispatch(item: Omit<DispatchLogItem, "id" | "timestamp">) {
   return logEntry;
 }
 
-// Correlate incoming Meta WhatsApp status updates with dispatchHistory
-setStatusUpdateListener((metaMessageId, status, timestamp, errors) => {
+// Correlate incoming Meta WhatsApp status updates with dispatchHistory and Firestore notification tracking
+setStatusUpdateListener(async (metaMessageId, status, timestamp, errors, recipientMasked) => {
   const item = dispatchHistory.find((d) => d.metaMessageId === metaMessageId);
   if (item) {
     item.deliveryStatus = status;
@@ -1504,6 +1552,26 @@ setStatusUpdateListener((metaMessageId, status, timestamp, errors) => {
       item.details = `WhatsApp delivery failed: ${item.errorMessage} (Code: ${item.errorCode})`;
     }
   }
+
+  try {
+    const result = await getDefaultNotificationService().handleMetaWebhookStatusEvent({
+      metaMessageId,
+      status,
+      metaTimestamp: timestamp,
+      recipientMasked,
+      errors,
+    });
+    if (!result.foundJob && ['sent', 'delivered', 'read', 'failed'].includes(status)) {
+      const app = getFirebaseAdminApp();
+      const instant = new Date(Number(timestamp) * 1000);
+      if (app && Number.isFinite(instant.getTime())) {
+        await recordOfflineReceipt(getAdminFirestore(app), metaMessageId, status[0].toUpperCase() + status.slice(1), instant.toISOString());
+      }
+    }
+  } catch (persistErr: any) {
+    console.warn("[WhatsApp Webhook] Could not persist status event to Firestore.");
+    throw persistErr;
+  }
 });
 
 // ==========================================================================
@@ -1511,6 +1579,15 @@ setStatusUpdateListener((metaMessageId, status, timestamp, errors) => {
 // ==========================================================================
 
 // 1. AUTOMATIC PO DISPATCHING ENDPOINT (Section 5, 6, 9)
+async function requiresManualOfflineDispatch(orderId: unknown, poNumber: unknown, snapshot?: unknown) {
+  if (isOfflinePlacedOrder(snapshot, orderId, poNumber)) return true;
+  const id = String(orderId || poNumber || "").trim().replace(/^#/, "");
+  const adminApp = getFirebaseAdminApp();
+  if (!id || id.includes("/") || !adminApp) return false;
+  const order = await getAdminFirestore(adminApp).collection("placed_orders").doc(id).get();
+  return isOfflinePlacedOrder(order.data());
+}
+
 app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-email"], async (req, res) => {
   if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
     return res.status(401).json({
@@ -1538,7 +1615,7 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
       googleAccessToken
     } = req.body;
 
-    const effectiveToken = reqAccessToken || googleAccessToken;
+    const effectiveToken = process.env.TEJAS_STAGE === "staging" ? undefined : reqAccessToken || googleAccessToken;
 
     const poNumber = reqPoNumber || orderDetails?.id;
     const supplier = String(reqSupplierName || orderDetails?.supplier || "Supplier").trim();
@@ -1546,9 +1623,16 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
     const poRef = String(poNumber || batchId || orderId).trim();
     const recipientEmail = String(to || "").trim();
 
+    if (req.body?.manualOfflineSend !== true && await requiresManualOfflineDispatch(orderId, poRef, orderDetails)) {
+      return res.status(409).json({ success: false, code: "OFFLINE_MANUAL_SEND_REQUIRED", error: "Offline purchase orders require an explicit manual send." });
+    }
+
     // 1A. DUPLICATE-PREVENTION & IDEMPOTENCY CHECK (Section 9)
-    if (!isManualRetry && isOrderAlreadySent(orderId)) {
+    if (!isNotificationDryRunMode() && !isManualRetry && isOrderAlreadySent(orderId)) {
       const existingRecord = getTrackingRecord(orderId);
+      if (existingRecord?.status === "Sending") {
+        return res.status(409).json({ success: false, code: "DISPATCH_IN_PROGRESS", error: "Email dispatch is still in progress." });
+      }
       console.log(`[Email Dispatcher] Order ${orderId} already sent or processed (Status: ${existingRecord?.status}). Duplicate email prevented.`);
       return res.status(200).json({
         success: true,
@@ -1589,6 +1673,46 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
       });
     }
 
+    const previewEmailGuard = validatePreviewRecipient("email", recipientEmail);
+    if (!previewEmailGuard.allowed) {
+      return res.status(400).json({
+        success: false,
+        status: "failed",
+        code: previewEmailGuard.code,
+        error: previewEmailGuard.reason,
+      });
+    }
+
+    // Server-enforced Preview dry-run guard (never writes "Sending" or calls Gmail/SMTP)
+    if (isNotificationDryRunMode()) {
+      const simId = `sim_email_preview_${Date.now()}`;
+      recordDispatch({
+        type: "po_email",
+        target: recipientEmail,
+        recipientName: supplier,
+        subject: subject || `Tejas Canvassing PO ${poRef}`,
+        status: "simulated",
+        details: `[DRY-RUN / SIMULATED — NOT SENT] Simulated PO email for ${orderId}.`,
+      });
+      return res.status(200).json({
+        success: true,
+        status: "Simulated",
+        simulated: true,
+        dryRun: true,
+        isLiveSent: false,
+        messageId: simId,
+        message: `[DRY-RUN / SIMULATED — NOT SENT] Simulated PO email dispatch for ${recipientEmail}. No real Gmail or SMTP message was sent.`,
+      });
+    }
+
+    const offlineManual = req.body.manualOfflineSend === true;
+    const finish = offlineManual
+      ? await reserveManualDispatch(staffDb(), orderId, "email", "", req.body.previousMessageId)
+      : null;
+    if (offlineManual && !finish) {
+      return res.status(409).json({success:false,code:"DISPATCH_IN_PROGRESS",error:"Refresh the PO and check prior dispatch before resending."});
+    }
+
     // 1C. CRYPTOGRAPHIC ACKNOWLEDGEMENT TOKEN & URL (Section 8)
     const host = req.get("host") || "app.tejasc.in";
     const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" || host.includes("tejasc.in") ? "https" : "http";
@@ -1596,7 +1720,7 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
 
     const { token, dateStr } = generateAcknowledgementToken(orderId, recipientEmail);
     const ackUrl = `${baseUrl}/acknowledge-po?po=${encodeURIComponent(orderId)}&t=${token}&d=${dateStr}`;
-    const trackingPixelUrl = `${baseUrl}/api/track-open?po=${encodeURIComponent(orderId)}&t=${token}`;
+    const trackingPixelUrl = `${baseUrl}/api/track-open?po=${encodeURIComponent(orderId)}&t=${token}&d=${dateStr}`;
 
     // 1D. QUEUE EMAIL JOB (Section 7)
     queueEmailJob({
@@ -1690,7 +1814,7 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
     }
 
     // Try Method 2: Verified SMTP transporter (if SMTP_PASS is configured)
-    if (!sentMessageId && hasSmtpConfig) {
+    if (!sentMessageId && hasSmtpConfig && !(offlineManual && /timeout|timed out|ECONNRESET|socket|network|fetch failed/i.test(lastError || ""))) {
       try {
         console.log(`[Email Dispatcher] Transmitting PO via SMTP transporter (${smtpUser}) to ${recipientEmail}...`);
         const nodemailer = await import("nodemailer");
@@ -1698,15 +1822,21 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
         const cleanPort = parseInt(process.env.SMTP_PORT || "465", 10);
         const transporter = cleanHost.includes("gmail")
           ? nodemailer.createTransport({
-              service: "gmail",
-              auth: { user: smtpUser, pass: smtpPass },
-            })
+            service: "gmail",
+            auth: { user: smtpUser, pass: smtpPass },
+            connectionTimeout: 6000,
+            greetingTimeout: 6000,
+            socketTimeout: 8000,
+          })
           : nodemailer.createTransport({
-              host: cleanHost,
-              port: cleanPort,
-              secure: cleanPort === 465,
-              auth: { user: smtpUser, pass: smtpPass },
-            });
+            host: cleanHost,
+            port: cleanPort,
+            secure: cleanPort === 465,
+            auth: { user: smtpUser, pass: smtpPass },
+            connectionTimeout: 6000,
+            greetingTimeout: 6000,
+            socketTimeout: 8000,
+          });
 
         const attachments: any[] = [];
         if (finalHtml.includes('cid:company-logo') || finalHtml.includes('cid:logo')) {
@@ -1720,7 +1850,7 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
         const info = await transporter.sendMail({
           from: `"Tejas Canvassing" <${process.env.SMTP_FROM || smtpUser}>`,
           to: recipientEmail,
-          cc: uniqueCc || process.env.SMTP_FROM || smtpUser,
+          cc: process.env.TEJAS_STAGE === "staging" ? undefined : uniqueCc || process.env.SMTP_FROM || smtpUser,
           subject: finalSubject,
           html: finalHtml,
           text: finalText,
@@ -1736,6 +1866,7 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
 
     // If an actual email was successfully transmitted:
     if (sentMessageId) {
+      if (finish) await finish(sentMessageId).catch(() => console.error("Manual email needs reconciliation."));
       const updatedRecord = updateTrackingStatus(orderId, {
         status: "Sent",
         sentAt: new Date().toISOString(),
@@ -1768,6 +1899,7 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
     }
 
     // Both methods failed: NEVER return fake 200 "Sent"! Return 500 error!
+    if (finish && !/timeout|timed out|ECONNRESET|socket|network|fetch failed/i.test(lastError || '')) await finish();
     const failureReason = lastError || "Neither Gmail API nor SMTP transporter could deliver the message.";
     const failedRecord = updateTrackingStatus(orderId, {
       status: "Bounced/Failed",
@@ -1805,14 +1937,25 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
 });
 
 // 2. GMAIL OAUTH AUTHORIZATION URL ROUTE (Section 6)
-app.get(["/api/auth/gmail/authorize", "/auth/gmail/authorize"], (req, res) => {
+function gmailState(nonce: string, issued: number) {
+  const data = nonce + "." + issued;
+  return data + "." + crypto.createHmac("sha256", SERVER_AUTH_SECRET).update("gmail:" + data).digest("hex");
+}
+
+app.get(["/api/auth/gmail/authorize", "/auth/gmail/authorize"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   try {
     const host = req.get("host") || "app.tejasc.in";
     const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" || host.includes("tejasc.in") ? "https" : "http";
     const redirectUri = `${protocol}://${host}/api/auth/gmail/callback`;
 
-    const url = getAuthorizationUrl(redirectUri);
-    return res.redirect(url);
+    const nonce = crypto.randomBytes(32).toString("hex");
+    const state = gmailState(nonce, Date.now());
+    res.cookie("gmail_state", state, { httpOnly: true, sameSite: "lax", secure: req.secure || protocol === "https", maxAge: 600000 });
+    return res.json({ url: getAuthorizationUrl(redirectUri, state) });
   } catch (err: any) {
     return res.status(400).json({ success: false, error: err?.message || "Could not generate Google authorization URL." });
   }
@@ -1820,7 +1963,14 @@ app.get(["/api/auth/gmail/authorize", "/auth/gmail/authorize"], (req, res) => {
 
 // 3. GMAIL OAUTH CALLBACK ROUTE (Section 6)
 app.get(["/api/auth/gmail/callback", "/auth/gmail/callback"], async (req, res) => {
-  const { code, error } = req.query;
+  const { code, error, state } = req.query;
+  const cookie = req.headers.cookie?.match(/(?:^|;\s*)gmail_state=([a-f0-9]{64}\.\d{13}\.[a-f0-9]{64})(?:;|$)/)?.[1];
+  const [nonce, issued] = cookie?.split(".") || [];
+  if (!cookie || Date.now() - Number(issued) > 600000 || cookie !== gmailState(nonce, Number(issued))) {
+    return res.status(403).json({ error: "Expired or invalid authorization state." });
+  }
+  if (!cookie || state !== cookie) return res.status(403).json({ error: "Invalid authorization state." });
+  res.clearCookie("gmail_state");
 
   if (error) {
     console.error("[Gmail OAuth Callback] Authorization error:", error);
@@ -1848,6 +1998,10 @@ app.get(["/api/auth/gmail/callback", "/auth/gmail/callback"], async (req, res) =
 // 4. GMAIL OAUTH STATUS ROUTE (Section 6)
 // 4B. TEST GMAIL API REST CONNECTIVITY
 app.get(["/api/auth/gmail/test", "/auth/gmail/test"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   try {
     const result = await testGmailApiConnection();
     return res.json(result);
@@ -1856,7 +2010,11 @@ app.get(["/api/auth/gmail/test", "/auth/gmail/test"], async (req, res) => {
   }
 });
 
-app.get(["/api/auth/gmail/status", "/auth/gmail/status"], (req, res) => {
+app.get(["/api/auth/gmail/status", "/auth/gmail/status"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   const creds = getStoredOAuthCredentials();
   const configured = isGmailOAuthConfigured();
   return res.json({
@@ -1905,8 +2063,65 @@ app.post(["/api/update-gmail-oauth-credentials", "/update-gmail-oauth-credential
 });
 
 // 6. PO EMAIL TRACKING LIST & STATS (Section 7, 10)
-app.get(["/api/po-tracking", "/po-tracking"], (req, res) => {
-  const records = getAllTrackingRecords();
+app.get(["/api/po-tracking", "/po-tracking"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
+  const localRecords = getAllTrackingRecords();
+  const mergedMap = new Map<string, any>();
+  localRecords.forEach((r) => {
+    if (r.orderId) mergedMap.set(r.orderId, r);
+  });
+
+  // Merge durable Firestore notification_jobs so tracking survives serverless cold starts
+  try {
+    await triggerPiggybackNotificationRecovery();
+    const jobs = await getDefaultNotificationService().getAllJobs();
+    jobs.forEach((job) => {
+      const existing = mergedMap.get(job.orderId) || {
+        orderId: job.orderId,
+        poRef: job.poNumber || job.orderId,
+        supplierName: job.recipientName,
+        recipientEmail: job.channel === "email" ? job.recipient : "",
+        status: "Queued",
+        queuedAt: job.createdAt,
+        openCount: 0,
+        attempts: job.attemptCount,
+        maxAttempts: 5,
+        timeline: [],
+        lastUpdated: job.updatedAt,
+      };
+      if (job.channel === "email") {
+        existing.status =
+          job.status === "Sent"
+            ? "Sent"
+            : job.status === "Failed" || job.status === "Uncertain"
+              ? "Bounced/Failed"
+              : job.status;
+        existing.sentAt = job.sentAt || existing.sentAt;
+        existing.gmailMessageId = job.providerMessageId || existing.gmailMessageId;
+        existing.threadId = job.threadId || existing.threadId;
+        existing.failureReason = job.lastErrorMessage || existing.failureReason;
+        existing.attempts = Math.max(existing.attempts || 0, job.attemptCount || 0);
+        existing.lastUpdated = job.updatedAt || existing.lastUpdated;
+      } else if (job.channel === "whatsapp") {
+        existing.whatsappSent =
+          job.status === "Accepted" || job.status === "Sent" || job.status === "Delivered" || job.status === "Read"
+            ? true
+            : existing.whatsappSent;
+        existing.whatsappStatus = job.status === "Read" ? "Delivered" : job.status;
+        existing.whatsappMessageId = job.providerMessageId || existing.whatsappMessageId;
+        existing.whatsappSentAt = job.acceptedAt || existing.whatsappSentAt;
+        existing.whatsappError = job.lastErrorMessage || existing.whatsappError;
+      }
+      mergedMap.set(job.orderId, existing);
+    });
+  } catch (err: any) {
+    console.warn("[/api/po-tracking] Notice reading durable jobs:", err?.message || err);
+  }
+
+  const records = Array.from(mergedMap.values());
   const stats = {
     total: records.length,
     queued: records.filter(r => r.status === 'Queued' || r.status === 'Sending').length,
@@ -1927,6 +2142,10 @@ app.get(["/api/po-tracking", "/po-tracking"], (req, res) => {
 
 // 7. CHECK GMAIL MAILBOX FOR BOUNCES (Section 8)
 app.get(["/api/po-tracking/check-bounces", "/po-tracking/check-bounces"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   if (!isGmailOAuthConfigured()) {
     return res.json({ success: false, error: "Gmail OAuth not configured." });
   }
@@ -1975,32 +2194,75 @@ app.get(["/api/po-tracking/check-bounces", "/po-tracking/check-bounces"], async 
 });
 
 // 8. GET SPECIFIC PO TRACKING RECORD (Section 7)
-app.get(["/api/po-tracking/:orderId", "/po-tracking/:orderId"], (req, res) => {
+app.get(["/api/po-tracking/:orderId", "/po-tracking/:orderId"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   const orderId = req.params.orderId;
-  const record = getTrackingRecord(orderId);
+  let record: any = getTrackingRecord(orderId);
+  if (!record) {
+    try {
+      const history = await getDefaultNotificationService().getOrderNotificationHistory(orderId, orderId);
+      const emailJob = history.jobs.find((j) => j.channel === "email");
+      if (emailJob) {
+        record = {
+          orderId: emailJob.orderId,
+          poRef: emailJob.poNumber || emailJob.orderId,
+          supplierName: emailJob.recipientName,
+          recipientEmail: emailJob.recipient,
+          status:
+            emailJob.status === "Sent"
+              ? "Sent"
+              : emailJob.status === "Failed" || emailJob.status === "Uncertain"
+                ? "Bounced/Failed"
+                : emailJob.status,
+          queuedAt: emailJob.createdAt,
+          sentAt: emailJob.sentAt || undefined,
+          gmailMessageId: emailJob.providerMessageId || undefined,
+          threadId: emailJob.threadId || undefined,
+          failureReason: emailJob.lastErrorMessage || undefined,
+          attempts: emailJob.attemptCount,
+          maxAttempts: 5,
+          openCount: 0,
+          timeline: history.logs.map((l) => ({
+            event: l.eventType,
+            timestamp: l.timestampIso,
+            details: l.details,
+            source: "backend",
+          })),
+          lastUpdated: emailJob.updatedAt,
+        };
+      }
+    } catch { }
+  }
   if (!record) {
     return res.status(404).json({ success: false, error: `Tracking record for order ${orderId} not found.` });
   }
   return res.json({ success: true, record });
 });
 
-// MARK PO EMAIL SENT ACTION (e.g. sent via Gmail Web or external client)
-app.post(["/api/po-tracking/:orderId/mark-sent", "/po-tracking/:orderId/mark-sent"], (req, res) => {
-  const { orderId } = req.params;
-  const updated = updateTrackingStatus(orderId, {
-    status: "Sent",
-    sentAt: new Date().toISOString(),
-  }, {
-    event: "PO Email Sent via Direct Gmail Web",
-    details: `Supplier PO for order ${orderId} transmitted directly via pre-filled Gmail Web compose.`,
-    source: "tracker",
-  });
-  return res.json({ success: true, record: updated });
+// Older clients called this after opening a draft, without a provider send outcome.
+app.post(["/api/po-tracking/:orderId/mark-sent", "/po-tracking/:orderId/mark-sent"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
+  return res.status(410).json({ success: false, error: "Email status requires a recorded delivery-provider outcome." });
 });
 
 // 9. MANUAL RETRY ACTION FOR RECOVERY AFTER FAILURE (Section 9, 12)
 app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], async (req, res) => {
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({
+      success: false,
+      error: "Unauthorized: Admin privileges required for purchase order retry.",
+    });
+  }
   const orderId = req.params.orderId;
+  if (await requiresManualOfflineDispatch(orderId, orderId).catch(() => true)) {
+    return res.status(409).json({success:false,code:"OFFLINE_MANUAL_SEND_REQUIRED",error:"Use the offline PO confirmation dialog to resend."});
+  }
   const record = getTrackingRecord(orderId);
   if (!record) {
     return res.status(404).json({ success: false, error: `Tracking record for order ${orderId} not found.` });
@@ -2043,6 +2305,28 @@ app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], asy
       return res.status(400).json({ success: false, error: "Official PO HTML content is required to dispatch." });
     }
 
+    const previewRetryEmailGuard = validatePreviewRecipient("email", record.recipientEmail);
+    if (!previewRetryEmailGuard.allowed) {
+      return res.status(400).json({
+        success: false,
+        code: previewRetryEmailGuard.code,
+        error: previewRetryEmailGuard.reason,
+      });
+    }
+
+    if (isNotificationDryRunMode()) {
+      const simId = `sim_email_retry_preview_${Date.now()}`;
+      return res.json({
+        success: true,
+        status: "Simulated",
+        simulated: true,
+        dryRun: true,
+        isLiveSent: false,
+        messageId: simId,
+        message: `[DRY-RUN / SIMULATED — NOT SENT] Simulated retry for ${record.recipientEmail}. No real Gmail or SMTP message was sent.`,
+      });
+    }
+
     if (hasOAuthConfig) {
       const sendResult = await sendEmailViaGmailApi({
         to: record.recipientEmail,
@@ -2070,15 +2354,21 @@ app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], asy
       const cleanPort = parseInt(process.env.SMTP_PORT || "465", 10);
       const transporter = cleanHost.includes("gmail")
         ? nodemailer.createTransport({
-            service: "gmail",
-            auth: { user: smtpUser, pass: smtpPass },
-          })
+          service: "gmail",
+          auth: { user: smtpUser, pass: smtpPass },
+          connectionTimeout: 6000,
+          greetingTimeout: 6000,
+          socketTimeout: 8000,
+        })
         : nodemailer.createTransport({
-            host: cleanHost,
-            port: cleanPort,
-            secure: cleanPort === 465,
-            auth: { user: smtpUser, pass: smtpPass },
-          });
+          host: cleanHost,
+          port: cleanPort,
+          secure: cleanPort === 465,
+          auth: { user: smtpUser, pass: smtpPass },
+          connectionTimeout: 6000,
+          greetingTimeout: 6000,
+          socketTimeout: 8000,
+        });
 
       const retryAttachments: any[] = [];
       if (htmlContent.includes('cid:company-logo') || htmlContent.includes('cid:logo')) {
@@ -2092,7 +2382,7 @@ app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], asy
       const info = await transporter.sendMail({
         from: `"Tejas Canvassing" <${process.env.SMTP_FROM || smtpUser}>`,
         to: record.recipientEmail,
-        cc: process.env.SMTP_FROM || smtpUser,
+        cc: process.env.TEJAS_STAGE === "staging" ? undefined : process.env.SMTP_FROM || smtpUser,
         subject,
         html: htmlContent,
         text: textContent,
@@ -2168,7 +2458,11 @@ app.post(["/api/integration/sync-po", "/integration/sync-po"], async (req, res) 
 /**
  * Read-only status route for a specific PO's synchronization state
  */
-app.get(["/api/integration/sync-status/:poNumber", "/integration/sync-status/:poNumber"], (req, res) => {
+app.get(["/api/integration/sync-status/:poNumber", "/integration/sync-status/:poNumber"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   const poNumber = req.params.poNumber;
   const record = getSyncRecord(poNumber);
   return res.json({
@@ -2181,7 +2475,11 @@ app.get(["/api/integration/sync-status/:poNumber", "/integration/sync-status/:po
 /**
  * List all synchronization records for integration monitoring
  */
-app.get(["/api/integration/sync-records", "/integration/sync-records"], (req, res) => {
+app.get(["/api/integration/sync-records", "/integration/sync-records"], async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
   const records = getAllSyncRecords();
   return res.json({
     success: true,
@@ -2217,11 +2515,21 @@ app.post(
   }
 );
 
+async function requireOperations(req: express.Request, res: express.Response, next: express.NextFunction) {
+  res.setHeader("Cache-Control", "private, no-store");
+  const session = verifySignedToken(req.headers.authorization?.replace(/^Bearer /, "") || "");
+  if (session?.role === "employee" || await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true })) {
+    return next();
+  }
+  return res.status(401).json({ success: false, error: "Operations sign-in required." });
+}
+
 /**
  * Feed of recent miller updates (bills, loadings, confirmations)
  */
 app.get(
   ["/api/integration/miller-updates", "/integration/miller-updates"],
+  requireOperations,
   (_req, res) => {
     try {
       const updates = getAllMillerUpdates();
@@ -2246,6 +2554,7 @@ app.get(
  */
 app.post(
   ["/api/integration/miller-updates/mark-read", "/integration/miller-updates/mark-read"],
+  requireOperations,
   (req, res) => {
     const { id } = req.body || {};
     if (!id) return res.status(400).json({ success: false, error: "Missing update 'id'." });
@@ -2259,6 +2568,7 @@ app.post(
  */
 app.post(
   ["/api/integration/miller-updates/mark-all-read", "/integration/miller-updates/mark-all-read"],
+  requireOperations,
   (_req, res) => {
     const marked = markAllUpdatesAsRead();
     return res.json({ success: true, marked, unreadCount: 0 });
@@ -2270,6 +2580,7 @@ app.post(
  */
 app.all(
   ["/api/integration/sync-app-b", "/integration/sync-app-b"],
+  requireOperations,
   async (_req, res) => {
     try {
       const result = await syncAcceptedOrdersFromAppB();
@@ -2289,7 +2600,10 @@ app.all(
  */
 app.post(
   ["/api/integration/miller-updates/clear-test-data", "/integration/miller-updates/clear-test-data"],
-  (_req, res) => {
+  async (req, res) => {
+    if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+      return res.status(401).json({ success: false, error: "Administrator authentication required." });
+    }
     try {
       const removed = removeTestUpdates();
       return res.json({ success: true, removed, count: getAllMillerUpdates().length });
@@ -2412,8 +2726,11 @@ app.post(["/api/dispatch-quote", "/dispatch-quote"], async (req, res) => {
       </html>
     `;
 
-    let sendResult = null;
-    if (isGmailOAuthConfigured()) {
+    const dryRun = isNotificationDryRunMode() || process.env.TEJAS_STAGE === "staging";
+    let sendResult: { id: string | null } | null = null;
+    if (dryRun) {
+      console.log("[Quote Dispatcher][Dry-Run] Preview dry-run active — quote email to nani@tejasc.in NOT dispatched.");
+    } else if (isGmailOAuthConfigured()) {
       sendResult = await sendEmailViaGmailApi({
         to: "nani@tejasc.in",
         cc: requesterEmail && requesterEmail.includes("@") ? requesterEmail : undefined,
@@ -2428,17 +2745,24 @@ app.post(["/api/dispatch-quote", "/dispatch-quote"], async (req, res) => {
 
     recordDispatch({
       type: "quote_email",
-      target: "nani@tejasc.in",
+      target: dryRun ? "preview-dry-run@example.com" : "nani@tejasc.in",
       recipientName: requesterName,
       subject,
       message: textContent,
-      status: "sent",
-      details: sendResult ? `Sent via Gmail API (ID: ${sendResult.id})` : "Logged locally (Gmail OAuth pending)",
+      status: dryRun ? "simulated" : "sent",
+      details: dryRun
+        ? "[DRY-RUN / SIMULATED — NOT SENT] Quote inquiry logged in Preview dry-run mode."
+        : sendResult
+          ? `Sent via Gmail API (ID: ${sendResult.id})`
+          : "Logged locally (Gmail OAuth pending)",
     });
 
     return res.status(200).json({
       success: true,
-      message: "Quote request details successfully sent to email (nani@tejasc.in).",
+      ...(dryRun ? { simulated: true, dryRun: true } : {}),
+      message: dryRun
+        ? "[DRY-RUN / SIMULATED — NOT SENT] Quote inquiry recorded in Preview dry-run mode."
+        : "Quote request details successfully sent to email (nani@tejasc.in).",
       messageId: sendResult?.id || null,
     });
   } catch (err: any) {
@@ -2524,7 +2848,8 @@ app.get(["/api/track-open", "/track-open"], (req, res) => {
   const { po } = req.query;
   const orderId = String(po || "").trim();
 
-  if (orderId) {
+  const record = orderId ? getTrackingRecord(orderId) : null;
+  if (record && verifyAcknowledgementToken(orderId, record.recipientEmail, String(req.query.t || ""), String(req.query.d || ""))) {
     recordEmailOpen(orderId);
   }
 
@@ -2541,24 +2866,19 @@ app.get(["/api/track-open", "/track-open"], (req, res) => {
   return res.end(transparentGif);
 });
 
-// Helper for formatting phone numbers to E.164 and WhatsApp format
+// Strictly validates & formats Indian mobile numbers without any silent fallback phone number
 function formatPhoneNumber(phone: string) {
-  let digits = String(phone || "").replace(/[^0-9]/g, "");
-  while (digits.startsWith("0")) digits = digits.substring(1);
-  while (digits.startsWith("9191") && digits.length > 12) {
-    digits = digits.substring(2);
+  const check = validateIndianMobileForWhatsApp(phone);
+  if (check.valid && check.e164 && check.digits && check.national) {
+    return { valid: true as const, e164: check.e164, digits: check.digits, national: check.national };
   }
-  if (digits.length === 10) {
-    return { e164: `+91${digits}`, digits: `91${digits}`, national: digits };
-  }
-  if (digits.startsWith("91") && digits.length === 12) {
-    return { e164: `+${digits}`, digits, national: digits.substring(2) };
-  }
-  if (digits.length > 10) {
-    const last10 = digits.slice(-10);
-    return { e164: `+91${last10}`, digits: `91${last10}`, national: last10 };
-  }
-  return { e164: "+919945351166", digits: "919945351166", national: "9945351166" };
+  return {
+    valid: false as const,
+    error: check.error || "Invalid Indian mobile number.",
+    e164: "",
+    digits: "",
+    national: "",
+  };
 }
 
 export function getMetaWhatsAppCredentials() {
@@ -2620,6 +2940,16 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
     languageCode,
   } = req.body;
 
+  if (req.body?.manualOfflineSend !== true) {
+    try {
+      if (await requiresManualOfflineDispatch(orderId, poNumber)) {
+        return res.status(409).json({ success: false, code: "OFFLINE_MANUAL_SEND_REQUIRED", error: "Offline purchase orders require an explicit manual send." });
+      }
+    } catch {
+      return res.status(503).json({ success: false, error: "Could not verify the order before dispatch." });
+    }
+  }
+
   // Enforce secure server-side Meta credentials only - never accept client tokens or phone IDs
   const metaCreds = getMetaWhatsAppCredentials();
   const activePhoneId = metaCreds.phoneId || process.env.META_WHATSAPP_PHONE_NUMBER_ID || "";
@@ -2631,16 +2961,62 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
     return res.status(400).json({ error: "Recipient phone number ('to') and order notification details are required." });
   }
 
-  const { e164, digits } = formatPhoneNumber(String(to));
+  const phoneFormatted = formatPhoneNumber(String(to));
+  if (!phoneFormatted.valid) {
+    return res.status(400).json({
+      success: false,
+      gateway: "meta_whatsapp",
+      status: "Failed",
+      errorCode: "INVALID_PHONE",
+      error: phoneFormatted.error,
+    });
+  }
+  const { e164, digits } = phoneFormatted;
+  const previewPhoneGuard = validatePreviewRecipient("whatsapp", digits);
+  if (!previewPhoneGuard.allowed) {
+    return res.status(400).json({
+      success: false,
+      gateway: "meta_whatsapp",
+      status: "Failed",
+      errorCode: previewPhoneGuard.code || "PREVIEW_REAL_RECIPIENT_BLOCKED",
+      error: previewPhoneGuard.reason,
+    });
+  }
+
+  if (isNotificationDryRunMode()) {
+    const simId = `sim_wa_preview_${Date.now()}`;
+    const logged = recordDispatch({
+      type: "whatsapp",
+      target: e164,
+      recipientName: buyerName || "Buyer",
+      message: String(message || `Simulated Template: ${activeTemplate}`),
+      status: "simulated",
+      deliveryStatus: "simulated",
+      metaMessageId: simId,
+      details: `[DRY-RUN / SIMULATED — NOT SENT] Simulated WhatsApp dispatch in Preview dry-run mode (Message ID: ${simId}). No real Meta message sent.`,
+    });
+    return res.status(200).json({
+      success: true,
+      gateway: "meta_whatsapp",
+      status: "Simulated",
+      simulated: true,
+      dryRun: true,
+      isLiveSent: false,
+      messageId: simId,
+      formattedPhone: e164,
+      message: "[DRY-RUN / SIMULATED — NOT SENT] Preview dry-run mode prevented live WhatsApp transmission.",
+      log: logged,
+    });
+  }
+
   const waDirectUrl = `https://api.whatsapp.com/send?phone=${digits}&text=${encodeURIComponent(message || "")}`;
 
   // 1. Check for Meta WhatsApp Cloud API Credentials on server
   if (activePhoneId && activeToken) {
     console.log("[Meta WhatsApp Cloud API] Initiating dispatch:", {
-      destination: digits,
+      destination: maskPhoneNumber(digits),
       phoneId: activePhoneId,
       template: activeTemplate || "(raw text)",
-      tokenPrefix: `${activeToken.substring(0, 8)}...`
     });
 
     try {
@@ -2651,7 +3027,8 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
             "Authorization": `Bearer ${activeToken}`,
             "Content-Type": "application/json"
           },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(8500),
         });
         const text = await response.text();
         let parsed: any = {};
@@ -2717,15 +3094,21 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
         });
       }
 
+      const manual = req.body.manualOfflineSend === true;
+      const finish = manual ? await reserveManualDispatch(staffDb(), String(orderId), "whatsapp", req.body.subOrderId, req.body.previousMessageId) : null;
+      if (manual && !finish) {
+        return res.status(409).json({success:false,code:"DISPATCH_IN_PROGRESS",error:"Check the current suborder status before resending."});
+      }
       const { response: metaResponse, data: metaData } = await sendMetaMessage(metaPayload);
 
       console.log("[Meta WhatsApp API Response]:", {
         status: metaResponse.status,
-        data: metaData
+        errorCode: metaData.error?.code
       });
 
-      if (metaResponse.ok && !metaData.error) {
-        const messageId = metaData.messages?.[0]?.id || "accepted";
+      if (metaResponse.ok && !metaData.error && metaData.messages?.[0]?.id) {
+        const messageId = metaData.messages[0].id;
+        if (finish) await finish(messageId).catch(() => console.error("Manual WhatsApp needs reconciliation."));
         const logged = recordDispatch({
           type: "whatsapp",
           target: e164,
@@ -2739,6 +3122,19 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
         });
 
         const trackingRef = String(poNumber || orderId || "").trim();
+        if (req.body.manualOfflineSend === true && req.body.subOrderId && isOfflinePlacedOrder(null, trackingRef) && !trackingRef.includes("/")) {
+          const admin = getFirebaseAdminApp();
+          if (admin) {
+            try {
+              await recordOfflineReceipt(getAdminFirestore(admin), messageId, "Accepted", new Date().toISOString(), {
+                orderId: trackingRef, subId: String(req.body.subOrderId),
+              });
+            } catch {
+              // Meta has accepted the send. Returning a send failure here would encourage duplicate sends.
+              console.error("[Offline PO] Could not persist WhatsApp receipt linkage.");
+            }
+          }
+        }
         if (trackingRef) {
           try {
             updateTrackingStatus(trackingRef, {
@@ -2750,7 +3146,7 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
               details: `Notification accepted by Meta Graph API for ${digits} (Message ID: ${messageId}). Awaiting webhook delivery receipt.`,
               source: "backend",
             });
-          } catch {}
+          } catch { }
         }
 
         // Return HTTP 200 with clear Accepted status (not claiming delivered yet)
@@ -2767,6 +3163,7 @@ app.post(["/api/dispatch-whatsapp", "/dispatch-whatsapp"], async (req, res) => {
           log: logged
         });
       } else {
+        if (finish && metaResponse.status >= 400 && metaResponse.status < 500) await finish();
         const errorMsg = metaData.error?.message || metaData.error?.error_user_msg || `Meta WhatsApp API error (HTTP ${metaResponse.status})`;
         const errorCode = metaData.error?.code || metaResponse.status;
         const httpStatus = metaResponse.status >= 400 ? metaResponse.status : 400;
@@ -3125,6 +3522,21 @@ app.post(["/api/orders/repair-ledger-links", "/orders/repair-ledger-links"], asy
   }
 });
 
+app.post(['/api/buyer/checkout','/buyer/checkout'],async (req,res)=>{
+  const admin=getFirebaseAdminApp();
+  if(!admin) return res.status(503).json({success:false});
+  const token=req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1];
+  if(!token) return res.status(401).json({success:false});
+  const user=await getAdminAuth(admin).verifyIdToken(token,true).catch(()=>null);
+  if(!user) return res.status(401).json({success:false});
+  try {
+    const result=await checkout(getAdminFirestore(admin),user,req.body);
+    return res.json({success:true,...result});
+  } catch(error){
+    return res.status(error instanceof InvalidCheckout?400:error instanceof CheckoutConflict?409:503).json({success:false});
+  }
+});
+
 // Secure server-side projection for authenticated Buyer "My Orders":
 // Never exposes grouped PO sibling buyers' details, batch totals, or unrelated records.
 app.get(["/api/buyer/my-orders", "/buyer/my-orders"], async (req, res) => {
@@ -3141,6 +3553,658 @@ app.get(["/api/buyer/my-orders", "/buyer/my-orders"], async (req, res) => {
     });
   }
 });
+
+async function executeServerPoEmailSend(
+  payload: EmailDispatchJobPayload,
+  ctx?: { orderId?: string; correlationId?: string; effectiveToken?: string }
+): Promise<EmailProviderSendResult> {
+  const disallowedCc = new Set(["tejasadinarayan@gmail.com", "tejascanvassing@gmail.com"]);
+  const recipientEmail = String(payload.to || "").trim();
+  const poRef = String(payload.poNumber || ctx?.orderId || "").trim();
+  const supplier = String(payload.supplierName || "Supplier").trim();
+
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!recipientEmail || !emailRegex.test(recipientEmail)) {
+    return {
+      success: false,
+      status: "Failed",
+      errorCode: "INVALID_SUPPLIER_EMAIL",
+      errorMessage: "Supplier email address is missing or invalid.",
+      retryable: false,
+      uncertain: false,
+    };
+  }
+
+  const previewEmailCheck = validatePreviewRecipient("email", recipientEmail);
+  if (!previewEmailCheck.allowed) {
+    return {
+      success: false,
+      status: "Failed",
+      errorCode: previewEmailCheck.code || "PREVIEW_REAL_RECIPIENT_BLOCKED",
+      errorMessage: previewEmailCheck.reason || "Real recipient email blocked in Preview.",
+      retryable: false,
+      uncertain: false,
+    };
+  }
+
+  if (isNotificationDryRunMode()) {
+    return {
+      success: true,
+      simulated: true,
+      status: "Simulated",
+      messageId: `sim_email_preview_${Date.now()}`,
+      method: "preview_dry_run",
+    };
+  }
+
+  const adminEmails = [
+    ...(payload.cc ? String(payload.cc).split(",").map((s) => s.trim()) : []),
+    process.env.GMAIL_SENDER_EMAIL || process.env.GMAIL_USER_EMAIL || "nani@tejasc.in",
+    process.env.SMTP_FROM,
+    process.env.SMTP_USER,
+    ...(payload.from ? [String(payload.from).trim()] : []),
+  ];
+  const uniqueCc = Array.from(
+    new Set(
+      adminEmails
+        .filter(Boolean)
+        .map((e) => String(e).trim().toLowerCase())
+        .filter((e) => e && e !== recipientEmail.toLowerCase() && !disallowedCc.has(e))
+    )
+  ).join(", ");
+
+  const finalSubject = payload.subject || `Tejas Canvassing: Purchase Order ${poRef} - ${supplier}`;
+  const finalHtml = payload.html || `<p>Purchase Order ${poRef} from Tejas Canvassing</p>`;
+  const finalText = payload.text || `Official Purchase Order ${poRef} for ${supplier}.`;
+
+  const isTestEnv = process.env.NODE_ENV === "test" || Boolean(process.env.VITEST);
+  if (isTestEnv && process.env.FORCE_REAL_NOTIFICATION_EXECUTOR_IN_TEST !== "true") {
+    return {
+      success: true,
+      status: "Sent",
+      messageId: `test_smtp_${Date.now()}@gmail.com`,
+      method: "test_environment",
+    };
+  }
+
+  const smtpUser = (
+    process.env.SMTP_USER ||
+    process.env.GMAIL_SENDER_EMAIL ||
+    process.env.GMAIL_USER_EMAIL ||
+    process.env.GMAIL_USER ||
+    "nani@tejasc.in"
+  ).trim();
+  const rawSmtpPass = (
+    process.env.SMTP_PASS ||
+    process.env.GMAIL_APP_PASSWORD ||
+    process.env.GMAIL_PASS ||
+    ""
+  ).trim();
+  const smtpPass = rawSmtpPass.replace(/\s+/g, "");
+  const hasSmtpConfig = Boolean(smtpUser && smtpPass);
+  const isServerOAuthConfigured = isGmailOAuthConfigured();
+  const hasClientToken = Boolean(ctx?.effectiveToken);
+
+  let lastClassified: ReturnType<typeof classifyProviderOutcomeError> | null = null;
+
+  if (isServerOAuthConfigured || hasClientToken) {
+    try {
+      const sendResult = await sendEmailViaGmailApi({
+        to: recipientEmail,
+        cc: uniqueCc || "nani@tejasc.in",
+        subject: finalSubject,
+        htmlContent: finalHtml,
+        textContent: finalText,
+        accessToken: isServerOAuthConfigured ? undefined : ctx?.effectiveToken,
+      });
+      return {
+        success: true,
+        status: "Sent",
+        messageId: sendResult.id,
+        threadId: sendResult.threadId,
+        method: "gmail_api",
+      };
+    } catch (gmailErr: any) {
+      lastClassified = classifyProviderOutcomeError("email", {
+        httpStatus: gmailErr?.httpStatus,
+        errorCode: gmailErr?.errorCode,
+        message: gmailErr?.message || "Gmail API failed",
+        isTimeout: gmailErr?.name === "TimeoutError" || gmailErr?.name === "AbortError",
+      });
+    }
+  }
+
+  if (hasSmtpConfig && !lastClassified?.uncertain) {
+    try {
+      const nodemailer = await import("nodemailer");
+      const cleanHost = (process.env.SMTP_HOST || "smtp.gmail.com").trim();
+      const cleanPort = parseInt(process.env.SMTP_PORT || "465", 10);
+      const transporter = cleanHost.includes("gmail")
+        ? nodemailer.createTransport({
+          service: "gmail",
+          auth: { user: smtpUser, pass: smtpPass },
+          connectionTimeout: 6000,
+          greetingTimeout: 6000,
+          socketTimeout: 8000,
+        })
+        : nodemailer.createTransport({
+          host: cleanHost,
+          port: cleanPort,
+          secure: cleanPort === 465,
+          auth: { user: smtpUser, pass: smtpPass },
+          connectionTimeout: 6000,
+          greetingTimeout: 6000,
+          socketTimeout: 8000,
+        });
+
+      const attachments: any[] = [];
+      if (finalHtml.includes("cid:company-logo") || finalHtml.includes("cid:logo")) {
+        attachments.push({
+          filename: "logo.png",
+          content: Buffer.from(TC_COMPANY_LOGO_BASE64.replace(/^data:image\/png;base64,/, ""), "base64"),
+          cid: "company-logo",
+        });
+      }
+
+      const info = await transporter.sendMail({
+        from: `"Tejas Canvassing" <${process.env.SMTP_FROM || smtpUser}>`,
+        to: recipientEmail,
+        cc: process.env.TEJAS_STAGE === "staging" ? undefined : uniqueCc || process.env.SMTP_FROM || smtpUser,
+        subject: finalSubject,
+        html: finalHtml,
+        text: finalText,
+        attachments: attachments.length > 0 ? attachments : undefined,
+      });
+
+      return {
+        success: true,
+        status: "Sent",
+        messageId: info.messageId,
+        method: "smtp",
+      };
+    } catch (smtpErr: any) {
+      lastClassified = classifyProviderOutcomeError("email", {
+        errorCode: smtpErr?.code || smtpErr?.responseCode,
+        message: smtpErr?.message || "SMTP dispatch failed",
+        isTimeout: smtpErr?.code === "ETIMEDOUT",
+      });
+    }
+  }
+
+  return {
+    success: false,
+    status: lastClassified?.uncertain ? "Uncertain" : "Failed",
+    errorCode: lastClassified?.errorCode || "EMAIL_PROVIDER_UNAVAILABLE",
+    errorMessage:
+      lastClassified?.errorMessage ||
+      "Neither Gmail API nor SMTP transporter could deliver the message.",
+    retryable: lastClassified?.retryable ?? true,
+    uncertain: lastClassified?.uncertain ?? false,
+  };
+}
+
+async function executeServerWhatsAppSend(
+  payload: WhatsAppDispatchJobPayload
+): Promise<WhatsAppProviderSendResult> {
+  const phoneCheck = validateIndianMobileForWhatsApp(payload.to);
+  if (!phoneCheck.valid || !phoneCheck.digits || !phoneCheck.e164) {
+    return {
+      success: false,
+      status: "Failed",
+      errorCode: "INVALID_PHONE",
+      errorMessage: phoneCheck.error || "Invalid Indian mobile number.",
+      retryable: false,
+      uncertain: false,
+    };
+  }
+
+  const previewPhoneCheck = validatePreviewRecipient("whatsapp", phoneCheck.digits);
+  if (!previewPhoneCheck.allowed) {
+    return {
+      success: false,
+      status: "Failed",
+      errorCode: previewPhoneCheck.code || "PREVIEW_REAL_RECIPIENT_BLOCKED",
+      errorMessage: previewPhoneCheck.reason || "Real customer phone number blocked in Preview.",
+      retryable: false,
+      uncertain: false,
+    };
+  }
+
+  if (isNotificationDryRunMode()) {
+    return {
+      success: true,
+      simulated: true,
+      status: "Simulated",
+      messageId: `sim_wamid_preview_${Date.now()}`,
+      formattedPhone: phoneCheck.e164,
+    };
+  }
+
+  const metaCreds = getMetaWhatsAppCredentials();
+  const activePhoneId = metaCreds.phoneId || process.env.META_WHATSAPP_PHONE_NUMBER_ID || "";
+  const activeToken = metaCreds.token || process.env.META_WHATSAPP_TOKEN || "";
+  const activeTemplate =
+    payload.templateName ||
+    metaCreds.templateName ||
+    (process.env.META_WHATSAPP_TEMPLATE_NAME &&
+      process.env.META_WHATSAPP_TEMPLATE_NAME !== "order_placed_notification"
+      ? process.env.META_WHATSAPP_TEMPLATE_NAME
+      : "") ||
+    "order_notify";
+  const activeLang = String(payload.languageCode || process.env.META_WHATSAPP_LANGUAGE_CODE || "en").trim() || "en";
+
+  if (!activePhoneId || !activeToken) {
+    return {
+      success: false,
+      status: "Failed",
+      errorCode: "SERVER_CREDENTIALS_MISSING",
+      errorMessage:
+        "Meta WhatsApp Cloud API credentials (phone number ID or token) are not configured on the server.",
+      retryable: true,
+      uncertain: false,
+    };
+  }
+
+  const pBuyer = String(payload.buyerName || "").trim();
+  const pBrand = String(payload.brand || "").trim();
+  const pQty = String(payload.qty || "").trim();
+  const pRate = String(payload.rate || "").trim();
+
+  if (!pBuyer || !pBrand || !pQty || !pRate) {
+    return {
+      success: false,
+      status: "Failed",
+      errorCode: "INVALID_TEMPLATE_PARAMS",
+      errorMessage: `Template "${activeTemplate}" requires 4 parameters: buyerName, brand, qty, rate.`,
+      retryable: false,
+      uncertain: false,
+    };
+  }
+
+  const metaPayload = {
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: phoneCheck.digits,
+    type: "template",
+    template: {
+      name: activeTemplate,
+      language: { code: activeLang },
+      components: [
+        {
+          type: "body",
+          parameters: [pBuyer, pBrand, pQty, pRate].map((p) => ({
+            type: "text",
+            text: String(p),
+          })),
+        },
+      ],
+    },
+  };
+
+  try {
+    const response = await fetch(`https://graph.facebook.com/v21.0/${activePhoneId}/messages`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${activeToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(metaPayload),
+      signal: AbortSignal.timeout(8500),
+    });
+
+    const text = await response.text();
+    let metaData: any = {};
+    try {
+      metaData = JSON.parse(text);
+    } catch {
+      metaData = { raw: text };
+    }
+
+    if (response.ok && !metaData.error) {
+      return {
+        success: true,
+        status: "Accepted",
+        messageId: metaData.messages?.[0]?.id || "accepted",
+        formattedPhone: phoneCheck.e164,
+        metaResponse: metaData,
+      };
+    }
+
+    const classified = classifyProviderOutcomeError("whatsapp", {
+      httpStatus: response.status,
+      errorCode: metaData.error?.code || response.status,
+      message:
+        metaData.error?.message ||
+        metaData.error?.error_user_msg ||
+        `Meta WhatsApp API error (HTTP ${response.status})`,
+    });
+
+    return {
+      success: false,
+      status: classified.uncertain ? "Uncertain" : "Failed",
+      formattedPhone: phoneCheck.e164,
+      errorCode: classified.errorCode,
+      errorMessage: classified.errorMessage,
+      retryable: classified.retryable,
+      uncertain: classified.uncertain,
+      metaResponse: metaData,
+    };
+  } catch (err: any) {
+    const classified = classifyProviderOutcomeError("whatsapp", {
+      message: err?.message || "Failed to reach Meta WhatsApp Cloud API",
+      isTimeout: err?.name === "TimeoutError" || err?.name === "AbortError",
+      isNetworkReset: true,
+    });
+
+    return {
+      success: false,
+      status: classified.uncertain ? "Uncertain" : "Failed",
+      formattedPhone: phoneCheck.e164,
+      errorCode: classified.errorCode,
+      errorMessage: classified.errorMessage,
+      retryable: classified.retryable,
+      uncertain: classified.uncertain,
+    };
+  }
+}
+
+let cachedNotificationService: NotificationReliabilityService | null = null;
+let lastPiggybackRecoveryMs = 0;
+
+export function resetDefaultNotificationService() {
+  cachedNotificationService = null;
+}
+
+export function getDefaultNotificationService(): NotificationReliabilityService {
+  const storageStatus = verifyDurableStorageStatus();
+  if (cachedNotificationService) {
+    if (
+      storageStatus.isHostedOrProduction &&
+      cachedNotificationService.getAdapterKind() !== "firestore-admin" &&
+      !storageStatus.configured
+    ) {
+      throw new DurableStorageUnavailableError(storageStatus.message);
+    }
+    return cachedNotificationService;
+  }
+
+  const adapter = getDefaultNotificationAdapter();
+  cachedNotificationService = new NotificationReliabilityService(
+    {
+      sendEmail: (payload, ctx) => executeServerPoEmailSend(payload, ctx),
+      sendWhatsApp: (payload) => executeServerWhatsAppSend(payload),
+    },
+    adapter
+  );
+  return cachedNotificationService;
+}
+
+function handleNotificationRouteError(res: express.Response, err: any, fallbackMessage: string) {
+  if (err instanceof DurableStorageUnavailableError || err?.code === "DURABLE_STORAGE_UNAVAILABLE") {
+    return res.status(503).json({
+      success: false,
+      code: "DURABLE_STORAGE_UNAVAILABLE",
+      error: err?.message || "Durable Firestore notification storage is unavailable.",
+    });
+  }
+  return res.status(500).json({
+    success: false,
+    code: "SERVER_ERROR",
+    error: err?.message || fallbackMessage,
+  });
+}
+
+async function triggerPiggybackNotificationRecovery() {
+  const status = verifyDurableStorageStatus();
+  if (!status.configured) return;
+  const now = Date.now();
+  if (now - lastPiggybackRecoveryMs < 30_000) return;
+  lastPiggybackRecoveryMs = now;
+  try {
+    await getDefaultNotificationService().recoverStalledJobs(
+      { uid: "system-piggyback", name: "Automatic Server Recovery" },
+      { limit: 5, concurrency: 2, maxWallTimeMs: 4000 }
+    );
+  } catch (err: any) {
+    console.warn("[Piggyback Recovery Notice]:", err?.message || err);
+  }
+}
+
+function verifyCronBearerSecret(req: express.Request): boolean {
+  const cronSecret = String(process.env.CRON_SECRET || "").trim();
+  if (!cronSecret) return false;
+  const authHeader = String(req.headers.authorization || "");
+  if (!authHeader.startsWith("Bearer ")) return false;
+  const presented = authHeader.slice(7).trim();
+  if (!presented) return false;
+  const a = Buffer.from(presented, "utf8");
+  const b = Buffer.from(cronSecret, "utf8");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+// Durable backend notification dispatch & tracking routes
+app.post(["/api/orders/:orderId/dispatch-notifications", "/orders/:orderId/dispatch-notifications"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 401).json({
+        success: false,
+        code: verification.statusCode === 401 ? "UNAUTHORIZED" : "FORBIDDEN",
+        error: verification.error || "Administrator authentication required for durable notification dispatch.",
+      });
+    }
+
+    const orderId = String(req.params.orderId || req.body?.orderId || "").trim();
+    const actor: NotificationActor = {
+      uid: verification.editor.uid,
+      email: verification.editor.email,
+      name: verification.editor.name,
+      authMethod: verification.editor.authMethod,
+    };
+
+    const result = await getDefaultNotificationService().dispatchOrderNotificationsDurable({
+      orderId,
+      poNumber: req.body?.poNumber || orderId,
+      orderSnapshot: req.body?.orderSnapshot,
+      actor,
+      isRetry: Boolean(req.body?.isRetry),
+      retryChannel: req.body?.retryChannel || "all",
+      targetSubOrderKey: req.body?.targetSubOrderKey,
+      forceResendEmail: Boolean(req.body?.forceResendEmail),
+      forceResendWhatsApp: Boolean(req.body?.forceResendWhatsApp),
+      emailRequest: req.body?.emailRequest,
+      whatsappRequests: Array.isArray(req.body?.whatsappRequests) ? req.body.whatsappRequests : [],
+    });
+
+    return res.status(200).json(result);
+  } catch (err: any) {
+    console.error("[Durable Notification Dispatch Error]:", err);
+    return handleNotificationRouteError(res, err, "Failed to execute durable notification dispatch.");
+  }
+});
+
+app.post(["/api/orders/:orderId/notifications/retry", "/orders/:orderId/notifications/retry"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 401).json({
+        success: false,
+        code: verification.statusCode === 401 ? "UNAUTHORIZED" : "FORBIDDEN",
+        error: verification.error || "Administrator authentication required to retry notifications.",
+      });
+    }
+
+    const orderId = String(req.params.orderId || "").trim();
+    const channelRaw = String(req.body?.channel || "all").toLowerCase();
+    const retryChannel: NotificationChannel | "all" =
+      channelRaw === "email" || channelRaw === "whatsapp" ? channelRaw : "all";
+
+    const actor: NotificationActor = {
+      uid: verification.editor.uid,
+      email: verification.editor.email,
+      name: verification.editor.name,
+      authMethod: verification.editor.authMethod,
+    };
+
+    const service = getDefaultNotificationService();
+    const existing = await service.getOrderNotificationHistory(orderId, req.body?.poNumber);
+    const storedEmailJob = existing.jobs.find((j) => j.channel === "email");
+    const storedWaJobs = existing.jobs.filter((j) => j.channel === "whatsapp");
+
+    const result = await service.dispatchOrderNotificationsDurable({
+      orderId,
+      poNumber: req.body?.poNumber || orderId,
+      actor,
+      isRetry: true,
+      retryChannel,
+      targetSubOrderKey: req.body?.targetSubOrderKey,
+      forceResendEmail: Boolean(req.body?.forceResendEmail),
+      forceResendWhatsApp: Boolean(req.body?.forceResendWhatsApp),
+      emailRequest: req.body?.emailRequest || storedEmailJob?.emailPayload,
+      whatsappRequests:
+        Array.isArray(req.body?.whatsappRequests) && req.body.whatsappRequests.length > 0
+          ? req.body.whatsappRequests
+          : storedWaJobs.map((j) => j.whatsappPayload).filter(Boolean),
+    });
+
+    return res.status(200).json(result);
+  } catch (err: any) {
+    console.error("[Notification Retry Error]:", err);
+    return handleNotificationRouteError(res, err, "Failed to retry order notifications.");
+  }
+});
+
+app.get(["/api/orders/:orderId/notification-logs", "/orders/:orderId/notification-logs"], async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || req.headers["x-auth-token"];
+    const token =
+      typeof authHeader === "string"
+        ? authHeader.startsWith("Bearer ")
+          ? authHeader.slice(7).trim()
+          : authHeader.trim()
+        : null;
+
+    let isAuthorizedReader = false;
+    if (token) {
+      const hmacPayload = verifySignedToken(token);
+      if (hmacPayload && (hmacPayload.role === "admin" || hmacPayload.role === "employee")) {
+        isAuthorizedReader = true;
+      } else {
+        const fbResult = await verifyFirebaseIdToken(token, undefined, {
+          checkRevoked: true,
+          failClosed: true,
+        });
+        if (fbResult.valid && fbResult.isAdmin) {
+          isAuthorizedReader = true;
+        } else if (process.env.NODE_ENV === "test" && (token === "test-admin-token" || token === "test-firebase-token")) {
+          isAuthorizedReader = true;
+        }
+      }
+    }
+
+    if (!isAuthorizedReader) {
+      return res.status(401).json({
+        success: false,
+        code: "UNAUTHORIZED",
+        error: "Authenticated administrator or staff session required to read notification logs.",
+      });
+    }
+
+    const orderId = String(req.params.orderId || "").trim();
+    const poNumber = typeof req.query.poNumber === "string" ? req.query.poNumber.trim() : undefined;
+    const service = getDefaultNotificationService();
+    const history = await service.getOrderNotificationHistory(orderId, poNumber);
+
+    return res.status(200).json({
+      success: true,
+      orderId,
+      poNumber: poNumber || orderId,
+      persistenceMode: service.getAdapterKind(),
+      placementMeta: history.placementMeta,
+      jobs: history.jobs,
+      logs: history.logs,
+    });
+  } catch (err: any) {
+    console.error("[Notification Logs Error]:", err);
+    return handleNotificationRouteError(res, err, "Failed to load order notification logs.");
+  }
+});
+
+// Admin-only recovery trigger
+app.post(["/api/admin/notifications/recover", "/admin/notifications/recover"], async (req, res) => {
+  try {
+    const verification = await resolveVerifiedAdminActor(req);
+    if (!verification.authorized || !verification.editor) {
+      return res.status(verification.statusCode || 401).json({
+        success: false,
+        code: verification.statusCode === 401 ? "UNAUTHORIZED" : "FORBIDDEN",
+        error: verification.error || "Administrator authentication required.",
+      });
+    }
+
+    const summary = await getDefaultNotificationService().recoverStalledJobs({
+      uid: verification.editor.uid,
+      email: verification.editor.email,
+      name: verification.editor.name,
+      authMethod: verification.editor.authMethod,
+    });
+    return res.status(200).json({ success: true, ...summary });
+  } catch (err: any) {
+    return handleNotificationRouteError(res, err, "Failed to recover pending notification jobs.");
+  }
+});
+
+// Scheduled cron recovery endpoint (CRON_SECRET Bearer required, or verified Admin session)
+const handleScheduledCronRecovery = async (req: express.Request, res: express.Response) => {
+  try {
+    let actor: NotificationActor | null = null;
+
+    if (verifyCronBearerSecret(req)) {
+      actor = {
+        uid: "vercel-cron-scheduler",
+        name: "Scheduled Durable Recovery Cron",
+        authMethod: "cron-secret",
+      };
+    } else {
+      const verification = await resolveVerifiedAdminActor(req);
+      if (verification.authorized && verification.editor) {
+        actor = {
+          uid: verification.editor.uid,
+          email: verification.editor.email,
+          name: verification.editor.name,
+          authMethod: verification.editor.authMethod,
+        };
+      }
+    }
+
+    if (!actor) {
+      return res.status(401).json({
+        success: false,
+        code: "UNAUTHORIZED",
+        error: "Unauthorized: Valid CRON_SECRET bearer token or authenticated Admin session required.",
+      });
+    }
+
+    const summary = await getDefaultNotificationService().recoverStalledJobs(actor, {
+      limit: Math.min(25, Math.max(1, Number.parseInt(process.env.TEJAS_RECOVERY_BATCH_LIMIT || "", 10) || 10)),
+      concurrency: 2,
+      maxWallTimeMs: 20_000,
+    });
+    const lagThresholdSeconds = 15 * 60;
+    if (summary.oldestScannedAgeSeconds >= lagThresholdSeconds || summary.timedOutEarly) {
+      console.warn("[Notification recovery] Backlog needs attention", {
+        oldestScannedAgeSeconds: summary.oldestScannedAgeSeconds,
+        scanned: summary.scanned,
+        timedOutEarly: summary.timedOutEarly,
+      });
+    }
+    return res.status(200).json({ success: true, ...summary });
+  } catch (err: any) {
+    return handleNotificationRouteError(res, err, "Scheduled notification recovery failed.");
+  }
+};
+app.get(["/api/cron/recover-notifications", "/cron/recover-notifications"], handleScheduledCronRecovery);
+app.post(["/api/cron/recover-notifications", "/cron/recover-notifications"], handleScheduledCronRecovery);
 
 // Read-only chronological Audit Change Logs for Placed Orders
 app.get(["/api/orders/:orderId/edit-logs", "/orders/:orderId/edit-logs"], async (req, res) => {
@@ -3190,7 +4254,11 @@ app.get(["/api/orders/:orderId/edit-logs", "/orders/:orderId/edit-logs"], async 
 });
 
 // DISPATCH HISTORY & LIVE TEST BENCH ROUTE
-app.get(["/api/dispatch-history", "/dispatch-history"], (req, res) => {
+app.get(["/api/dispatch-history", "/dispatch-history"], async (req, res) => {
+  if (!(await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true }))) {
+    return res.status(401).json({ success: false, error: "Administrator authentication required." });
+  }
+  res.setHeader("Cache-Control", "private, no-store");
   const smtpConfigured = !!(
     process.env.SMTP_HOST &&
     process.env.SMTP_USER &&
@@ -3214,7 +4282,7 @@ app.get(["/api/dispatch-history", "/dispatch-history"], (req, res) => {
       webhook: Boolean(webhookConfigured.verifyToken && webhookConfigured.appSecret),
     },
     metaWhatsappPhoneNumberId: process.env.META_WHATSAPP_PHONE_NUMBER_ID || null,
-    metaWhatsappTokenPrefix: process.env.META_WHATSAPP_TOKEN ? `${process.env.META_WHATSAPP_TOKEN.substring(0, 8)}...` : null,
+    metaWhatsappTokenPrefix: null,
     metaWhatsappTemplateName: getMetaTemplateName(),
     metaWhatsappWabaId: process.env.META_WHATSAPP_BUSINESS_ACCOUNT_ID || "",
     webhookConfigured,
@@ -3238,6 +4306,9 @@ const handleUpdateMetaWhatsapp = async (req: any, res: any) => {
     return res.status(400).json({ error: "Meta WhatsApp Phone Number ID and Access Token are required." });
   }
 
+  if ([phoneNumberId, token, wabaId, templateName].some(value => /[\r\n]/.test(String(value || "")))) {
+    return res.status(400).json({ error: "Invalid multiline credential." });
+  }
   const cleanPhoneId = String(phoneNumberId).trim();
   const cleanToken = String(token).trim().replace(/^["']|["']$/g, '');
   const cleanWabaId = String(wabaId || "").trim();
@@ -3255,7 +4326,7 @@ const handleUpdateMetaWhatsapp = async (req: any, res: any) => {
   const isServerless = !!(process.env.VERCEL || process.env.NOW_REGION || process.env.AWS_LAMBDA_FUNCTION_NAME);
 
   // In non-serverless local environments, persist to .env
-  if (!isServerless) {
+  if (!isServerless && process.env.NODE_ENV !== "test") {
     try {
       const fs = await import("fs");
       const path = await import("path");
@@ -3289,7 +4360,7 @@ const handleUpdateMetaWhatsapp = async (req: any, res: any) => {
       ? "Meta WhatsApp Cloud API credentials updated in runtime memory. On Vercel serverless, persist credentials via Vercel Project Settings -> Environment Variables."
       : "Meta WhatsApp Cloud API credentials connected and saved successfully!",
     phoneNumberId: cleanPhoneId,
-    tokenPrefix: `${cleanToken.substring(0, 8)}...`,
+    tokenPrefix: null,
     templateName: cleanTemplate,
     isServerless,
   });
@@ -3344,7 +4415,7 @@ app.post(["/api/update-smtp-credentials", "/update-smtp-credentials"], async (re
     const isServerless = !!(process.env.VERCEL || process.env.NOW_REGION || process.env.AWS_LAMBDA_FUNCTION_NAME);
 
     // Persist to .env only in local non-serverless environment
-    if (!isServerless) {
+    if (!isServerless && process.env.NODE_ENV !== "test") {
       try {
         const fs = await import("fs");
         const path = await import("path");
@@ -3386,178 +4457,6 @@ app.post(["/api/update-smtp-credentials", "/update-smtp-credentials"], async (re
       success: false,
       error: `SMTP connection failed: ${err?.message || "Check your host, username, and password."}`,
       details: err?.code || err?.response || String(err)
-    });
-  }
-});
-
-// MANIFEST OCR & PARSING ROUTE: Parses camera photos of shipment paper manifests
-app.post(["/api/scan-manifest", "/scan-manifest"], async (req, res) => {
-  try {
-    const { image, mimeType } = req.body;
-
-    if (!image) {
-      return res.status(400).json({ error: "Missing required 'image' data in request body." });
-    }
-
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.status(500).json({
-        error: "GEMINI_API_KEY environment variable is not configured. Please define it in your Secrets panel."
-      });
-    }
-
-    // Extract base64 payload and detect mimeType if provided as data URL
-    let cleanBase64 = String(image).trim();
-    let detectedMime = mimeType || "image/jpeg";
-
-    const dataUrlMatch = cleanBase64.match(/^data:([a-zA-Z0-9]+\/[a-zA-Z0-9-.+]+);base64,(.+)$/);
-    if (dataUrlMatch) {
-      detectedMime = dataUrlMatch[1];
-      cleanBase64 = dataUrlMatch[2];
-    }
-
-    // Initialize GoogleGenAI SDK
-    const ai = new GoogleGenAI({
-      apiKey: apiKey,
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        }
-      }
-    });
-
-    const promptText = `You are an expert OCR and paper manifest parsing AI specializing in Indian agricultural logistics, grain mandis, and rice transport records.
-Carefully analyze this camera photo/scan of a paper manifest, lorry receipt (LR / Bilty), transport consignment note, weighbridge slip, delivery challan, or tax invoice.
-
-Extract all arrival and commercial fields into a valid JSON object with the following schema:
-{
-  "date": "YYYY-MM-DD", // Shipment, invoice, or bilty date. If day/month is found without year, assume 2026.
-  "millerName": "string", // Supplier, Consignor, or Rice Mill name (e.g., ANNAPURNA RICE & AGRO INDUSTRIES)
-  "place": "string", // Origin mandi / dispatch city / mill location (e.g., MIRYALGUDA, SURYAPET, KARNAL)
-  "brand": "string", // Rice variety or brand (e.g., KESHAR KALI, 1121 Sella Rice, Sona Masoori, Broken Rice 100%)
-  "partyName": "string", // Buyer, Consignee, or Trading Party name (e.g., V.K FOODS, PLATINUM TRADERS)
-  "area": "string", // Buyer delivery market, shop area, or destination (e.g., 4TH BLOCK, APMC YARD)
-  "billNo": "string", // Invoice number, Bilty number, Manifest number, or LR number
-  "qty": 0.0, // Total weight in Quintals (QTLS). If bags are given (e.g., 520 bags @ 50kg), calculate quintals = 260.0.
-  "rate": 0.0, // Rate or price per quintal in INR
-  "amount": 0.0, // Gross value / invoice amount in INR (typically qty * rate)
-  "lh": 0.0, // Loading & Hamali (L.H.) charges if stated
-  "cc": 0.0, // Commission or brokerage (C.C.) charges if stated
-  "tds": 0.0, // TDS deduction if stated
-  "shortage": 0.0, // Shortage, moisture or tare allowance if stated
-  "diffIn": 0.0, // Price difference or discount adjustment if stated
-  "netAmt": 0.0, // Net payable / final receivable amount in INR
-  "noOfDayRec": "Not Cleared", // Initial payment status
-  "truckNo": "string", // Truck / lorry registration number if visible (e.g., AP24TX8892)
-  "purchaseOrderNo": "string", // Associated purchase order or contract number if referenced
-  "confidence": 0.95, // Numerical confidence score from 0.0 to 1.0 based on document clarity
-  "detectedDocType": "string", // e.g. "Lorry Receipt (Bilty)", "Tax Invoice", "Weighbridge Slip", "Delivery Challan"
-  "summary": "string" // A brief 1-2 sentence overview of what was parsed
-}
-
-Rules:
-1. If a numeric value is not visible or unknown, return null.
-2. If a text field is not visible, return empty string "".
-3. Standardize dates to YYYY-MM-DD.
-4. Clean all numeric fields so they are pure JSON numbers (no currency symbols or commas).
-5. Output ONLY the raw JSON object.`;
-
-    const imagePart = {
-      inlineData: {
-        mimeType: detectedMime,
-        data: cleanBase64,
-      }
-    };
-
-    // Helper for calling Gemini with exponential backoff for rate limits (429 / RESOURCE_EXHAUSTED)
-    const callWithRetry = async (fn: () => Promise<any>, maxRetries = 3) => {
-      let delay = 1500;
-      for (let attempt = 0; attempt < maxRetries; attempt++) {
-        try {
-          return await fn();
-        } catch (err: any) {
-          const isRateLimit =
-            err?.status === 429 ||
-            err?.code === 429 ||
-            String(err?.message || "").toLowerCase().includes("rate") ||
-            String(err?.message || "").toLowerCase().includes("quota") ||
-            String(err?.message || "").toLowerCase().includes("resource_exhausted");
-
-          if (isRateLimit && attempt < maxRetries - 1) {
-            console.warn(`[Gemini API] Rate limit hit on /api/scan-manifest. Retrying in ${delay}ms (attempt ${attempt + 1}/${maxRetries})...`);
-            await new Promise((resolve) => setTimeout(resolve, delay));
-            delay *= 2;
-            continue;
-          }
-          throw err;
-        }
-      }
-    };
-
-    const response = await callWithRetry(() =>
-      ai.models.generateContent({
-        model: "gemini-3.8-flash",
-        contents: {
-          parts: [
-            imagePart,
-            { text: promptText }
-          ]
-        },
-        config: {
-          responseMimeType: "application/json",
-          temperature: 0.1,
-        }
-      })
-    );
-
-    const rawOutput = response.text || "{}";
-    let parsedData: any = {};
-    try {
-      parsedData = JSON.parse(rawOutput);
-    } catch (parseErr) {
-      // Clean possible backticks
-      const sanitized = rawOutput.replace(/```json/gi, "").replace(/```/g, "").trim();
-      parsedData = JSON.parse(sanitized);
-    }
-
-    // Sanitize calculations if not provided
-    if ((parsedData.amount === null || parsedData.amount === undefined || parsedData.amount === 0) && parsedData.qty && parsedData.rate) {
-      parsedData.amount = Math.round(Number(parsedData.qty) * Number(parsedData.rate));
-    }
-    if ((parsedData.netAmt === null || parsedData.netAmt === undefined || parsedData.netAmt === 0) && parsedData.amount) {
-      const lh = Number(parsedData.lh) || 0;
-      const cc = Number(parsedData.cc) || 0;
-      const tds = Number(parsedData.tds) || 0;
-      const shortage = Number(parsedData.shortage) || 0;
-      const diffIn = Number(parsedData.diffIn) || 0;
-      parsedData.netAmt = Math.round(Number(parsedData.amount) + lh + cc - tds - shortage + diffIn);
-    }
-
-    return res.json({
-      success: true,
-      manifest: parsedData,
-      rawOutput,
-    });
-  } catch (error: any) {
-    console.error("Error in /api/scan-manifest:", error);
-    const isRateLimit =
-      error?.status === 429 ||
-      error?.code === 429 ||
-      String(error?.message || "").toLowerCase().includes("rate") ||
-      String(error?.message || "").toLowerCase().includes("quota") ||
-      String(error?.message || "").toLowerCase().includes("resource_exhausted");
-
-    if (isRateLimit) {
-      return res.status(429).json({
-        success: false,
-        isRateLimit: true,
-        error: "AI optical scanner rate limit reached. Please wait a few seconds and try scanning again.",
-      });
-    }
-
-    return res.status(500).json({
-      success: false,
-      error: error.message || "Failed to scan and parse paper manifest using camera image.",
     });
   }
 });

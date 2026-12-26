@@ -1,5 +1,5 @@
 import { useState } from "react"
-import Reveal, { CountUp, useInView } from "../components/Reveal"
+import Reveal, { useInView } from "../components/Reveal"
 import SplitText from "../components/SplitText"
 import SectionLabel from "../components/SectionLabel"
 import Button from "../components/Button"
@@ -63,8 +63,8 @@ export function Heritage() {
                 i % 2 ? "border-l border-earth/20 pl-3.5 sm:pl-6" : ""
               } ${i > 0 ? "lg:border-l lg:border-earth/20 lg:pl-8" : ""}`}
             >
-              <dd className="font-display text-4xl sm:text-6xl italic md:text-7xl">
-                <CountUp to={n as number} suffix={sx as string} />
+              <dd className="font-display tabular-nums text-4xl sm:text-6xl italic md:text-7xl">
+                {n}{sx}
               </dd>
               <dt className="eyebrow mt-2 sm:mt-3 text-xs sm:text-sm text-umber">{l}</dt>
             </div>

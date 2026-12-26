@@ -1,17 +1,19 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import { loadBuyerPayments } from '../lib/loadBuyerPayments';
+import { AlreadyPlacedError, createManualRequest, placeGroup } from '../lib/orderPlacement';
+import React, { useState, useEffect, useMemo, Suspense } from 'react';
 import { ShoppingCart, TrendingUp, Activity, ChevronRight, MoreVertical, Package, Truck, AlertCircle, Search, Filter, CheckCircle2, ChevronDown, ChevronUp, Plus, PlusCircle, X, Lock, CreditCard, RefreshCw, Trash2, Loader2, Clock, History, Eye, ArrowUpRight, Archive, Copy, MessageSquare, User, Inbox, Check, Edit3, Calendar } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { AreaChart, Area, XAxis, ResponsiveContainer, Tooltip, CartesianGrid } from 'recharts';
 import { cn, formatINR, getRegisteredSuppliers, getPrimaryRegisteredSupplier, sanitizeSupplierName, removeDeletedPlacedOrderId } from '../lib/utils';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
-import { getCollectionDocs, syncCollection, setCollectionDoc, deleteCollectionDoc, createLedgerEntriesForOrder, db, runPlacedOrderTransaction } from '../lib/firebase';
+import { auth, getCollectionDocs, seedCollectionCache, setCollectionDoc, deleteCollectionDoc, invalidateCollectionCache, db, runPlacedOrderTransaction, waitForAuthenticatedFirebaseUser, classifyFirestoreError } from '../lib/firebase';
+import { onAuthStateChanged } from 'firebase/auth';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard } from '../utils/orderNotificationMerge';
 import { ensureOrderHasPermanentSubOrderIds } from '../utils/poLedgerLinkage';
-import { doc, deleteDoc, collection, getDocs, getDocsFromServer, onSnapshot } from 'firebase/firestore';
-import SearchableSelect from '../components/SearchableSelect';
-import { generateSupplierPOEmailHtml, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
-import { dispatchOrderPlacedWhatsApp, sanitizeBrandName } from '../lib/whatsapp';
+import { doc, deleteDoc, collection, onSnapshot, query, where } from 'firebase/firestore';
+import ManualOrderForm from '../components/ManualOrderForm';
+import { isIsolatedFirebaseProject } from '../lib/firebaseAppletConfig';
+import { buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
 import {
   invalidateOperationalOrdersCache,
   generateRandomPoNumber,
@@ -19,14 +21,20 @@ import {
   getNextSupplierSubOrderNumber,
   getSupplierCode,
   resolveSubOrderNumber,
-  parseOperationalDate,
   getPlacedOrderVolume,
   getValidDeduplicatedPlacedOrders,
   reconcilePlacedOrdersWithCloud
 } from '../utils/orderOperations';
-import { getAuthToken, getAuthUser, getValidAuthToken } from '../lib/auth';
+import { getAuthToken, getAuthUser, getValidAuthToken, performSecureLogout } from '../lib/auth';
 import merchantsDirectory from '../data/merchants_directory.json';
-import { dispatchPurchaseOrderEmail } from '../services/poEmailClient';
+import {
+  formatLegacyDashDateIST,
+  getOrderPlacementSortKey,
+} from '../utils/orderChronology';
+import { computeDashboardOrderMetrics } from '../utils/dashboardOrderMetrics';
+import { perfMark, perfStart, perfEnd, perfRecordFirestoreOp } from '../utils/perfMonitor';
+
+const OrdersVolumeChart = React.lazy(() => import('../components/OrdersVolumeChart'));
 
 
 // Default base suppliers and buyers fallback
@@ -240,6 +248,9 @@ export const normalizeOrder = (raw: any): any => {
 
 
 export default function OrdersDashboard() {
+  useEffect(() => {
+    perfMark('dashboard:mounted');
+  }, []);
   const navigate = useNavigate();
   const { setIsOpen } = useCart();
   const [selectedOrders, setSelectedOrders] = useState<string[]>([]);
@@ -264,6 +275,7 @@ export default function OrdersDashboard() {
   const [showArrivedOrdersOnly, setShowArrivedOrdersOnly] = useState(false);
   const [merchantHistory, setMerchantHistory] = useState<{
     orders: any[];
+    paymentError:boolean;
     payments: any[];
     profile: any;
   } | null>(null);
@@ -279,8 +291,9 @@ export default function OrdersDashboard() {
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Authoritative cloud placed_orders snapshot ref so localStorage events never overwrite Firestore data
+  // Authoritative cloud placed_orders & ledgers snapshot refs so localStorage events never overwrite Firestore data
   const cloudPlacedRef = React.useRef<any[]>([]);
+  const cloudLedgersRef = React.useRef<any[]>([]);
 
   // Placed orders list for dynamic volume and today's dispatch tracking
   const [placedOrdersList, setPlacedOrdersList] = useState<any[]>(() => {
@@ -288,6 +301,17 @@ export default function OrdersDashboard() {
       const raw = localStorage.getItem('placed_orders');
       const parsed = raw ? JSON.parse(raw) : [];
       return getValidDeduplicatedPlacedOrders(parsed);
+    } catch {
+      return [];
+    }
+  });
+
+  // Authoritative Ledger list (primary source of Ordered QTL across Dashboard metrics)
+  const [ledgersList, setLedgersList] = useState<any[]>(() => {
+    try {
+      const raw = localStorage.getItem('ledgers');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
     }
@@ -316,8 +340,20 @@ export default function OrdersDashboard() {
   const [archivedFeedback, setArchivedFeedback] = useState<string | null>(null);
   const [selectedArchivedOrder, setSelectedArchivedOrder] = useState<any | null>(null);
 
-  // Auto-sync placed_orders updates across local tabs/windows without overwriting authoritative cloud state
+  // Auto-sync placed_orders & ledgers updates across local tabs/windows without overwriting authoritative cloud state
   useEffect(() => {
+    const mergeLedgersLocal = (cloud: any[], local: any[]) => {
+      if (cloud.length > 0) {
+        const cloudIds = new Set(cloud.map((l: any) => String(l?.id || '').replace(/^#/, '').toLowerCase()).filter(Boolean));
+        const unsynced = local.filter((l: any) => {
+          const k = String(l?.id || '').replace(/^#/, '').toLowerCase();
+          return l && (!k || !cloudIds.has(k)) && (l._unsynced === true || l.pendingSync === true);
+        });
+        return [...cloud, ...unsynced];
+      }
+      return local;
+    };
+
     const handleStorageChange = () => {
       try {
         const raw = localStorage.getItem('placed_orders');
@@ -326,12 +362,21 @@ export default function OrdersDashboard() {
           setPlacedOrdersList(reconcilePlacedOrdersWithCloud(cloudPlacedRef.current, localParsed));
         }
       } catch { }
+      try {
+        const rawLedgers = localStorage.getItem('ledgers');
+        const localLedgers = rawLedgers ? JSON.parse(rawLedgers) : [];
+        if (Array.isArray(localLedgers)) {
+          setLedgersList(mergeLedgersLocal(cloudLedgersRef.current, localLedgers));
+        }
+      } catch { }
     };
     window.addEventListener('storage', handleStorageChange);
     window.addEventListener('placed-orders-updated', handleStorageChange);
+    window.addEventListener('ledgers-updated', handleStorageChange);
     return () => {
       window.removeEventListener('storage', handleStorageChange);
       window.removeEventListener('placed-orders-updated', handleStorageChange);
+      window.removeEventListener('ledgers-updated', handleStorageChange);
     };
   }, []);
 
@@ -346,59 +391,34 @@ export default function OrdersDashboard() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isTodayHistoryModalOpen]);
 
+  // Hydrate bill lookups from cached local arrivals on mount without blocking Dashboard critical path
+  // on a full cloud download of arrival_entries (Arrival Entry / Merchant History loads cloud arrivals on demand).
   useEffect(() => {
-    async function loadArrivalEntries() {
+    const syncLocalArrivals = () => {
       try {
         const localArrivals = JSON.parse(localStorage.getItem('arrival_entry_data_v4') || '[]');
-        const cloudArrivals = await getCollectionDocs('arrival_entries').catch(() => []);
-
-        let finalArr = [...localArrivals];
-        if (cloudArrivals && cloudArrivals.length > 0) {
-          const grid = Array(Math.max(30, cloudArrivals.length, localArrivals.length)).fill(0).map((_, i) => {
-            return localArrivals[i] || {};
-          });
-          cloudArrivals.forEach(row => {
-            const idx = parseInt(row.id?.replace('row-', '') || '');
-            if (!isNaN(idx) && idx >= 0) {
-              const { id, ...cloudRow } = row;
-              const localRow = grid[idx];
-
-              const isCloudReal = !!(cloudRow.partyName || cloudRow.millerName || cloudRow.billNo);
-              const isLocalReal = !!(localRow && (localRow.partyName || localRow.millerName || localRow.billNo));
-
-              let shouldOverwrite = false;
-              if (!isLocalReal && isCloudReal) {
-                shouldOverwrite = true;
-              } else if (isLocalReal && isCloudReal) {
-                const localTime = localRow.lastUpdated ? new Date(localRow.lastUpdated).getTime() : 0;
-                const cloudTime = cloudRow.lastUpdated ? new Date(cloudRow.lastUpdated).getTime() : 0;
-                if (cloudTime > localTime || !localRow.lastUpdated) {
-                  shouldOverwrite = true;
-                }
-              } else if (!isLocalReal && !isCloudReal) {
-                shouldOverwrite = true;
-              }
-
-              if (shouldOverwrite) {
-                grid[idx] = row;
-              }
-            }
-          });
-          finalArr = grid.filter(g => g && Object.keys(g).length > 0);
+        if (Array.isArray(localArrivals) && localArrivals.length > 0) {
+          setArrivalEntries(localArrivals);
         }
-        setArrivalEntries(finalArr);
-      } catch (e) {
-        console.warn("Failed to load arrival entries:", e);
-      }
-    }
-    loadArrivalEntries();
+      } catch {}
+    };
+    window.addEventListener('arrival-entry-updated', syncLocalArrivals);
+    return () => window.removeEventListener('arrival-entry-updated', syncLocalArrivals);
   }, []);
 
+  const arrivalBillByPoMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const row of arrivalEntries) {
+      const poKey = row?.purchaseOrderNo ? String(row.purchaseOrderNo).trim() : '';
+      if (poKey && row?.billNo && !map.has(poKey)) {
+        map.set(poKey, String(row.billNo));
+      }
+    }
+    return map;
+  }, [arrivalEntries]);
+
   const getOrderBillNo = (orderId: string) => {
-    const matchingArrival = arrivalEntries.find(row =>
-      row && row.purchaseOrderNo && String(row.purchaseOrderNo).trim() === String(orderId).trim()
-    );
-    return matchingArrival?.billNo || orderId;
+    return arrivalBillByPoMap.get(String(orderId).trim()) || orderId;
   };
 
   const handleOpenMerchantModal = async (buyerName: string) => {
@@ -451,144 +471,25 @@ export default function OrdersDashboard() {
       o.buyer && o.buyer.trim().toUpperCase() === buyerName.trim().toUpperCase()
     );
 
-    let merchantPaymentsList: any[] = [];
+    let paymentError=false;
+      let merchantPaymentsList: any[] = [];
     try {
       // 1. Fetch physical cargo entries
-      const localArrivals = JSON.parse(localStorage.getItem('arrival_entry_data_v4') || '[]');
-      const cloudArrivals = await getCollectionDocs('arrival_entries').catch(() => []);
-
-      let finalArr = [...localArrivals];
-      if (cloudArrivals && cloudArrivals.length > 0) {
-        const grid = Array(Math.max(30, cloudArrivals.length, localArrivals.length)).fill(0).map((_, i) => {
-          return localArrivals[i] || {};
-        });
-        cloudArrivals.forEach(row => {
-          const idx = parseInt(row.id?.replace('row-', '') || '');
-          if (!isNaN(idx) && idx >= 0) {
-            const { id, ...cloudRow } = row;
-            const localRow = grid[idx];
-
-            const isCloudReal = !!(cloudRow.partyName || cloudRow.millerName || cloudRow.billNo);
-            const isLocalReal = !!(localRow && (localRow.partyName || localRow.millerName || localRow.billNo));
-
-            let shouldOverwrite = false;
-            if (!isLocalReal && isCloudReal) {
-              shouldOverwrite = true;
-            } else if (isLocalReal && isCloudReal) {
-              const localTime = localRow.lastUpdated ? new Date(localRow.lastUpdated).getTime() : 0;
-              const cloudTime = cloudRow.lastUpdated ? new Date(cloudRow.lastUpdated).getTime() : 0;
-              if (cloudTime > localTime || !localRow.lastUpdated) {
-                shouldOverwrite = true;
-              }
-            } else if (!isLocalReal && !isCloudReal) {
-              shouldOverwrite = true;
-            }
-
-            if (shouldOverwrite) {
-              grid[idx] = row;
-            }
-          }
-        });
-        finalArr = grid.filter(g => g && Object.keys(g).length > 0);
-      }
-
-      // 2. Fetch trade orders (placed_orders)
-      const localPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-      const cloudPlaced = await getCollectionDocs('placed_orders').catch(() => []);
-      const combinedPlaced = [...localPlaced, ...cloudPlaced];
-      const uniquePlaced = Array.from(new Map(combinedPlaced.map(item => [item.id, item])).values());
-
-      // Filter and map consolidated arrived orders/cargo
-      const activeArrivals = finalArr.filter(row => row && (row.partyName || row.millerName || row.billNo || row.qty));
-
-      const consolidatedPayments = activeArrivals.map((row, index) => {
-        // Find matching placed order
-        const matchingOrder = uniquePlaced.find((p: any) => {
-          if (!p) return false;
-          if (row.purchaseOrderNo && String(row.purchaseOrderNo).trim() === String(p.id).trim()) {
-            return true;
-          }
-          if (row.billNo && p.billNo && String(row.billNo).trim().toLowerCase() === String(p.billNo).trim().toLowerCase()) {
-            return true;
-          }
-          const rowParty = String(row.partyName || '').toLowerCase().trim();
-          const rowMiller = String(row.millerName || '').toLowerCase().trim();
-          const orderBuyer = String(p.buyer || '').toLowerCase().trim();
-          const orderSupplier = String(p.supplier || '').toLowerCase().trim();
-
-          if (rowParty && orderBuyer && rowMiller && orderSupplier) {
-            const partyMatch = rowParty.includes(orderBuyer) || orderBuyer.includes(rowParty);
-            const millerMatch = rowMiller.includes(orderSupplier) || orderSupplier.includes(rowMiller);
-            if (partyMatch && millerMatch) {
-              return true;
-            }
-          }
-          return false;
-        });
-
-        const buyer = row.partyName || matchingOrder?.buyer || 'Not Assigned';
-
-        // Check if this row is for the requested buyer
-        if (buyer.trim().toUpperCase() !== buyerName.trim().toUpperCase()) {
-          return null;
-        }
-
-        const calculatedNet = parseFloat(row.netAmt) || parseFloat(row.amount) || ((parseFloat(row.qty) || 0) * (parseFloat(row.rate) || 0)) || 0;
-        const isCleared = row.noOfDayRec === 'Cleared' || (matchingOrder && (matchingOrder.paymentStatus === 'Received' || matchingOrder.paymentStatus === 'Settled'));
-
-        let daysOld = 0;
-        if (row.date) {
-          const arrDate = new Date(row.date);
-          if (!isNaN(arrDate.getTime())) {
-            arrDate.setHours(0, 0, 0, 0);
-            if (isCleared && row.chqDt) {
-              const chqDate = new Date(row.chqDt);
-              if (!isNaN(chqDate.getTime())) {
-                chqDate.setHours(0, 0, 0, 0);
-                const diffTime = chqDate.getTime() - arrDate.getTime();
-                daysOld = Math.max(0, Math.floor(diffTime / (1000 * 60 * 60 * 24)));
-              }
-            } else {
-              const today = new Date();
-              today.setHours(0, 0, 0, 0);
-              const diffTime = today.getTime() - arrDate.getTime();
-              daysOld = Math.max(0, Math.floor(diffTime / (1000 * 60 * 60 * 24)));
-            }
-          }
-        }
-
-        const cleanId = row.billNo
-          ? String(row.billNo).trim().replace(/^(bill[-.\s]*|bil[-.\s]*|tc[-.\s]*|invoice[-.\s]*)/i, '')
-          : (matchingOrder?.billNo
-            ? String(matchingOrder.billNo).trim().replace(/^(bill[-.\s]*|bil[-.\s]*|tc[-.\s]*|invoice[-.\s]*)/i, '')
-            : (matchingOrder?.id || `PT-${index + 1001}`));
-
-        return {
-          id: cleanId,
-          date: row.date || matchingOrder?.date || 'N/A',
-          product: row.variety || row.brand || matchingOrder?.product || 'Premium Rice',
-          qty: parseFloat(row.qty) || 0,
-          rate: parseFloat(row.rate) || 0,
-          amount: calculatedNet,
-          status: isCleared ? 'Cleared' : 'Pending Settlement',
-          type: matchingOrder ? 'Trade Order' : 'Physical Cargo',
-          daysOld: daysOld
-        };
-      }).filter((txn): txn is any => txn !== null);
-
-      merchantPaymentsList = consolidatedPayments;
-    } catch (e) {
+      merchantPaymentsList = await loadBuyerPayments(buyerName,profile.buyerId || profile.id);
+      } catch (e) {
+      paymentError=true;
       console.warn("Failed to load payment history:", e);
     }
 
     setMerchantHistory({
       orders: merchantOrders,
-      payments: merchantPaymentsList,
+      paymentError, payments: merchantPaymentsList,
       profile
     });
     setMerchantHistoryLoading(false);
   };
 
+  const [manualOrderReceipt, setManualOrderReceipt] = useState<{ id: string; state: 'syncing' | 'synced' | 'local' } | null>(null);
   const [newOrder, setNewOrder] = useState({
     buyer: '',
     phone: '',
@@ -652,11 +553,13 @@ export default function OrdersDashboard() {
     return [];
   });
   const [availableSuppliers, setAvailableSuppliers] = useState<{ id: string; name: string }[]>(DEFAULT_SUPPLIERS);
-  const [availableBuyers, setAvailableBuyers] = useState<{ id: string; name: string }[]>(DEFAULT_BUYERS);
+  const [availableBuyers, setAvailableBuyers] = useState<{ id: string; name: string; phone?: string }[]>(DEFAULT_BUYERS);
+  const [realtimeSyncNotice, setRealtimeSyncNotice] = useState<{ kind: 'auth' | 'blocked'; message: string } | null>(null);
 
-  // Load registered stakeholders (Suppliers and Buyers)
+  // Load registered stakeholders (Suppliers and Buyers) using SWR cache instead of forceFresh
   useEffect(() => {
-    async function loadStakeholders() {
+    let active = true;
+    async function loadStakeholders(forceRefresh = false) {
       try {
         const rawDeleted = localStorage.getItem('deleted_stakeholder_ids');
         const deletedIds: string[] = rawDeleted ? JSON.parse(rawDeleted) : [];
@@ -668,12 +571,23 @@ export default function OrdersDashboard() {
 
         const cached = JSON.parse(localStorage.getItem('stakeholders_v2') || 'null');
         const regSuppliers = JSON.parse(localStorage.getItem('registered_suppliers') || '[]');
-        const cloudDocs = await getCollectionDocs('stakeholders', true).catch(() => []);
-
         const supMap = new Map<string, { id: string; name: string }>();
-        const buyMap = new Map<string, { id: string; name: string }>();
+        const buyMap = new Map<string, { id: string; name: string; phone?: string }>();
+        const registeredBuyerIds = new Map<string, string>();
+        const ambiguousBuyerNames = new Set<string>();
+        const addRegisteredBuyer = (buyer: { id?: string; name: string; phone?: string }) => {
+          const name = buyer.name.trim();
+          const key = name.toUpperCase();
+          if (!key) return;
+          const id = String(buyer.id || '').trim();
+          const previousId = registeredBuyerIds.get(key);
+          if (previousId !== undefined && previousId !== id) ambiguousBuyerNames.add(key);
+          registeredBuyerIds.set(key, id);
+          buyMap.set(key, { id: id || `BUY-${key}`, name,
+            phone: ambiguousBuyerNames.has(key) ? '' : normalizeManualWhatsAppPhone(buyer.phone) });
+        };
 
-        // Cached local stakeholders
+        // 1. Hydrate immediately from cached local stakeholders + registered suppliers + directory
         if (cached) {
           (cached.suppliers || []).forEach((s: any) => {
             if (s && s.name && !deletedSet.has(String(s.id || '').toLowerCase())) {
@@ -682,7 +596,7 @@ export default function OrdersDashboard() {
           });
           (cached.buyers || []).forEach((b: any) => {
             if (b && b.name && !deletedSet.has(String(b.id || '').toLowerCase())) {
-              buyMap.set(b.name.trim().toUpperCase(), { id: b.id || `BUY-${Date.now()}`, name: b.name.trim() });
+              addRegisteredBuyer(b);
             }
           });
         }
@@ -695,95 +609,73 @@ export default function OrdersDashboard() {
           });
         }
 
-        if (supMap.size > 0) setAvailableSuppliers(Array.from(supMap.values()));
+        if (Array.isArray(merchantsDirectory) && merchantsDirectory.length > 0) {
+          merchantsDirectory.forEach((b: any) => {
+            if (b && b.name && !deletedSet.has(String(b.id || '').toLowerCase())) {
+              const normName = b.name.trim().toUpperCase();
+              if (!buyMap.has(normName)) {
+                buyMap.set(normName, { id: b.id || `BUY-${normName}`, name: b.name.trim() });
+              }
+            }
+          });
+        }
+
+        if (!active) return;
+        const initialSuppliers = Array.from(supMap.values());
+        if (initialSuppliers.length > 0) {
+          setAvailableSuppliers(initialSuppliers);
+          setAssignedBatchSupplier((prev) => prev || initialSuppliers[0].name);
+        }
         if (buyMap.size > 0) setAvailableBuyers(Array.from(buyMap.values()));
 
-        // Cloud Firestore stakeholders
-        if (cloudDocs && cloudDocs.length > 0) {
-          cloudDocs.forEach((d: any) => {
-            if (!d || !d.name || deletedSet.has(String(d.id || '').toLowerCase())) return;
-            const type = d.type || (d.id?.startsWith('SUP') ? 'suppliers' : 'buyers');
-            if (type === 'suppliers') {
-              supMap.set(d.name.trim().toUpperCase(), { id: d.id || `SUP-${Date.now()}`, name: d.name.trim() });
-            } else if (type === 'buyers') {
-              buyMap.set(d.name.trim().toUpperCase(), { id: d.id || `BUY-${Date.now()}`, name: d.name.trim() });
-            }
-          });
-        }
+        // 2. Fetch cloud stakeholders via SWR cache ONLY after Firebase Auth session is verified
+        const fbAuth = await waitForAuthenticatedFirebaseUser();
+        if (!active || !fbAuth.authenticated) return;
 
-        // Automatically incorporate full 547 APMC merchants directory so all buyers are always available
-        try {
-          if (Array.isArray(merchantsDirectory) && merchantsDirectory.length > 0) {
-            merchantsDirectory.forEach((b: any) => {
-              if (b && b.name && !deletedSet.has(String(b.id || '').toLowerCase())) {
-                const normName = b.name.trim().toUpperCase();
-                if (!buyMap.has(normName)) {
-                  buyMap.set(normName, { id: b.id || `BUY-${Date.now()}`, name: b.name.trim() });
-                }
-              }
-            });
-            const currentStakeholders = JSON.parse(localStorage.getItem('stakeholders_v2') || '{}');
-            if (!currentStakeholders.buyers || currentStakeholders.buyers.length < merchantsDirectory.length) {
-              const nextStakeholders = {
-                ...currentStakeholders,
-                buyers: merchantsDirectory,
-                suppliers: (currentStakeholders.suppliers && currentStakeholders.suppliers.length > 0) ? currentStakeholders.suppliers : Array.from(supMap.values()),
-                employees: currentStakeholders.employees || []
-              };
-              localStorage.setItem('stakeholders_v2', JSON.stringify(nextStakeholders));
-            }
+        const cloudDocs = await getCollectionDocs('stakeholders', forceRefresh).catch(() => []);
+        if (!active || !cloudDocs || cloudDocs.length === 0) return;
+
+        cloudDocs.forEach((d: any) => {
+          if (!d || !d.name || deletedSet.has(String(d.id || '').toLowerCase())) return;
+          const type = d.type || (d.id?.startsWith('SUP') ? 'suppliers' : 'buyers');
+          if (type === 'suppliers') {
+            supMap.set(d.name.trim().toUpperCase(), { id: d.id || `SUP-${Date.now()}`, name: d.name.trim() });
+          } else if (type === 'buyers') {
+            addRegisteredBuyer(d);
           }
-        } catch (e) {
-          console.warn("Auto-loading merchants directory in OrdersDashboard:", e);
-        }
-
-        // Only incorporate inventory suppliers if no suppliers registered yet
-        if (supMap.size === 0) {
-          const localInv = JSON.parse(localStorage.getItem('product_inventory') || '[]');
-          localInv.forEach((p: any) => {
-            if (p && p.supplier && p.supplier.trim()) {
-              const norm = p.supplier.trim().toUpperCase();
-              if (!supMap.has(norm)) {
-                supMap.set(norm, { id: `SUP-INV-${Math.random().toString(36).substr(2, 4)}`, name: p.supplier.trim() });
-              }
-            }
-          });
-        }
+        });
 
         const loadedSuppliers = Array.from(supMap.values());
         setAvailableSuppliers(loadedSuppliers);
         setAvailableBuyers(Array.from(buyMap.values()));
         if (loadedSuppliers.length > 0) {
-          setAssignedBatchSupplier(loadedSuppliers[0].name);
+          setAssignedBatchSupplier((prev) => prev || loadedSuppliers[0].name);
         }
       } catch (e) {
         console.warn("Failed to load stakeholders in OrdersDashboard:", e);
       }
     }
-    loadStakeholders();
+    loadStakeholders(false);
 
-    let unsubStakeholders: (() => void) | null = null;
-    try {
-      unsubStakeholders = onSnapshot(collection(db, 'stakeholders'), () => {
-        loadStakeholders();
-      }, (err) => console.warn('Stakeholders snapshot notice in OrdersDashboard:', err?.message || err));
-    } catch (e) { }
-
-    const handleStakeholdersEvent = () => loadStakeholders();
-    window.addEventListener('stakeholders-updated', handleStakeholdersEvent);
-    window.addEventListener('collection-synced', (e: any) => {
+    const handleStakeholdersEvent = () => loadStakeholders(false);
+    const handleCollectionSynced = (e: any) => {
       if (e?.detail?.collectionName === 'stakeholders') {
-        loadStakeholders();
+        loadStakeholders(false);
       }
-    });
+    };
+    window.addEventListener('stakeholders-updated', handleStakeholdersEvent);
+    window.addEventListener('collection-synced', handleCollectionSynced);
 
     return () => {
-      if (unsubStakeholders) unsubStakeholders();
+      active = false;
       window.removeEventListener('stakeholders-updated', handleStakeholdersEvent);
+      window.removeEventListener('collection-synced', handleCollectionSynced);
     };
   }, []);
 
+  // Defer product_inventory cloud fetch until idle or Create Order modal open
   useEffect(() => {
+    let active = true;
     async function loadInventory() {
       try {
         let deletedSet = new Set<string>();
@@ -811,6 +703,7 @@ export default function OrdersDashboard() {
 
         const cloudInv = (await getCollectionDocs('product_inventory').catch(() => []))
           .filter((p: any) => !isDeleted(p));
+        if (!active) return;
         const localInv = JSON.parse(localStorage.getItem('product_inventory') || '[]')
           .filter((p: any) => !isDeleted(p));
 
@@ -832,7 +725,9 @@ export default function OrdersDashboard() {
       }
     }
 
-    loadInventory();
+    const idleTimer = setTimeout(() => {
+      if (active) loadInventory();
+    }, 1200);
 
     const handleInventoryChange = () => {
       loadInventory();
@@ -841,6 +736,8 @@ export default function OrdersDashboard() {
     window.addEventListener('storage', handleInventoryChange);
     window.addEventListener('inventory-updated', handleInventoryChange);
     return () => {
+      active = false;
+      clearTimeout(idleTimer);
       window.removeEventListener('storage', handleInventoryChange);
       window.removeEventListener('inventory-updated', handleInventoryChange);
     };
@@ -1002,382 +899,50 @@ export default function OrdersDashboard() {
       .map(normalizeOrder);
   });
 
-  // Helper to determine if a date/timestamp belongs to today
-  const isDateToday = (d?: string | null): boolean => {
-    if (!d) return false;
-    const str = String(d).trim();
-    if (!str) return false;
-    if (str.toLowerCase() === 'today') return true;
+  // Dynamic Daily Placed Orders Volume Trend & Ordered QTL KPIs
+  // Primary Ordered QTL truth comes from deduplicated Ledger records; dates come strictly from immutable PO placement time (Asia/Kolkata).
+  // Gmail/WhatsApp retries, delivery webhooks, arrival updates, and notification timestamps NEVER affect placement dates or inflate Ordered QTL.
+  const [chartRange, setChartRange] = useState<'7d' | '14d' | '30d'>('7d');
 
-    const today = new Date();
-    const todayY = today.getFullYear();
-    const todayM = today.getMonth();
-    const todayD = today.getDate();
-
-    // 1. ISO format check e.g. "2026-11-06"
-    const isoPrefix = `${todayY}-${String(todayM + 1).padStart(2, '0')}-${String(todayD).padStart(2, '0')}`;
-    if (str.startsWith(isoPrefix)) return true;
-
-    // 2. Day-Month-Year check e.g. "6-Nov-2026", "06-Nov-2026"
-    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const monthName = months[todayM];
-    const reDay = new RegExp(`(^|\\D)0?${todayD}-${monthName}-${todayY}(\\D|$)`, 'i');
-    if (reDay.test(str)) return true;
-
-    // 3. Slash check e.g. "06/11/2026" or "2026/11/06"
-    const dSlash = `${String(todayD).padStart(2, '0')}/${String(todayM + 1).padStart(2, '0')}/${todayY}`;
-    if (str.includes(dSlash)) return true;
-
-    // 4. Standard Date parsing fallback
-    const parsed = new Date(str);
-    if (!isNaN(parsed.getTime())) {
-      return parsed.getFullYear() === todayY && parsed.getMonth() === todayM && parsed.getDate() === todayD;
-    }
-    return false;
-  };
-
-  // 1. Total Approved Orders QTLS Till Date (strictly matches total volume & count of placed orders)
-  const { totalApprovedQtls, totalApprovedCount } = useMemo(() => {
-    const validPlaced = getValidDeduplicatedPlacedOrders(placedOrdersList);
-    let qtls = 0;
-    validPlaced.forEach((p: any) => {
-      qtls += getPlacedOrderVolume(p);
-    });
-    return { totalApprovedQtls: qtls, totalApprovedCount: validPlaced.length };
-  }, [placedOrdersList]);
-
-  // 2. Today's Approved and Placed Orders & QTLS Calculations
   const {
+    totalApprovedQtls,
+    totalApprovedCount,
     todayApprovedOrders,
     todayPlacedOrders,
     todayApprovedQtls,
     todayPlacedQtls,
-    todayApprovedAndPlacedQtls
+    todayPlacedValue,
+    todayApprovedAndPlacedQtls,
+    dailyPlacedHistory,
+    chartData,
+    chartTotalQty,
+    chartAvgDailyQty
   } = useMemo(() => {
-    const validPlaced = getValidDeduplicatedPlacedOrders(placedOrdersList);
-    const placedTodayList: any[] = [];
-    let placedQtls = 0;
-    const placedSubIds = new Set<string>();
+    const t0 = perfStart();
+    const res = computeDashboardOrderMetrics(placedOrdersList, currentOrders, { ledgersList, chartRange });
+    perfEnd('dashboard:metrics_compute', t0, { placed: placedOrdersList.length, ledgers: ledgersList.length });
+    return res;
+  }, [placedOrdersList, currentOrders, ledgersList, chartRange]);
 
-    validPlaced.forEach((p: any) => {
-      if (!p) return;
-      const isTodayPlaced = isDateToday(p.date) || isDateToday(p.placedAt) || isDateToday(p.purchaseOrderSentAt);
-      if (isTodayPlaced) {
-        placedTodayList.push(p);
-        placedQtls += getPlacedOrderVolume(p);
-        if (Array.isArray(p.originalOrders) && p.originalOrders.length > 0) {
-          p.originalOrders.forEach((sub: any, sIdx: number) => {
-            const sId = String(sub.id || `sub-${p.id}-${sIdx}`).trim().toLowerCase().replace(/^#/, '');
-            placedSubIds.add(sId);
-          });
-        } else {
-          const pId = String(p.id || '').trim().toLowerCase().replace(/^#/, '');
-          placedSubIds.add(pId);
-        }
+  // Dynamic statistics calculations (memoized to prevent full scans on unrelated UI state changes)
+  const { approvalPendingCount, pendingApprovalValue } = useMemo(() => {
+    let pendingCount = 0;
+    let pendingValue = 0;
+    for (const o of currentOrders) {
+      if (isPendingApproval(o?.status)) {
+        pendingCount += 1;
+        pendingValue += (Number(o?.qty) || 0) * (Number(o?.rate) || 0);
       }
-    });
-
-    const approvedTodayList: any[] = [];
-    let approvedQtls = 0;
-
-    (currentOrders || []).forEach((o: any) => {
-      if (!o) return;
-      const status = String(o.status || '').trim().toLowerCase();
-      const isApproved = status === 'approved' || status === 'accepted' || status === 'awaiting grouping';
-      const isTodayAppr = isDateToday(o.approvedAt) || isDateToday(o.date) || isDateToday(o.createdAt);
-      if (isApproved && isTodayAppr) {
-        const oId = String(o.id || '').trim().toLowerCase().replace(/^#/, '');
-        if (!placedSubIds.has(oId)) {
-          approvedTodayList.push(o);
-          approvedQtls += Number(o.qty || o.quantity || o.totalQty || 0);
-        }
-      }
-    });
-
-    return {
-      todayApprovedOrders: approvedTodayList,
-      todayPlacedOrders: placedTodayList,
-      todayApprovedQtls: approvedQtls,
-      todayPlacedQtls: placedQtls,
-      todayApprovedAndPlacedQtls: approvedQtls + placedQtls
-    };
-  }, [placedOrdersList, currentOrders]);
-
-  // Everyday Placed Orders History (Daily Ledger) grouped by date
-  const dailyPlacedHistory = useMemo(() => {
-    const validPlaced = getValidDeduplicatedPlacedOrders(placedOrdersList);
-    const groupsMap = new Map<string, {
-      dateKey: string;
-      timestamp: number;
-      displayDate: string;
-      isToday: boolean;
-      totalQtls: number;
-      totalAmount: number;
-      ordersCount: number;
-      posCount: number;
-      individualOrders: Array<{
-        id: string;
-        subOrderNo?: string;
-        poId: string;
-        buyer: string;
-        buyerInitials?: string;
-        phone?: string;
-        product: string;
-        qty: number;
-        rate: number;
-        totalAmount: number;
-        supplier: string;
-        loadingDays: number;
-        unloadingPoint: string;
-        remarks: string;
-        date: any;
-        status: string;
-      }>;
-    }>();
-
-    const todayObj = new Date();
-    todayObj.setHours(0, 0, 0, 0);
-    const todayKey = `${todayObj.getFullYear()}-${String(todayObj.getMonth() + 1).padStart(2, '0')}-${String(todayObj.getDate()).padStart(2, '0')}`;
-    const monthNamesShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    const todayFormatted = `${todayObj.getDate()} ${monthNamesShort[todayObj.getMonth()]} ${todayObj.getFullYear()}`;
-
-    // Always ensure today's bucket exists at top
-    groupsMap.set(todayKey, {
-      dateKey: todayKey,
-      timestamp: todayObj.getTime(),
-      displayDate: `Today (${todayFormatted})`,
-      isToday: true,
-      totalQtls: 0,
-      totalAmount: 0,
-      ordersCount: 0,
-      posCount: 0,
-      individualOrders: []
-    });
-
-    validPlaced.forEach((p: any) => {
-      if (!p) return;
-      const rawDate = p.date || p.placedAt || p.purchaseOrderSentAt || p.createdAt;
-      let orderDate: Date | null = null;
-
-      if (typeof rawDate === 'string' && rawDate.trim().toLowerCase() === 'today') {
-        orderDate = new Date(todayObj);
-      } else if (rawDate) {
-        const parsed = parseOperationalDate(rawDate);
-        if (parsed && parsed.timestamp) {
-          orderDate = new Date(parsed.timestamp);
-        } else {
-          const direct = new Date(rawDate);
-          if (!isNaN(direct.getTime())) orderDate = direct;
-        }
-      }
-
-      if (!orderDate || isNaN(orderDate.getTime())) {
-        orderDate = new Date(todayObj);
-      }
-
-      orderDate.setHours(0, 0, 0, 0);
-      const y = orderDate.getFullYear();
-      const m = String(orderDate.getMonth() + 1).padStart(2, '0');
-      const d = String(orderDate.getDate()).padStart(2, '0');
-      const dKey = `${y}-${m}-${d}`;
-      const isToday = dKey === todayKey;
-      const dFormatted = `${orderDate.getDate()} ${monthNamesShort[orderDate.getMonth()]} ${orderDate.getFullYear()}`;
-      const dispDate = isToday ? `Today (${dFormatted})` : dFormatted;
-
-      if (!groupsMap.has(dKey)) {
-        groupsMap.set(dKey, {
-          dateKey: dKey,
-          timestamp: orderDate.getTime(),
-          displayDate: dispDate,
-          isToday,
-          totalQtls: 0,
-          totalAmount: 0,
-          ordersCount: 0,
-          posCount: 0,
-          individualOrders: []
-        });
-      }
-
-      const group = groupsMap.get(dKey)!;
-      group.posCount += 1;
-
-      if (Array.isArray(p.originalOrders) && p.originalOrders.length > 0) {
-        p.originalOrders.forEach((sub: any, sIdx: number) => {
-          const sQty = parseFloat(sub?.qty || sub?.quantity || sub?.totalQty || "0") || 0;
-          const sRate = parseFloat(sub?.rate || p?.rate || "0") || 0;
-          const buyerName = sub?.buyer || p?.buyer || "Authorized Merchant";
-          const productName = sub?.product || sub?.brand || p?.product || p?.brand || "Rice";
-          const sId = sub?.id || sub?.orderNo || sub?.subOrderNo || `${p.id}-${sIdx + 1}`;
-          const subOrderNo = sub?.orderNo || sub?.subOrderNo || (p.supplierSubOrderNo ? `${p.supplierSubOrderNo}-${sIdx + 1}` : undefined);
-          const loadingDays = sub?.loadingDays !== undefined ? sub.loadingDays : (p.loadingDays !== undefined ? p.loadingDays : 0);
-          const unloadingPoint = sub?.unloadingPoint || p?.unloadingPoint || 'shop';
-          const remarks = sub?.remarks || p?.remarks || '';
-          const phone = sub?.phone || p?.phone || '';
-          const initials = sub?.initials || buyerName.slice(0, 2).toUpperCase();
-
-          group.totalQtls += sQty;
-          group.totalAmount += (sQty * sRate);
-          group.ordersCount += 1;
-          group.individualOrders.push({
-            id: String(sId),
-            subOrderNo,
-            poId: String(p.id),
-            buyer: buyerName,
-            buyerInitials: initials,
-            phone,
-            product: productName,
-            qty: sQty,
-            rate: sRate,
-            totalAmount: sQty * sRate,
-            supplier: p.supplier || 'Direct Mill',
-            loadingDays,
-            unloadingPoint,
-            remarks,
-            date: orderDate,
-            status: p.status || 'Placed'
-          });
-        });
-      } else {
-        const pQty = getPlacedOrderVolume(p);
-        const pRate = parseFloat(p.rate || "0") || 0;
-        const buyerName = p.buyer || "Authorized Merchant";
-        const productName = p.product || p.brand || p.items?.replace(/\(\d+.*$/, '').trim() || "Rice";
-        const initials = p.initials || buyerName.slice(0, 2).toUpperCase();
-
-        group.totalQtls += pQty;
-        group.totalAmount += (pQty * pRate);
-        group.ordersCount += 1;
-        group.individualOrders.push({
-          id: String(p.id),
-          subOrderNo: p.supplierSubOrderNo,
-          poId: String(p.id),
-          buyer: buyerName,
-          buyerInitials: initials,
-          phone: p.phone || '',
-          product: productName,
-          qty: pQty,
-          rate: pRate,
-          totalAmount: pQty * pRate,
-          supplier: p.supplier || 'Direct Mill',
-          loadingDays: p.loadingDays !== undefined ? p.loadingDays : 0,
-          unloadingPoint: p.unloadingPoint || 'shop',
-          remarks: p.remarks || '',
-          date: orderDate,
-          status: p.status || 'Placed'
-        });
-      }
-    });
-
-    return Array.from(groupsMap.values()).sort((a, b) => b.timestamp - a.timestamp);
-  }, [placedOrdersList]);
-
-  // 3. Dynamic Daily Placed Orders Volume Trend (Quantity placed per day)
-  const [chartRange, setChartRange] = useState<'7d' | '14d' | '30d'>('7d');
-
-  const { chartData, chartTotalQty, chartAvgDailyQty } = useMemo(() => {
-    const validPlaced = getValidDeduplicatedPlacedOrders(placedOrdersList);
-    const numDays = chartRange === '30d' ? 30 : chartRange === '14d' ? 14 : 7;
-
-    // Generate buckets for the last N days ending today
-    const dayBuckets: {
-      year: number;
-      month: number;
-      day: number;
-      name: string;
-      fullDate: string;
-      value: number; // Quantity in QTL
-      ordersCount: number;
-    }[] = [];
-
-    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    for (let i = numDays - 1; i >= 0; i--) {
-      const d = new Date(today);
-      d.setDate(d.getDate() - i);
-      const y = d.getFullYear();
-      const m = d.getMonth();
-      const dt = d.getDate();
-      const dayName = dayNames[d.getDay()];
-      const monthName = monthNames[m];
-
-      const displayName = numDays <= 7 ? dayName : `${dt} ${monthName}`;
-      const fullDate = `${dt} ${monthName} ${y}`;
-
-      dayBuckets.push({
-        year: y,
-        month: m,
-        day: dt,
-        name: displayName,
-        fullDate,
-        value: 0,
-        ordersCount: 0
-      });
     }
+    return { approvalPendingCount: pendingCount, pendingApprovalValue: pendingValue };
+  }, [currentOrders]);
 
-    // Map each valid placed order into the appropriate day bucket
-    validPlaced.forEach((ord: any) => {
-      if (!ord) return;
-      const vol = getPlacedOrderVolume(ord);
-      if (vol <= 0) return;
+  const offlineOrdersCount = useMemo(
+    () => placedOrdersList.filter((order: any) => order?.isOfflineOrder === true || order?.orderType === 'offline' || order?.source === 'offline-direct').length,
+    [placedOrdersList],
+  );
 
-      const rawDate = ord.date || ord.placedAt || ord.purchaseOrderSentAt || ord.createdAt;
-      let orderDate: Date | null = null;
-
-      if (typeof rawDate === 'string' && rawDate.trim().toLowerCase() === 'today') {
-        orderDate = new Date(today);
-      } else if (rawDate) {
-        const parsed = parseOperationalDate(rawDate);
-        if (parsed && parsed.timestamp) {
-          orderDate = new Date(parsed.timestamp);
-        } else {
-          const direct = new Date(rawDate);
-          if (!isNaN(direct.getTime())) orderDate = direct;
-        }
-      }
-
-      if (!orderDate || isNaN(orderDate.getTime())) {
-        orderDate = new Date(today);
-      }
-
-      const ordY = orderDate.getFullYear();
-      const ordM = orderDate.getMonth();
-      const ordD = orderDate.getDate();
-
-      const bucket = dayBuckets.find(b => b.year === ordY && b.month === ordM && b.day === ordD);
-      if (bucket) {
-        bucket.value += vol;
-        bucket.ordersCount += 1;
-      }
-    });
-
-    const formattedData = dayBuckets.map(b => ({
-      name: b.name,
-      fullDate: b.fullDate,
-      value: Math.round(b.value * 100) / 100,
-      ordersCount: b.ordersCount
-    }));
-
-    const totalQty = formattedData.reduce((sum, d) => sum + d.value, 0);
-    const avgDailyQty = numDays > 0 ? totalQty / numDays : 0;
-
-    return {
-      chartData: formattedData,
-      chartTotalQty: totalQty,
-      chartAvgDailyQty: avgDailyQty
-    };
-  }, [placedOrdersList, chartRange]);
-
-  // Dynamic statistics calculations
-  const approvalPendingCount = currentOrders.filter((o: any) => isPendingApproval(o.status)).length;
-  const totalPendingPayments = currentOrders
-    .filter((o: any) => isPendingApproval(o.status))
-    .reduce((sum: number, o: any) => sum + ((Number(o.qty) || 0) * (Number(o.rate) || 0)), 0);
-
-  const stats = [
+  const stats = useMemo(() => [
     {
       label: 'Total Approved Orders',
       value: `${totalApprovedQtls.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} QTLS`,
@@ -1400,13 +965,13 @@ export default function OrdersDashboard() {
       color: 'text-emerald-500'
     },
     {
-      label: 'Pending Payments',
-      value: `₹ ${formatINR(totalPendingPayments)}`,
-      sub: 'Outstanding cycle value',
+      label: 'Pending approval value',
+      value: `₹ ${formatINR(pendingApprovalValue)}`,
+      sub: 'Value of requests awaiting approval',
       icon: CreditCard,
       color: 'text-blue-500'
     },
-  ];
+  ], [totalApprovedQtls, totalApprovedCount, approvalPendingCount, todayPlacedQtls, todayPlacedOrders.length, pendingApprovalValue]);
 
   // Helper to extract all constituent placed order IDs from placed_orders docs
   const extractPlacedOrderIds = (placedList: any[]): Set<string> => {
@@ -1430,6 +995,7 @@ export default function OrdersDashboard() {
     let isMounted = true;
     let unsubProc: (() => void) | null = null;
     let unsubPlaced: (() => void) | null = null;
+    let unsubLedgers: (() => void) | null = null;
 
     let latestPlacedIds = new Set<string>();
 
@@ -1495,108 +1061,223 @@ export default function OrdersDashboard() {
       purgePlacedOrdersFromLocal(allPlacedIds);
     };
 
-    try {
-      // 1. Real-time listener for placed_orders collection across all devices
-      unsubPlaced = onSnapshot(collection(db, 'placed_orders'), (placedSnap) => {
-        if (!isMounted) return;
-        const fromCache = Boolean(placedSnap.metadata?.fromCache);
-        if (fromCache && hasServerSnapshot) return;
-        if (!fromCache) hasServerSnapshot = true;
+    const detachListeners = () => {
+      if (unsubProc) {
+        unsubProc();
+        unsubProc = null;
+      }
+      if (unsubPlaced) {
+        unsubPlaced();
+        unsubPlaced = null;
+      }
+      if (unsubLedgers) {
+        unsubLedgers();
+        unsubLedgers = null;
+      }
+    };
 
-        const cloudPlaced: any[] = [];
-        placedSnap.forEach(d => cloudPlaced.push({ id: d.id, ...d.data() }));
-        applyPlacedSnapshot(cloudPlaced, !fromCache);
-      }, (err) => {
-        console.warn('Placed orders snapshot notice in OrdersDashboard:', err?.message || err);
-      });
+    const handleSnapshotError = (label: string, err: any) => {
+      const classified = classifyFirestoreError(err);
+      if (classified.kind === 'permission_denied') {
+        setRealtimeSyncNotice({
+          kind: 'auth',
+          message: `Firebase authorization required for ${label}. Sign in again with an authorized Google Admin or Backend Custom Token session.`,
+        });
+      } else if (classified.kind === 'blocked_or_unavailable') {
+        setRealtimeSyncNotice({
+          kind: 'blocked',
+          message: classified.message,
+        });
+      }
+      console.warn(`${label} snapshot notice in OrdersDashboard:`, err?.message || err);
+    };
 
-      // Authoritative server fetch to bypass stale IndexedDB / localStorage caches on mount
-      getDocsFromServer(collection(db, 'placed_orders'))
-        .then((serverSnap) => {
+    const attachListeners = () => {
+      if (!isMounted || unsubPlaced || unsubLedgers || unsubProc) return;
+      try {
+        // 1. Single authoritative real-time listener for placed_orders (no duplicate getDocsFromServer download).
+        // Server snapshots also seed the shared in-memory collectionCache so navigating to PlacedOrders/Ledger is 0ms.
+        const placedMountStart = perfStart();
+        perfRecordFirestoreOp({ collection: 'placed_orders', op: 'onSnapshot', outcome: 'listener', docCount: 0, durationMs: 0, forceFresh: false });
+        unsubPlaced = onSnapshot(collection(db, 'placed_orders'), (placedSnap) => {
           if (!isMounted) return;
-          hasServerSnapshot = true;
-          const serverPlaced: any[] = [];
-          serverSnap.forEach(d => serverPlaced.push({ id: d.id, ...d.data() }));
-          applyPlacedSnapshot(serverPlaced, true);
-        })
-        .catch(() => { });
+          setRealtimeSyncNotice((prev) => (prev?.kind === 'auth' ? null : prev));
+          const fromCache = Boolean(placedSnap.metadata?.fromCache);
+          if (fromCache && hasServerSnapshot) return;
+          if (!fromCache) {
+            hasServerSnapshot = true;
+            perfMark('dashboard:data_ready');
+          }
 
-      // 2. Real-time listener for procurement_requests collection across all devices
-      unsubProc = onSnapshot(collection(db, 'procurement_requests'), (snapshot) => {
+          const cloudPlaced: any[] = [];
+          placedSnap.forEach(d => cloudPlaced.push({ id: d.id, ...d.data() }));
+          if (!fromCache) {
+            seedCollectionCache('placed_orders', cloudPlaced);
+          }
+          perfRecordFirestoreOp({
+            collection: 'placed_orders',
+            op: 'onSnapshotUpdate',
+            outcome: fromCache ? 'hit_local' : 'listener',
+            docCount: cloudPlaced.length,
+            durationMs: perfEnd('dashboard:placed_snapshot', placedMountStart, { docCount: cloudPlaced.length }),
+            forceFresh: false,
+          });
+          applyPlacedSnapshot(cloudPlaced, !fromCache);
+        }, (err) => handleSnapshotError('placed_orders', err));
+
+        // 1B. Single authoritative real-time listener for Ledgers (Primary Ordered QTL source, seeds shared cache)
+        let hasLedgerServerSnapshot = false;
+        const applyLedgersSnapshot = (cloudLedgers: any[], persistLocal: boolean) => {
+          if (!isMounted) return;
+          cloudLedgersRef.current = cloudLedgers;
+          let localLedgers: any[] = [];
+          try {
+            const rawL = localStorage.getItem('ledgers');
+            localLedgers = rawL ? JSON.parse(rawL) : [];
+            if (!Array.isArray(localLedgers)) localLedgers = [];
+          } catch { }
+          const cloudIds = new Set(
+            cloudLedgers.map((l: any) => String(l?.id || '').replace(/^#/, '').toLowerCase()).filter(Boolean)
+          );
+          const unsynced = localLedgers.filter((l: any) => {
+            const k = String(l?.id || '').replace(/^#/, '').toLowerCase();
+            return l && (!k || !cloudIds.has(k)) && (l._unsynced === true || l.pendingSync === true);
+          });
+          const merged = cloudLedgers.length > 0 ? [...cloudLedgers, ...unsynced] : localLedgers;
+          setLedgersList(merged);
+          if (persistLocal && cloudLedgers.length > 0) {
+            try {
+              localStorage.setItem('ledgers', JSON.stringify(merged));
+            } catch { }
+          }
+        };
+
+        const ledgersMountStart = perfStart();
+        perfRecordFirestoreOp({ collection: 'ledgers', op: 'onSnapshot', outcome: 'listener', docCount: 0, durationMs: 0, forceFresh: false });
+        unsubLedgers = onSnapshot(collection(db, 'ledgers'), (snap) => {
+          if (!isMounted) return;
+          const fromCache = Boolean(snap.metadata?.fromCache);
+          if (fromCache && hasLedgerServerSnapshot) return;
+          if (!fromCache) hasLedgerServerSnapshot = true;
+          const rows: any[] = [];
+          snap.forEach(d => rows.push({ id: d.id, ...d.data() }));
+          if (!fromCache) {
+            seedCollectionCache('ledgers', rows);
+          }
+          perfRecordFirestoreOp({
+            collection: 'ledgers',
+            op: 'onSnapshotUpdate',
+            outcome: fromCache ? 'hit_local' : 'listener',
+            docCount: rows.length,
+            durationMs: perfEnd('dashboard:ledgers_snapshot', ledgersMountStart, { docCount: rows.length }),
+            forceFresh: false,
+          });
+          applyLedgersSnapshot(rows, !fromCache);
+        }, (err) => handleSnapshotError('ledgers', err));
+
+        // 2. Server-side filtered listener for active procurement_requests ONLY
+        // (avoids downloading historical Completed/Rejected/Archived documents on every login)
+        const activeProcurementQuery = query(
+          collection(db, 'procurement_requests'),
+          where('status', 'in', ['Pending', 'Pending Approval', 'Approved', 'Accepted', 'Awaiting Grouping'])
+        );
+        unsubProc = onSnapshot(activeProcurementQuery, (snapshot) => {
+          if (!isMounted) return;
+          const deletedSet = getDeletedProcurementIds();
+          const cloudOrdersMap = new Map<string, any>();
+
+          snapshot.forEach((doc) => {
+            const data = doc.data();
+            if (
+              data &&
+              data.status !== 'Rejected' &&
+              data.status !== 'Completed' &&
+              data.status !== 'Archived' &&
+              (!data.isArchived || data.status === 'Approved' || data.status === 'Accepted' || data.status === 'Awaiting Grouping') &&
+              !String(doc.id).startsWith('#ORD-99') &&
+              !String(doc.id).startsWith('TC-0000')
+            ) {
+              const rawObj = normalizeOrder({ id: doc.id, ...data });
+              const normKey = String(rawObj.id || doc.id).trim().toLowerCase().replace(/^#/, '');
+              const isUnplacedPending = data.status === 'Pending Approval' || data.status === 'Awaiting Grouping';
+              if (!deletedSet.has(normKey) && (!latestPlacedIds.has(normKey) || isUnplacedPending) && !cloudOrdersMap.has(normKey)) {
+                cloudOrdersMap.set(normKey, rawObj);
+              }
+            }
+          });
+
+          // Read local storage orders as well to merge
+          let localSaved: any[] = [];
+          try {
+            localSaved = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
+          } catch { }
+
+          if (localSaved.length > 0) {
+            localStorage.removeItem('cleared_procurement_requests');
+          }
+
+          // Merge cloud and local
+          const mergedMap = new Map<string, any>();
+          // Add cloud orders
+          cloudOrdersMap.forEach((ord, key) => mergedMap.set(key, ord));
+
+          // Add local orders ONLY if they are not placed and not deleted and were created locally as draft
+          localSaved.forEach((raw: any) => {
+            if (!raw || !raw.id) return;
+            const normKey = String(raw.id).trim().toLowerCase().replace(/^#/, '');
+            if (deletedSet.has(normKey) || latestPlacedIds.has(normKey)) return;
+            if (
+              raw.status === 'Rejected' ||
+              raw.status === 'Completed' ||
+              raw.status === 'Archived' ||
+              (raw.isArchived && raw.status !== 'Approved' && raw.status !== 'Accepted' && raw.status !== 'Awaiting Grouping')
+            ) return;
+            if (String(raw.id).startsWith('#ORD-99') || String(raw.id).startsWith('TC-0000')) return;
+
+            // Only keep local orders if they are unsynced offline drafts or pending orders, do not resurrect orders deleted/placed from other devices
+            if (!mergedMap.has(normKey)) {
+              if (raw.isManual || raw.orderType === 'manual' || raw._isLocalDraft || raw.status === 'Pending Approval') {
+                mergedMap.set(normKey, normalizeOrder(raw));
+              }
+            }
+          });
+
+          const mergedList = Array.from(mergedMap.values());
+          setCurrentOrders(mergedList);
+          localStorage.setItem('procurement_requests', JSON.stringify(mergedList));
+        }, (err) => handleSnapshotError('procurement_requests', err));
+      } catch (err) {
+        console.warn('Real-time subscription setup notice:', err);
+      }
+    };
+
+    let unsubAuthState: (() => void) | null = null;
+    (async () => {
+      const fbAuth = await waitForAuthenticatedFirebaseUser();
+      if (!isMounted) return;
+      if (fbAuth.authenticated) {
+        attachListeners();
+      } else if (fbAuth.expiredOrMissingFirebaseAuth) {
+        setRealtimeSyncNotice({
+          kind: 'auth',
+          message: 'Firebase session is missing or expired. Please sign in again to load live Firestore orders & ledgers.',
+        });
+      }
+      unsubAuthState = onAuthStateChanged(auth, (fbUser) => {
         if (!isMounted) return;
-        const deletedSet = getDeletedProcurementIds();
-        const cloudOrdersMap = new Map<string, any>();
-
-        snapshot.forEach((doc) => {
-          const data = doc.data();
-          if (
-            data &&
-            data.status !== 'Rejected' &&
-            data.status !== 'Completed' &&
-            data.status !== 'Archived' &&
-            (!data.isArchived || data.status === 'Approved' || data.status === 'Accepted' || data.status === 'Awaiting Grouping') &&
-            !String(doc.id).startsWith('#ORD-99') &&
-            !String(doc.id).startsWith('TC-0000')
-          ) {
-            const rawObj = normalizeOrder({ id: doc.id, ...data });
-            const normKey = String(rawObj.id || doc.id).trim().toLowerCase().replace(/^#/, '');
-            const isUnplacedPending = data.status === 'Pending Approval' || data.status === 'Awaiting Grouping';
-            if (!deletedSet.has(normKey) && (!latestPlacedIds.has(normKey) || isUnplacedPending) && !cloudOrdersMap.has(normKey)) {
-              cloudOrdersMap.set(normKey, rawObj);
-            }
-          }
-        });
-
-        // Read local storage orders as well to merge
-        let localSaved: any[] = [];
-        try {
-          localSaved = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
-        } catch { }
-
-        if (localSaved.length > 0) {
-          localStorage.removeItem('cleared_procurement_requests');
+        if (fbUser) {
+          setRealtimeSyncNotice((prev) => (prev?.kind === 'auth' ? null : prev));
+          attachListeners();
+        } else {
+          detachListeners();
         }
-
-        // Merge cloud and local
-        const mergedMap = new Map<string, any>();
-        // Add cloud orders
-        cloudOrdersMap.forEach((ord, key) => mergedMap.set(key, ord));
-
-        // Add local orders ONLY if they are not placed and not deleted and were created locally as draft
-        localSaved.forEach((raw: any) => {
-          if (!raw || !raw.id) return;
-          const normKey = String(raw.id).trim().toLowerCase().replace(/^#/, '');
-          if (deletedSet.has(normKey) || latestPlacedIds.has(normKey)) return;
-          if (
-            raw.status === 'Rejected' ||
-            raw.status === 'Completed' ||
-            raw.status === 'Archived' ||
-            (raw.isArchived && raw.status !== 'Approved' && raw.status !== 'Accepted' && raw.status !== 'Awaiting Grouping')
-          ) return;
-          if (String(raw.id).startsWith('#ORD-99') || String(raw.id).startsWith('TC-0000')) return;
-
-          // Only keep local orders if they are unsynced offline drafts or pending orders, do not resurrect orders deleted/placed from other devices
-          if (!mergedMap.has(normKey)) {
-            if (raw.isManual || raw.orderType === 'manual' || raw._isLocalDraft || raw.status === 'Pending Approval') {
-              mergedMap.set(normKey, normalizeOrder(raw));
-            }
-          }
-        });
-
-        const mergedList = Array.from(mergedMap.values());
-        setCurrentOrders(mergedList);
-        localStorage.setItem('procurement_requests', JSON.stringify(mergedList));
-      }, (err) => {
-        console.warn('Procurement requests snapshot notice in OrdersDashboard:', err?.message || err);
       });
-    } catch (err) {
-      console.warn('Real-time subscription setup notice:', err);
-    }
+    })();
 
     return () => {
       isMounted = false;
-      if (unsubProc) unsubProc();
-      if (unsubPlaced) unsubPlaced();
+      if (unsubAuthState) unsubAuthState();
+      detachListeners();
     };
   }, []);
 
@@ -1682,13 +1363,7 @@ export default function OrdersDashboard() {
   }, [selectedOrders, currentOrders]);
 
   const parseCustomDate = (obj: any): number => {
-    if (!obj) return 0;
-    const dateStr = obj.purchaseOrderSentAt || obj.createdAt || obj.date;
-    if (!dateStr) return 0;
-    if (typeof dateStr === 'number') return dateStr;
-    const parsed = Date.parse(dateStr);
-    if (!isNaN(parsed)) return parsed;
-    return 0;
+    return getOrderPlacementSortKey(obj);
   };
 
   const filteredOrders = useMemo(() => {
@@ -1712,10 +1387,32 @@ export default function OrdersDashboard() {
     });
   }, [currentOrders, searchQuery, filterSupplier, filterProduct, filterOrderType]);
 
+  const syncManualDraft = async (draft: any) => {
+    const order = await createManualRequest(db,draft);
+    invalidateCollectionCache('procurement_requests');
+    const reconcile = (orders:any[]) => {
+      const others=orders.filter(o=>o.id!==draft.id && o.id!==order.id);
+      return order.convertedTo || order.isArchived ? others : [order,...others];
+    };
+    localStorage.setItem('procurement_requests', JSON.stringify(reconcile(JSON.parse(localStorage.getItem('procurement_requests') || '[]'))));
+    setCurrentOrders(reconcile);
+    setManualOrderReceipt(current=>current?.id===draft.id ? {id:order.id,state:'synced'}:current);
+    window.dispatchEvent(new Event('procurement-updated'));
+  };
+
   const handleAction = async (id: string, action: 'accept' | 'reject') => {
     setActionLoadingId(id);
     try {
       const orderToUpdate = currentOrders.find(o => o.id === id);
+      if (orderToUpdate?.manualDraftId === id && orderToUpdate._isLocalDraft) {
+        try {
+          await syncManualDraft(orderToUpdate);
+          alert('Draft synced. Review the assigned order number before approving or rejecting.');
+        } catch {
+          alert('Draft saved on this device. Reconnect and retry before approval.');
+        }
+        return;
+      }
       const nowIso = new Date().toISOString();
 
       if (action === 'accept') {
@@ -1935,7 +1632,7 @@ export default function OrdersDashboard() {
                   status: 'Completed',
                   supplier: sanitizeSupplierName(sub.supplier || p.supplier, availableSuppliers[0]?.name || 'DIRECT MILL'),
                   buyer: sub.buyer || p.buyer || availableBuyers[0]?.name || 'General Merchant',
-                  date: sub.date || p.date || p.purchaseOrderSentAt || '10-Jun-2026',
+                  date: sub.date || p.officialPlacedAt || p.placedAt || p.date || p.createdAt || '',
                   isArchived: true
                 }));
               }
@@ -1952,7 +1649,7 @@ export default function OrdersDashboard() {
               rate: p.rate || p.pricePerUnit || 0,
               status: 'Completed',
               supplier: sanitizeSupplierName(p.supplier, availableSuppliers[0]?.name || 'DIRECT MILL'),
-              date: p.date || p.purchaseOrderSentAt || '10-Jun-2026',
+              date: p.officialPlacedAt || p.placedAt || p.date || p.createdAt || '',
               isArchived: true
             }));
           }
@@ -2133,6 +1830,21 @@ export default function OrdersDashboard() {
     return { totalSelectedQty: qty, totalSelectedAmt: amt };
   }, [filteredOrders, selectedOrders]);
 
+  const handleManualBuyerNumber = (order: any) => {
+    const entered = window.prompt(`Enter the WhatsApp mobile number for ${order.buyer}.`, getManualWhatsAppRecipient(order) ? `+${getManualWhatsAppRecipient(order)}` : '');
+    if (entered === null) return;
+    const phone = normalizeManualWhatsAppPhone(entered);
+    if (!phone) {
+      alert('Enter a valid Indian mobile number.');
+      return;
+    }
+    const contact = { phone: phone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(order.buyer) };
+    setCurrentOrders(prev => prev.map(item => item.id === order.id ? { ...item, ...contact } : item));
+    const saved = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
+    localStorage.setItem('procurement_requests', JSON.stringify(saved.map((item: any) => item.id === order.id ? { ...item, ...contact } : item)));
+    setCollectionDoc('procurement_requests', order.id, contact).catch(() => {});
+  };
+
   const handleGroupAndPlace = async () => {
     const selectedNormSet = new Set(selectedOrders.map(s => String(s).trim().toLowerCase().replace(/^#/, '')));
     const selected = currentOrders.filter(o => {
@@ -2140,6 +1852,14 @@ export default function OrdersDashboard() {
       return selectedNormSet.has(normId);
     });
     if (selected.length === 0) return;
+
+    const manualRecipients = selected.filter(isManualOrder).flatMap(order => {
+      const phone = getManualWhatsAppRecipient(order);
+      return phone ? [`${order.buyer} · +${phone}`] : [];
+    });
+    if (manualRecipients.length > 0 && !window.confirm(
+      `Place the order and send WhatsApp to these buyers?\n\n${Array.from(new Set(manualRecipients)).join('\n')}`
+    )) return;
 
     // Create the grouped order summary with confidential random Grouped PO reference e.g. TC-K8M492
     const batchId = generateRandomPoNumber();
@@ -2192,6 +1912,9 @@ export default function OrdersDashboard() {
     const buyerProfiles = uniqueBuyers.map(b => {
       const prof = resolveBuyerProfile(b);
       const matchedOrder = selected.find(s => (s.buyer || '').trim().toLowerCase() === b.trim().toLowerCase());
+      if (matchedOrder && isManualOrder(matchedOrder)) {
+        return { name: b, email: prof.email || '', phone: getManualWhatsAppRecipient(matchedOrder) };
+      }
       const orderPhone = (matchedOrder?.phone || '').replace(/[^0-9]/g, '');
       const rawFinalPhone = (orderPhone && orderPhone.length >= 10 && !orderPhone.startsWith('000') && orderPhone !== '9845012345' && orderPhone !== '9845000000')
         ? orderPhone
@@ -2200,10 +1923,16 @@ export default function OrdersDashboard() {
       return { name: b, email: prof.email || '', phone: cleanPhone };
     });
 
+    const [{ generateSupplierPOEmailHtml, resolveSupplierProfile, isAuthenticSupplierEmail }, { dispatchOrderPlacedWhatsApp, sanitizeBrandName }, { triggerDurableOrderNotifications }] = await Promise.all([
+      import('../utils/poEmailTemplate'),
+      import('../lib/whatsapp'),
+      import('../services/durableNotificationClient'),
+    ]);
+
     const supplierProfile = resolveSupplierProfile(effectiveSupplier);
     const targetSupplierEmail = (supplierProfile?.email || '').trim();
     const isSupplierEmailValid = isAuthenticSupplierEmail(targetSupplierEmail);
-    const sentTimestamp = new Date().toISOString();
+    const officialPlacedAt = new Date().toISOString();
     const orderBuyerIds = Array.from(new Set(enrichedSelected.map((s: any) => s?.buyerId || s?.userId).filter(Boolean)));
     const orderBuyerEmails = Array.from(new Set(enrichedSelected.map((s: any) => s?.buyerEmail || s?.email).filter(Boolean)));
 
@@ -2215,19 +1944,10 @@ export default function OrdersDashboard() {
       ...(orderBuyerIds.length === 1 ? { buyerId: orderBuyerIds[0], userId: orderBuyerIds[0] } : {}),
       ...(orderBuyerIds.length > 0 ? { buyerIds: orderBuyerIds } : {}),
       ...(orderBuyerEmails.length === 1 ? { buyerEmail: orderBuyerEmails[0] } : {}),
-      createdAt: new Date().toISOString(),
-      placedAt: new Date().toISOString(),
-      date: (() => {
-        const d = new Date();
-        const day = d.getDate();
-        const monthNames = [
-          'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-          'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
-        ];
-        const m = monthNames[d.getMonth()];
-        const yyyy = d.getFullYear();
-        return `${day}-${m}-${yyyy}`;
-      })(),
+      officialPlacedAt,
+      createdAt: officialPlacedAt,
+      placedAt: officialPlacedAt,
+      date: formatLegacyDashDateIST(new Date(officialPlacedAt)),
       items: `${(Number(totalSelectedQty) || 0).toFixed(2)} QTLS`,
       total: `₹ ${formatINR(totalSelectedAmt)}`,
       status: 'Awaiting Settlement',
@@ -2258,7 +1978,21 @@ export default function OrdersDashboard() {
       dispatchedBuyers: buyerProfiles,
     };
 
-    // 1. INSTANT LOCAL & CLOUD STORAGE UPDATE (Save placed order immediately!)
+    if (selected.length !== selectedNormSet.size) return alert('Refresh and check the selected requests.');
+    try {
+      const ledgers = await placeGroup(db,groupedOrder);
+      for (const name of ['placed_orders','procurement_requests','ledgers']) invalidateCollectionCache(name);
+      try {
+        const prior = JSON.parse(localStorage.getItem('ledgers') || '[]');
+        const ids = new Set(ledgers.map(l => l.id));
+        localStorage.setItem('ledgers',JSON.stringify([...ledgers,...prior.filter((l:any)=>!ids.has(l.id))]));
+      } catch { /* The cloud transaction is authoritative. */ }
+    } catch (error) {
+      if (error instanceof AlreadyPlacedError) return alert(error.message);
+      alert('PO placement unconfirmed. Check the approved requests, supplier and connection. Refresh before retrying.');
+      return;
+    }
+
     localStorage.removeItem('cleared_placed_orders');
     localStorage.removeItem('placed_orders_cleared_all');
     localStorage.removeItem('cached_operational_orders');
@@ -2270,12 +2004,7 @@ export default function OrdersDashboard() {
     });
 
     const existingPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-    // Clean up any premature individual entries for these selected orders
-    const filteredExisting = existingPlaced.filter((p: any) => {
-      const pNorm = String(p.id || '').trim().toLowerCase().replace(/^#/, '');
-      return !selectedNormSet.has(pNorm);
-    });
-    const newPlaced = [groupedOrder, ...filteredExisting];
+    const newPlaced = [groupedOrder, ...existingPlaced];
     localStorage.setItem('placed_orders', JSON.stringify(newPlaced));
     setPlacedOrdersList(reconcilePlacedOrdersWithCloud(cloudPlacedRef.current, newPlaced));
     window.dispatchEvent(new CustomEvent('placed-orders-updated'));
@@ -2301,43 +2030,31 @@ export default function OrdersDashboard() {
     // Clear selection immediately
     setSelectedOrders([]);
 
-    // 2. Persist to Firestore placed_orders & mark as approved and clean procurement_requests across all devices
     addDeletedProcurementIds(selectedOrders);
-    setCollectionDoc('placed_orders', batchId, groupedOrder).then(() => {
-      // Step 10: Trigger outbound API integration to Application B (Keshar Kali Supplier Portal)
-      try {
-        const authToken = getAuthToken();
-        const adminUser = getAuthUser();
-        fetch('/api/integration/sync-po', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(authToken ? { 'Authorization': `Bearer ${authToken}` } : {}),
-            'x-admin-email': adminUser?.email || 'nani@tejasc.in',
-          },
-          body: JSON.stringify({ poNumber: batchId }),
-        }).catch(err => {
-          console.warn('[Supplier Portal Sync] Outbound dispatch notice:', err?.message || err);
-        });
-      } catch (syncErr) {
-        console.warn('[Supplier Portal Sync] Dispatch error:', syncErr);
-      }
-    }).catch(() => { });
-    Promise.allSettled([
-      ...selectedOrders.map(async id => {
-        await setCollectionDoc('procurement_requests', id, { status: 'Approved', placedAt: new Date().toISOString() }).catch(() => { });
-        await deleteCollectionDoc('procurement_requests', id).catch(() => { });
-      }),
-      ...selectedOrders.map(id => deleteCollectionDoc('placed_orders', id))
-    ]).catch(() => { });
-
-    // 3. Generate commercial ledger entries in background
-    createLedgerEntriesForOrder(groupedOrder).catch(err => {
-      console.error("Failed to automatically generate commercial ledger entries:", err);
-    });
-
-    // 4. INDEPENDENT NOTIFICATION EXECUTION (Promise.allSettled: Email cannot block WhatsApp)
     const validAuthToken = await getValidAuthToken();
+
+    // Trigger outbound API integration to Application B (Keshar Kali Supplier Portal)
+    try {
+      const adminUser = getAuthUser();
+      const syncToken = validAuthToken || getAuthToken();
+      fetch('/api/integration/sync-po', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(syncToken ? { 'Authorization': `Bearer ${syncToken}` } : {}),
+          'x-admin-email': adminUser?.email || 'nani@tejasc.in',
+        },
+        body: JSON.stringify({ poNumber: batchId }),
+      }).catch(err => {
+        console.warn('[Supplier Portal Sync] Outbound dispatch notice:', err?.message || err);
+      });
+    } catch (syncErr) {
+      console.warn('[Supplier Portal Sync] Dispatch error:', syncErr);
+    }
+
+    // 4. BACKEND-CONTROLLED DURABLE NOTIFICATION DISPATCH
+    // Handed to the backend in a single durable request after PO save so Gmail & WhatsApp
+    // execute independently even if the browser navigates or closes immediately.
     const subOrders = enrichedSelected;
     const emailHtml = generateSupplierPOEmailHtml(effectiveSupplier, groupedOrder, subOrders);
     const poSubject = `Tejas Canvassing: Purchase Order ${groupedOrder.id} - ${effectiveSupplier}`;
@@ -2348,74 +2065,25 @@ export default function OrdersDashboard() {
 
     const poPlainText = `Official Purchase Order: ${groupedOrder.id}\nSupplier: ${effectiveSupplier}\nTotal Quantity: ${groupedOrder.qty} QTLS\nTotal Value: ${groupedOrder.total}\n\nSub-Order Particulars:\n${subOrdersSummaryText}\n\n--\nTejas Canvassing Grain Brokerage`;
 
-    // 4A. Task: Supplier PO Email Dispatch
-    const emailDispatchPromise = (async () => {
-      if (!isSupplierEmailValid || !targetSupplierEmail) {
-        const errorMsg = `Supplier email is missing or not configured for "${effectiveSupplier}".`;
-        console.warn(`[PO Email Dispatch] ${errorMsg}`);
-        return {
-          type: 'email' as const,
-          success: false,
-          status: 'Failed' as const,
-          error: errorMsg,
-          recipient: targetSupplierEmail || 'None'
-        };
-      }
+    const durableEmailRequest = {
+      to: isSupplierEmailValid ? targetSupplierEmail : '',
+      from: localStorage.getItem('companyEmail') || 'nani@tejasc.in',
+      subject: poSubject,
+      html: emailHtml,
+      text: poPlainText,
+      supplierName: effectiveSupplier,
+      poNumber: groupedOrder.id,
+    };
 
-      try {
-        const dispatchRes = await dispatchPurchaseOrderEmail({
-          to: targetSupplierEmail,
-          from: localStorage.getItem('companyEmail') || 'nani@tejasc.in',
-          subject: poSubject,
-          html: emailHtml,
-          text: poPlainText,
-          batchId: groupedOrder.id,
-          poNumber: groupedOrder.id,
-          orderId: groupedOrder.id,
-          supplierName: effectiveSupplier,
-          orderDetails: groupedOrder,
-          authToken: validAuthToken || undefined
-        });
-
-        if (dispatchRes.success && (dispatchRes.isLiveSent || dispatchRes.status === 'Sent' || dispatchRes.messageId)) {
-          return {
-            type: 'email' as const,
-            success: true,
-            status: 'Sent' as const,
-            messageId: dispatchRes.messageId,
-            method: dispatchRes.method,
-            recipient: targetSupplierEmail
-          };
-        } else {
-          return {
-            type: 'email' as const,
-            success: false,
-            status: 'Failed' as const,
-            error: dispatchRes.error || 'Server email dispatch failed.',
-            recipient: targetSupplierEmail
-          };
-        }
-      } catch (err: any) {
-        return {
-          type: 'email' as const,
-          success: false,
-          status: 'Failed' as const,
-          error: err?.message || 'Email dispatch exception occurred.',
-          recipient: targetSupplierEmail
-        };
-      }
-    })();
-
-    // 4B. Tasks: Buyer WhatsApp Dispatches (one per unique subOrder)
     const adminRawPhone = (typeof window !== 'undefined' ? localStorage.getItem('userPhone') : '')?.replace(/[^0-9]/g, '');
     const adminTargetPhone = adminRawPhone && adminRawPhone.length >= 10 ? `91${adminRawPhone.slice(-10)}` : '';
 
-    const whatsappDispatchPromises = enrichedSelected.map(async (subOrder: any) => {
+    const durableWaRequests = enrichedSelected.map((subOrder: any) => {
       const subBuyer = (subOrder.buyer || '').trim();
       const prof = resolveBuyerProfile(subBuyer);
       const orderPhoneDigits = (subOrder.phone || '').replace(/[^0-9]/g, '');
       const profPhoneDigits = (prof.phone || '').replace(/[^0-9]/g, '');
-      
+
       let targetPhone = '';
       if (orderPhoneDigits.length >= 10 && !orderPhoneDigits.startsWith('000') && orderPhoneDigits !== '9845012345' && orderPhoneDigits !== '9845000000') {
         targetPhone = `91${orderPhoneDigits.slice(-10)}`;
@@ -2424,161 +2092,108 @@ export default function OrdersDashboard() {
       }
 
       const itemBrand = sanitizeBrandName(subOrder.product || subOrder.brand);
-      const itemQty = parseFloat(String(subOrder.qty || ''));
-      const itemRate = parseFloat(String(subOrder.rate || ''));
-      const itemRef = subOrder.supplierSubOrderNo || subOrder.orderNo || subOrder.buyerRequestNo || subOrder.id || groupedOrder.id;
+      const itemQty = String(parseFloat(String(subOrder.qty || '')) || subOrder.qty || '');
+      const itemRate = String(parseFloat(String(subOrder.rate || '')) || subOrder.rate || '');
 
-      if (!targetPhone) {
-        const errorMsg = `Buyer phone number is missing or invalid for "${subBuyer || 'Buyer'}".`;
-        console.warn(`[WhatsApp Dispatch] ${errorMsg}`);
-        return {
-          subOrderId: subOrder.id,
-          subOrderNo: itemRef,
-          buyerName: subBuyer,
-          recipient: '',
-          success: false,
-          status: 'Failed' as const,
-          error: errorMsg,
-          adminCopySent: false
-        };
-      }
+      if (isManualOrder(subOrder)) targetPhone = getManualWhatsAppRecipient(subOrder);
 
-      if (!subBuyer || !itemBrand || isNaN(itemQty) || itemQty <= 0 || isNaN(itemRate) || itemRate <= 0) {
-        const errorMsg = `Order particulars incomplete (brand, quantity, or rate) for buyer "${subBuyer}".`;
-        console.warn(`[WhatsApp Dispatch] ${errorMsg}`);
-        return {
-          subOrderId: subOrder.id,
-          subOrderNo: itemRef,
-          buyerName: subBuyer,
-          recipient: targetPhone,
-          success: false,
-          status: 'Failed' as const,
-          error: errorMsg,
-          adminCopySent: false
-        };
-      }
-
-      const buyerWhatsappMsg = `Hello ${subBuyer},\n\nOrder placed successfully.\n\nBrand: ${itemBrand}\nQuantity: ${itemQty} QTL\nRate: ₹${itemRate}/QTL\n\nThank you,\nTejas Canvassing`;
-
-      let waRes: any = null;
-      try {
-        waRes = await dispatchOrderPlacedWhatsApp({
-          to: targetPhone,
-          buyerName: subBuyer,
-          brand: itemBrand,
-          qty: itemQty,
-          rate: itemRate,
-          orderId: itemRef,
-          poNumber: groupedOrder.id,
-          customMessage: buyerWhatsappMsg,
-          authToken: validAuthToken || undefined
-        });
-      } catch (err: any) {
-        waRes = { success: false, status: 0, error: err?.message || 'WhatsApp network dispatch failed' };
-      }
-
-      // Admin copy dispatch (completely independent, does NOT determine customer delivery status!)
-      let adminCopySent = false;
-      if (adminTargetPhone && adminTargetPhone !== targetPhone) {
-        try {
-          const adminRes = await dispatchOrderPlacedWhatsApp({
-            to: adminTargetPhone,
-            buyerName: 'Tejas (Admin Copy)',
-            brand: itemBrand,
-            qty: itemQty,
-            rate: itemRate,
-            orderId: itemRef,
-            poNumber: groupedOrder.id,
-            customMessage: `Hello Tejas,\n\nOrder placed successfully.\n\nBuyer: ${subBuyer}\nBrand: ${itemBrand}\nQuantity: ${itemQty} QTL\nRate: ₹${itemRate}/QTL\nPO Ref: ${groupedOrder.id}\n\nThank you,\nTejas Canvassing`,
-            authToken: validAuthToken || undefined
-          });
-          adminCopySent = Boolean(adminRes?.success);
-        } catch {}
-      }
-
-      const customerSuccess = Boolean(waRes && waRes.success);
       return {
-        subOrderId: subOrder.id,
-        subOrderNo: itemRef,
+        to: targetPhone,
         buyerName: subBuyer,
-        recipient: targetPhone,
-        success: customerSuccess,
-        status: customerSuccess ? ('Accepted' as const) : ('Failed' as const),
-        messageId: waRes?.messageId,
-        errorCode: waRes?.errorCode,
-        error: customerSuccess ? undefined : (waRes?.error || 'WhatsApp message rejected by provider'),
-        adminCopySent
+        brand: itemBrand,
+        qty: itemQty,
+        rate: itemRate,
+        poNumber: groupedOrder.id,
+        subOrderId: subOrder.id,
+        supplierSubOrderNo: subOrder.supplierSubOrderNo,
+        subOrderNo: subOrder.subOrderNo,
+        buyerRequestNo: subOrder.buyerRequestNo,
+        orderNo: subOrder.orderNo,
       };
-    });
+    }).filter((request: { to: string }) => Boolean(request.to));
 
-    // Execute independent notifications with Promise.allSettled
-    Promise.allSettled([
-      emailDispatchPromise,
-      ...whatsappDispatchPromises
-    ]).then(async (outcomes) => {
-      const emailOutcome = outcomes[0];
-      const waOutcomes = outcomes.slice(1);
-
-      // 1. Process Email Outcome
-      let finalEmailStatus: 'Sent' | 'Failed' | 'Pending' = 'Pending';
-      let finalEmailError: string | undefined = undefined;
-      let emailMessageId: string | undefined = undefined;
-      let emailMethod: string | undefined = undefined;
-
-      if (emailOutcome.status === 'fulfilled') {
-        const val = emailOutcome.value;
-        if (val.success) {
-          finalEmailStatus = 'Sent';
-          emailMessageId = val.messageId;
-          emailMethod = val.method;
-        } else {
-          finalEmailStatus = 'Failed';
-          finalEmailError = val.error;
-        }
-      } else {
-        finalEmailStatus = 'Failed';
-        finalEmailError = emailOutcome.reason?.message || 'Email dispatch failed';
+    if (!isIsolatedFirebaseProject && adminTargetPhone && enrichedSelected.length > 0) {
+      const lead = enrichedSelected[0];
+      const leadBrand = sanitizeBrandName(lead.product || lead.brand);
+      const leadQty = parseFloat(String(lead.qty || ''));
+      const leadRate = parseFloat(String(lead.rate || ''));
+      if (leadBrand && leadQty > 0 && leadRate > 0) {
+        dispatchOrderPlacedWhatsApp({
+          to: adminTargetPhone,
+          buyerName: `${lead.buyer || buyerName} [ADMIN COPY]`,
+          brand: leadBrand,
+          qty: leadQty,
+          rate: leadRate,
+          orderId: groupedOrder.id,
+          poNumber: groupedOrder.id,
+          authToken: validAuthToken || undefined,
+        }).catch(() => {});
       }
+    }
 
-      // 2. Process WhatsApp Outcomes per recipient
-      const updatedSubOrders = enrichedSelected.map((sub: any, idx: number) => {
-        const outcome = waOutcomes[idx];
-        if (outcome && outcome.status === 'fulfilled') {
-          const val = outcome.value as any;
-          return {
-            ...sub,
-            whatsappStatus: val.status,
-            whatsappSent: val.success,
-            whatsappSentAt: val.success ? new Date().toISOString() : undefined,
-            whatsappMessageId: val.messageId,
-            whatsappError: val.error,
-            adminCopySent: val.adminCopySent
-          };
-        } else {
-          const errReason = outcome && outcome.status === 'rejected' ? outcome.reason?.message : 'WhatsApp dispatch failed';
+    triggerDurableOrderNotifications({
+      orderId: batchId,
+      poNumber: groupedOrder.id,
+      orderSnapshot: groupedOrder,
+      emailRequest: durableEmailRequest,
+      whatsappRequests: durableWaRequests,
+      authToken: validAuthToken || undefined,
+    }).then(async (durableRes) => {
+      const emailOutcome = durableRes.emailResult;
+      const finalEmailStatus: 'Sent' | 'Simulated' | 'Failed' | 'Pending' =
+        emailOutcome?.status === 'Simulated'
+          ? 'Simulated'
+          : emailOutcome?.status === 'Sent'
+          ? 'Sent'
+          : emailOutcome
+          ? 'Failed'
+          : 'Pending';
+      const finalEmailError =
+        finalEmailStatus === 'Failed'
+          ? (emailOutcome?.error || durableRes.error || 'Email dispatch failed.')
+          : undefined;
+      const emailMessageId = emailOutcome?.messageId || undefined;
+
+      const updatedSubOrders = enrichedSelected.map((sub: any) => {
+        if (isManualOrder(sub) && !getManualWhatsAppRecipient(sub)) {
+          return { ...sub, whatsappStatus: 'Failed', whatsappSent: false, whatsappError: missingManualWhatsAppRecipient };
+        }
+        const subKey = getSubOrderStableKey(sub);
+        const waMatch = durableRes.whatsappResults.find(
+          (w) =>
+            (sub.id && w.subOrderId === sub.id) ||
+            (sub.supplierSubOrderNo && w.supplierSubOrderNo === sub.supplierSubOrderNo) ||
+            w.jobId?.endsWith(`__${subKey}`)
+        );
+        if (!waMatch) {
+          const fallbackErr = durableRes.error || 'WhatsApp dispatch could not complete.';
           return {
             ...sub,
             whatsappStatus: 'Failed',
             whatsappSent: false,
-            whatsappError: errReason
+            whatsappError: fallbackErr,
           };
         }
+        if (waMatch.status === 'Simulated') {
+          return {
+            ...sub,
+            whatsappStatus: 'Simulated',
+            whatsappSent: false,
+            whatsappMessageId: waMatch.messageId || undefined,
+            whatsappError: undefined,
+          };
+        }
+        const ok = waMatch.status === 'Accepted' || waMatch.status === 'Sent' || waMatch.status === 'Delivered' || waMatch.status === 'Read';
+        return {
+          ...sub,
+          whatsappStatus: ok ? (waMatch.status === 'Delivered' || waMatch.status === 'Read' ? 'Delivered' : 'Accepted') : 'Failed',
+          whatsappSent: ok,
+          whatsappSentAt: ok ? new Date().toISOString() : undefined,
+          whatsappMessageId: waMatch.messageId || undefined,
+          whatsappError: ok ? undefined : (waMatch.error || durableRes.error || 'WhatsApp notification failed'),
+        };
       });
 
-      const failedWaRecipients = updatedSubOrders.filter((s: any) => s.whatsappStatus === 'Failed');
-      const acceptedWaRecipients = updatedSubOrders.filter((s: any) => s.whatsappStatus === 'Accepted');
-
-      let finalWaStatus: 'Accepted' | 'Delivered' | 'Failed' | 'Pending' = 'Pending';
-      let finalWaError: string | undefined = undefined;
-
-      if (failedWaRecipients.length === 0 && acceptedWaRecipients.length > 0) {
-        finalWaStatus = 'Accepted';
-      } else if (failedWaRecipients.length > 0) {
-        finalWaStatus = 'Failed';
-        finalWaError = failedWaRecipients.map((s: any) => `${s.buyer || 'Buyer'}: ${s.whatsappError}`).join('; ');
-      }
-
-      // 3. Persist notification diagnostics back to Firestore placed_orders atomically
       let notificationUpdate: any = null;
       await runPlacedOrderTransaction(batchId, (currentDoc) => {
         const currentOriginal = (currentDoc && Array.isArray(currentDoc.originalOrders) && currentDoc.originalOrders.length > 0)
@@ -2600,27 +2215,35 @@ export default function OrdersDashboard() {
             whatsappError: s.whatsappError,
             whatsappMessageId: s.whatsappMessageId,
             whatsappSentAt: s.whatsappSentAt,
-            adminCopySent: s.adminCopySent
           })),
           currentDoc
         );
 
+        const isWaDryRun = durableRes.whatsappResults.length > 0 && durableRes.whatsappResults.every((w) => w.status === 'Simulated');
         const emailGuard = applyEmailFailureGuard(currentDoc, finalEmailError || 'Email dispatch failed');
-        const poSent = finalEmailStatus === 'Sent' ? true : (emailGuard.shouldAbort ? true : false);
-        const poStatus = finalEmailStatus === 'Sent' ? 'Sent' : (emailGuard.shouldAbort ? 'Sent' : 'Failed');
-        const poErr = finalEmailStatus === 'Sent' ? null : (emailGuard.shouldAbort ? null : (finalEmailError || null));
+        const poSent = finalEmailStatus === 'Sent' ? true : (finalEmailStatus === 'Simulated' ? false : (emailGuard.shouldAbort ? true : false));
+        const poStatus =
+          finalEmailStatus === 'Simulated'
+            ? 'Simulated'
+            : finalEmailStatus === 'Sent'
+            ? 'Sent'
+            : emailGuard.shouldAbort
+            ? 'Sent'
+            : 'Failed';
+        const poErr = finalEmailStatus === 'Sent' || finalEmailStatus === 'Simulated' ? null : (emailGuard.shouldAbort ? null : (finalEmailError || null));
 
         notificationUpdate = {
           purchaseOrderSent: poSent,
           purchaseOrderSentAt: poSent ? (currentDoc?.purchaseOrderSentAt || new Date().toISOString()) : undefined,
           poEmailStatus: poStatus,
+          poEmailDryRun: finalEmailStatus === 'Simulated',
           poEmailError: poErr,
           smtpMessageId: emailMessageId || currentDoc?.smtpMessageId,
-          emailDispatchMethod: emailMethod || currentDoc?.emailDispatchMethod,
-          whatsappSent: overallWaStatus === 'Accepted' || overallWaStatus === 'Delivered',
+          whatsappSent: isWaDryRun ? false : (overallWaStatus === 'Accepted' || overallWaStatus === 'Delivered'),
           whatsappSentAt: (overallWaStatus === 'Accepted' || overallWaStatus === 'Delivered') ? (currentDoc?.whatsappSentAt || new Date().toISOString()) : undefined,
-          whatsappStatus: overallWaStatus,
-          whatsappError: overallWaError,
+          whatsappStatus: isWaDryRun ? 'Simulated' : overallWaStatus,
+          whatsappDryRun: isWaDryRun,
+          whatsappError: isWaDryRun ? null : overallWaError,
           originalOrders: mergedSubOrders
         };
 
@@ -2636,27 +2259,15 @@ export default function OrdersDashboard() {
           poEmailStatus: finalEmailStatus,
           poEmailError: finalEmailError || null,
           smtpMessageId: emailMessageId,
-          emailDispatchMethod: emailMethod,
-          whatsappSent: acceptedWaRecipients.length > 0,
-          whatsappSentAt: acceptedWaRecipients.length > 0 ? new Date().toISOString() : undefined,
-          whatsappStatus: finalWaStatus,
-          whatsappError: finalWaError || null,
-          originalOrders: updatedSubOrders
+          whatsappSent: updatedSubOrders.some((s: any) => s.whatsappSent),
+          whatsappStatus: durableRes.overallWaStatus || (updatedSubOrders.some((s: any) => s.whatsappStatus === 'Failed') ? 'Failed' : 'Pending'),
+          originalOrders: updatedSubOrders,
         };
       }
 
-      // 4. Update localStorage and active state
       try {
         const savedPlaced = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-        const updated = savedPlaced.map((p: any) => {
-          if (p.id === batchId) {
-            return {
-              ...p,
-              ...notificationUpdate
-            };
-          }
-          return p;
-        });
+        const updated = savedPlaced.map((p: any) => (p.id === batchId ? { ...p, ...notificationUpdate } : p));
         localStorage.setItem('placed_orders', JSON.stringify(updated));
         setPlacedOrdersList(reconcilePlacedOrdersWithCloud(cloudPlacedRef.current, updated));
         window.dispatchEvent(new CustomEvent('placed-orders-updated'));
@@ -2670,20 +2281,12 @@ export default function OrdersDashboard() {
     navigate('/placed-orders');
   };
 
-  const handleCreateOrder = () => {
-    if (!newOrder.buyer?.trim() || !newOrder.qty || !newOrder.rate || !newOrder.product?.trim()) {
-      alert("Please enter Buyer, Product Variety, Volume (Qty), and Rate to create an order.");
-      return;
-    }
+  const handleCreateOrder = async () => {
+    if (!newOrder.buyer.trim() || !newOrder.product.trim()
+      || !Number.isFinite(Number(newOrder.qty)) || Number(newOrder.qty) <= 0
+      || !Number.isFinite(Number(newOrder.rate)) || Number(newOrder.rate) <= 0) return;
 
-    const saved = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
-
-    // Generate sequential buyer request reference checking existing placed orders and active orders
-    const orderId = getNextManualOrderNumber(placedOrdersList);
-
-    // Purge new ID from deleted set and clear cleared flag
-    removeDeletedProcurementId(orderId);
-    localStorage.removeItem('cleared_procurement_requests');
+    const hint = getNextManualOrderNumber(placedOrdersList);
 
     const initials = newOrder.buyer.split(' ').filter(Boolean).map(n => n[0]).join('').toUpperCase().slice(0, 2) || 'TC';
 
@@ -2699,16 +2302,13 @@ export default function OrdersDashboard() {
 
     const supplierVal = newOrder.supplier ? sanitizeSupplierName(newOrder.supplier, 'DIRECT MILL') : 'DIRECT MILL';
 
-    const buyerProfile = resolveBuyerProfile(newOrder.buyer.trim());
-    const rawBuyerPhone = ((newOrder as any).phone || buyerProfile?.phone || localStorage.getItem('userPhone') || '9945351166').replace(/[^0-9]/g, '');
-    const cleanBuyerPhone = rawBuyerPhone.length >= 10 ? rawBuyerPhone.slice(-10) : '9945351166';
+    const buyerPhone = normalizeManualWhatsAppPhone(newOrder.phone);
 
     const loadingDaysNum = parseInt(String(newOrder.loadingDays), 10);
-    const orderToAdd = normalizeOrder({
-      id: orderId,
-      orderNo: orderId,
-      buyerRequestNo: orderId,
-      subOrderNo: orderId,
+    const orderId='MO-DRAFT-'+crypto.randomUUID();
+    const draft = normalizeOrder({
+      id:orderId, manualDraftId:orderId, manualNumberHint:Number(hint.slice(3)),
+      orderNo:orderId, buyerRequestNo:orderId, subOrderNo:orderId,
       orderType: 'manual',
       isManual: true,
       _isLocalDraft: true,
@@ -2723,17 +2323,21 @@ export default function OrdersDashboard() {
       urgency: newOrder.urgency || 'Standard',
       status: 'Pending Approval',
       color: newOrder.urgency === 'Critical' ? 'red' : newOrder.urgency === 'High' ? 'orange' : 'zinc',
-      phone: cleanBuyerPhone || undefined,
+      ...(buyerPhone ? { phone: buyerPhone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(newOrder.buyer) } : {}),
       loadingDays: isNaN(loadingDaysNum) ? 0 : loadingDaysNum,
       unloadingPoint: (newOrder.unloadingPoint || 'shop').trim(),
       remarks: (newOrder.remarks || '').trim()
     });
 
-    const updatedOrders = [orderToAdd, ...currentOrders.filter(o => o && String(o.id).toLowerCase() !== orderId.toLowerCase())];
-    setCurrentOrders(updatedOrders);
-
-    const updatedSaved = [orderToAdd, ...saved.filter((o: any) => o && String(o.id).toLowerCase() !== orderId.toLowerCase())];
-    localStorage.setItem('procurement_requests', JSON.stringify(updatedSaved));
+    try {
+      const saved=JSON.parse(localStorage.getItem('procurement_requests')||'[]');
+      localStorage.setItem('procurement_requests', JSON.stringify([draft,...saved]));
+      localStorage.removeItem('cleared_procurement_requests');
+    } catch {
+      alert('Could not save a draft. Keep this form open and check browser storage.');
+      return;
+    }
+    setCurrentOrders(prev=>[draft,...prev]);
 
     // Reset filters so the new order is immediately visible on the table!
     setFilterSupplier('');
@@ -2741,8 +2345,9 @@ export default function OrdersDashboard() {
     setFilterOrderType('all');
     setSearchQuery('');
 
-    setCollectionDoc('procurement_requests', orderId, orderToAdd).catch(err => {
-      console.warn('Firestore sync notice for manual order (saved locally):', err?.message || err);
+    setManualOrderReceipt({id:orderId,state:'syncing'});
+    syncManualDraft(draft).catch(()=>{
+      setManualOrderReceipt(current=>current?.id===orderId ? {id:orderId,state:'local'}:current);
     });
 
     window.dispatchEvent(new Event('storage'));
@@ -2978,6 +2583,7 @@ export default function OrdersDashboard() {
                                       const target = clean.length === 10 ? `91${clean}` : clean;
                                       const msg = `Hello ${ord.buyer},\n\nOrder placed successfully.\n\nBrand: ${ord.product}\nQuantity: ${ord.qty} QTL\nRate: ₹${ord.rate}/QTL\nPO Ref: ${ord.poId}${ord.subOrderNo ? ` (${ord.subOrderNo})` : ''}\n\nThank you,\nTejas Canvassing`;
                                       if (target) {
+                                        if (ord.isManual && !window.confirm(`Open WhatsApp for ${ord.buyer} at +${target}?`)) return;
                                         window.open(`https://wa.me/${target}?text=${encodeURIComponent(msg)}`, '_blank');
                                       } else {
                                         navigator.clipboard?.writeText(msg);
@@ -2985,7 +2591,8 @@ export default function OrdersDashboard() {
                                       }
                                     }}
                                     className="p-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 transition-all cursor-pointer"
-                                    title="Send WhatsApp confirmation to buyer"
+                                    disabled={ord.isManual && !ord.phone}
+                                    title={ord.isManual && !ord.phone ? missingManualWhatsAppRecipient : 'Send WhatsApp confirmation to buyer'}
                                   >
                                     <MessageSquare className="w-4 h-4" />
                                   </button>
@@ -3051,6 +2658,16 @@ export default function OrdersDashboard() {
             </button>
           )}
           <button
+            type="button"
+            onClick={() => navigate('/offline-orders')}
+            className="border border-sky-500/20 bg-sky-500/10 px-4 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest text-sky-700 dark:text-sky-300 flex items-center gap-2 transition-all hover:bg-sky-500/15 cursor-pointer"
+            title="Open the directly placed offline purchase orders page"
+          >
+            <Package className="w-3.5 h-3.5" />
+            Offline Orders
+            <span className="rounded-md bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-black tabular-nums">{offlineOrdersCount}</span>
+          </button>
+          <button
             onClick={() => setIsCreateModalOpen(true)}
             className="bg-primary hover:bg-primary/90 text-on-primary px-6 py-3.5 sm:px-7 sm:py-3.5 rounded-2xl text-xs sm:text-sm font-black uppercase tracking-wider flex items-center gap-2.5 shadow-xl shadow-primary/25 hover:shadow-primary/40 hover:scale-[1.03] active:scale-[0.97] transition-all cursor-pointer ring-2 ring-primary/30 ring-offset-2 ring-offset-background"
             title="Create and book a new manual order instantly"
@@ -3058,12 +2675,43 @@ export default function OrdersDashboard() {
             <PlusCircle className="w-5 h-5 text-on-primary animate-pulse" />
             <span>Create Manual Order</span>
           </button>
-          <div className="bg-red-500/10 dark:bg-primary/10 px-4 py-2.5 rounded-xl border border-red-500/20 dark:border-primary/20 flex items-center gap-2.5 shadow-sm">
-            <div className="w-2 h-2 bg-primary rounded-full animate-pulse" />
-            <span className="text-[10px] font-black text-red-700 dark:text-primary uppercase tracking-widest font-mono">Live Node Sync</span>
-          </div>
         </div>
       </div>
+
+      {manualOrderReceipt && (
+        <p role="status" className="rounded-xl border border-outline-variant bg-surface p-3 text-sm text-on-surface">
+          {manualOrderReceipt.id} · {manualOrderReceipt.state === 'synced' ? 'Saved and synced'
+            : manualOrderReceipt.state === 'syncing' ? 'Saved on this device. Syncing…' : 'Saved on this device. Sync incomplete.'}
+        </p>
+      )}
+      {realtimeSyncNotice && (
+        <div
+          role="status"
+          className={cn(
+            "p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3",
+            realtimeSyncNotice.kind === 'auth'
+              ? "bg-amber-500/10 border-amber-500/30 text-amber-800 dark:text-amber-300"
+              : "bg-sky-500/10 border-sky-500/30 text-sky-800 dark:text-sky-300"
+          )}
+        >
+          <div className="flex items-center gap-2.5 text-xs font-semibold">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{realtimeSyncNotice.message} Dashboard figures may be incomplete until live data is available.</span>
+          </div>
+          {realtimeSyncNotice.kind === 'auth' && (
+            <button
+              type="button"
+              onClick={async () => {
+                await performSecureLogout();
+                navigate('/admintejas1679', { replace: true });
+              }}
+              className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold uppercase tracking-wider cursor-pointer"
+            >
+              Sign In Again
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Hero Stats */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 items-start">
@@ -3075,9 +2723,9 @@ export default function OrdersDashboard() {
           const glowColor = i === 0 ? "hover:shadow-red-500/10 hover:border-red-500/40" :
             i === 1 ? "hover:shadow-slate-500/10 hover:border-slate-500/40" :
               i === 2 ? "hover:shadow-emerald-500/10 hover:border-emerald-500/40" :
-                "hover:shadow-blue-500/10 hover:border-blue-500/40 cursor-pointer";
+                "hover:shadow-blue-500/10 hover:border-blue-500/40";
 
-          const isPaymentCard = i === 3;
+          const showPaymentsLink = i === 3;
           const isTodayHistoryCard = i === 2;
 
           if (isTodayHistoryCard) {
@@ -3117,7 +2765,7 @@ export default function OrdersDashboard() {
                   {/* Today's Date next to Today's Placed Orders Total QTLS */}
                   <div className="flex items-baseline justify-between gap-2 pt-1">
                     <span className="text-xs font-bold text-slate-600 dark:text-secondary font-mono">
-                      {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })}:
+                      {new Date().toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short' })}:
                     </span>
                     <h3 className="text-2xl font-black font-mono tracking-tight text-emerald-600 dark:text-emerald-400">
                       {todayPlacedQtls.toFixed(2)} <span className="text-xs font-normal text-slate-500 dark:text-secondary">QTLS</span>
@@ -3125,7 +2773,7 @@ export default function OrdersDashboard() {
                   </div>
 
                   <p className="text-[11px] font-medium text-slate-500 dark:text-secondary/50 pt-0.5">
-                    {todayPlacedOrders.length} placed order{todayPlacedOrders.length !== 1 ? 's' : ''} today
+                    {todayPlacedOrders.length} placed order{todayPlacedOrders.length !== 1 ? 's' : ''} today · ₹ {formatINR(todayPlacedValue)}
                   </p>
                 </div>
 
@@ -3166,17 +2814,10 @@ export default function OrdersDashboard() {
                 delay: i * 0.07,
                 ease: [0.16, 1, 0.3, 1]
               }}
-              onClick={() => {
-                if (isPaymentCard) {
-                  navigate('/payments');
-                }
-              }}
               className={cn(
                 "floating-card liquid-glass p-6 rounded-3xl premium-border space-y-4 group interactive-card relative overflow-hidden transition-all duration-300",
-                glowColor,
-                isPaymentCard && "cursor-pointer hover:shadow-lg active:scale-95"
+                glowColor
               )}
-              title={isPaymentCard ? "Click to navigate to Payment Tracking" : undefined}
             >
               {/* Ambient radial accent glow */}
               <div className={cn(
@@ -3190,9 +2831,6 @@ export default function OrdersDashboard() {
                   <stat.icon className="w-5 h-5" />
                 </div>
                 <div className="flex items-center gap-1">
-                  {isPaymentCard && (
-                    <ArrowUpRight className="w-4 h-4 text-blue-600 dark:text-blue-500 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
-                  )}
                   <span className="text-[9px] font-bold text-slate-400 dark:text-secondary/30 uppercase tracking-widest font-mono">0{i + 1}</span>
                 </div>
               </div>
@@ -3201,8 +2839,12 @@ export default function OrdersDashboard() {
                 <h3 className="text-2xl font-black font-mono tracking-tight text-slate-900 dark:text-on-surface mt-1 group-hover:text-primary transition-colors">{stat.value}</h3>
                 <p className="text-[11px] font-medium text-slate-500 dark:text-secondary/50 flex items-center justify-between">
                   <span>{stat.sub}</span>
-                  {isPaymentCard && <span className="text-blue-600 dark:text-blue-500 font-bold group-hover:underline text-[9.5px]">Track Payments →</span>}
                 </p>
+                {showPaymentsLink && (
+                  <Link to="/payments" className="inline-flex min-h-11 items-center gap-1 rounded text-sm font-semibold text-blue-700 underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 dark:text-blue-300">
+                    Track payments <ArrowUpRight className="size-4" aria-hidden="true" />
+                  </Link>
+                )}
               </div>
             </motion.div>
           );
@@ -3268,7 +2910,7 @@ export default function OrdersDashboard() {
                   <Calendar className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
                   <div>
                     <span className="text-[10px] font-black uppercase tracking-widest text-emerald-700 dark:text-emerald-400 block">
-                      Today's Date: {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}
+                      Today's Date: {new Date().toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' })}
                     </span>
                     <h4 className="text-base sm:text-lg font-black font-mono text-slate-900 dark:text-on-surface">
                       Today's Placed Orders: <span className="text-emerald-600 dark:text-emerald-400">{todayPlacedQtls.toFixed(2)} QTLS</span>
@@ -3277,7 +2919,7 @@ export default function OrdersDashboard() {
                 </div>
                 <div className="text-right">
                   <span className="text-xs font-bold text-slate-600 dark:text-secondary font-mono">
-                    {todayPlacedOrders.length} Purchase Order(s) dispatched today
+                    {todayPlacedOrders.length} Purchase Order(s) placed today · ₹ {formatINR(todayPlacedValue)}
                   </span>
                 </div>
               </div>
@@ -3350,7 +2992,7 @@ export default function OrdersDashboard() {
                   <Calendar className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
                   <div>
                     <span className="text-[10px] font-black uppercase tracking-widest text-emerald-700 dark:text-emerald-400 block">
-                      Today's Date: {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}
+                      Today's Date: {new Date().toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' })}
                     </span>
                     <h4 className="text-base sm:text-lg font-black font-mono text-slate-900 dark:text-on-surface">
                       Today's Placed Orders: <span className="text-emerald-600 dark:text-emerald-400">{todayPlacedQtls.toFixed(2)} QTLS</span>
@@ -3359,7 +3001,7 @@ export default function OrdersDashboard() {
                 </div>
                 <div className="text-right">
                   <span className="text-xs font-bold text-slate-600 dark:text-secondary font-mono">
-                    {todayPlacedOrders.length} Purchase Order(s) dispatched today
+                    {todayPlacedOrders.length} Purchase Order(s) placed today · ₹ {formatINR(todayPlacedValue)}
                   </span>
                 </div>
               </div>
@@ -3873,13 +3515,21 @@ export default function OrdersDashboard() {
                                     Merchant History
                                   </button>
 
+                                  {isManualOrder(order) && (
+                                    <button type="button" onClick={() => handleManualBuyerNumber(order)}
+                                      className="rounded-xl border border-outline-variant px-3 py-2 text-xs font-semibold text-on-surface">
+                                      {getManualWhatsAppRecipient(order) ? 'Edit WhatsApp number' : 'Add WhatsApp number'}
+                                    </button>
+                                  )}
+                                  {(!isManualOrder(order) || getManualWhatsAppRecipient(order)) ? (
                                   <button
                                     type="button"
                                     onClick={() => {
                                       const buyerProf = resolveBuyerProfile(order.buyer);
                                       const phone = buyerProf?.phone || localStorage.getItem('userPhone') || '9945351166';
                                       const cleanPhone = phone.replace(/[^0-9]/g, '');
-                                      const finalPhone = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+                                      const finalPhone = isManualOrder(order) ? getManualWhatsAppRecipient(order) : (cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone);
+                                      if (!finalPhone || (isManualOrder(order) && !window.confirm(`Open WhatsApp for ${order.buyer} at +${finalPhone}?`))) return;
                                       const brand = ((order as any).product || 'keshar kali').replace(/\(\d+.*$/, '').trim();
                                       const qty = order.qty || 40;
                                       const rate = order.rate || 10000;
@@ -3893,6 +3543,7 @@ export default function OrdersDashboard() {
                                     <MessageSquare className="w-3.5 h-3.5" />
                                     WhatsApp Buyer
                                   </button>
+                                  ) : <span className="text-xs text-secondary">{missingManualWhatsAppRecipient}</span>}
 
                                   <button
                                     type="button"
@@ -4306,49 +3957,9 @@ export default function OrdersDashboard() {
               </div>
             </div>
             <div className="h-48 w-full min-w-0">
-              <ResponsiveContainer width="100%" height="100%" minWidth={100} minHeight={100} initialDimension={{ width: 300, height: 180 }}>
-                <AreaChart data={chartData}>
-                  <defs>
-                    <linearGradient id="colorVal" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="var(--color-primary)" stopOpacity={0.2} />
-                      <stop offset="95%" stopColor="var(--color-primary)" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--color-outline-variant)" opacity={0.15} />
-                  <XAxis dataKey="name" stroke="var(--color-on-surface)" fontSize={10} tickLine={false} opacity={0.6} />
-                  <Tooltip
-                    contentStyle={{
-                      borderRadius: '16px',
-                      backgroundColor: 'var(--color-surface)',
-                      border: '1px solid var(--color-outline-variant)',
-                      boxShadow: '0 20px 40px rgba(0,0,0,0.12)',
-                      padding: '12px'
-                    }}
-                    formatter={(val: any, _name: any, item: any) => {
-                      const qtl = Number(val || 0).toLocaleString('en-IN', { minimumFractionDigits: 1, maximumFractionDigits: 2 });
-                      const count = item?.payload?.ordersCount || 0;
-                      return [
-                        `${qtl} QTL${count > 0 ? ` (${count} order${count > 1 ? 's' : ''})` : ''}`,
-                        'Quantity Placed'
-                      ];
-                    }}
-                    labelFormatter={(_label, payload) => {
-                      if (payload && payload[0] && payload[0].payload?.fullDate) {
-                        return `${payload[0].payload.name} • ${payload[0].payload.fullDate}`;
-                      }
-                      return _label;
-                    }}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="value"
-                    stroke="var(--color-primary)"
-                    strokeWidth={3}
-                    fillOpacity={1}
-                    fill="url(#colorVal)"
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
+              <Suspense fallback={<div className="h-full w-full rounded-2xl bg-surface-container-low/50 animate-pulse" />}>
+                <OrdersVolumeChart data={chartData} />
+              </Suspense>
             </div>
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mt-6 pt-6 border-t border-outline-variant/15">
               <div className="flex items-center gap-6">
@@ -4450,319 +4061,20 @@ export default function OrdersDashboard() {
         )}
       </AnimatePresence>
 
-      {/* Create Order Modal */}
-      <AnimatePresence>
-        {isCreateModalOpen && (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => setIsCreateModalOpen(false)}
-              className="absolute inset-0 bg-black/60 backdrop-blur-sm"
-            />
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95, y: 20 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95, y: 20 }}
-              className="relative w-full max-w-3xl bg-white dark:bg-neutral-900 p-8 rounded-3xl shadow-2xl premium-border border border-neutral-200 dark:border-neutral-800 text-on-surface"
-            >
-              {/* Modal Header */}
-              <div className="flex justify-between items-start mb-8 pb-4 border-b border-neutral-100 dark:border-neutral-800">
-                <div>
-                  <h3 className="text-2xl font-black tracking-tight text-neutral-900 dark:text-white">Manual Procurement Entry</h3>
-                  <p className="text-xs text-neutral-500 font-bold uppercase tracking-widest mt-1">Authorized Internal Order Booking System</p>
-                </div>
-                <button
-                  onClick={() => setIsCreateModalOpen(false)}
-                  className="p-2 hover:bg-neutral-100 dark:hover:bg-neutral-800 rounded-xl transition-all"
-                >
-                  <X className="w-5 h-5 text-neutral-500 hover:text-neutral-900 dark:hover:text-neutral-100" />
-                </button>
-              </div>
-
-              {/* Form Content in Two Columns */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-
-                {/* Left Column: Commercial & Priority */}
-                <div className="space-y-6">
-                  <div>
-                    <h4 className="text-xs font-black uppercase tracking-wider text-primary mb-4 pb-1 border-b border-neutral-100 dark:border-neutral-800">01. Stakeholders & Urgency</h4>
-                  </div>
-
-                  <div className="space-y-2">
-                    <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500 ml-1">Buyer Entity</label>
-                    <SearchableSelect
-                      options={availableBuyers.map(b => b.name)}
-                      value={newOrder.buyer}
-                      onChange={(val) => {
-                        const prof = resolveBuyerProfile(val);
-                        setNewOrder(prev => ({
-                          ...prev,
-                          buyer: val,
-                          phone: prof?.phone || prev.phone || ''
-                        }));
-                      }}
-                      placeholder="Select Buyer or enter merchant name..."
-                      allowCustom={true}
-                    />
-
-
-                    {/* Small WhatsApp Phone Preview after selecting buyer */}
-                    {newOrder.buyer && (
-                      <div className="flex items-center justify-between px-3 py-1.5 bg-emerald-500/[0.06] dark:bg-emerald-500/[0.04] border border-emerald-500/20 rounded-xl text-xs">
-                        <div className="flex items-center gap-1.5">
-                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
-                          <span className="text-[10px] font-black uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
-                            WhatsApp:
-                          </span>
-                          <input
-                            type="tel"
-                            value={newOrder.phone}
-                            onChange={(e) => setNewOrder({ ...newOrder, phone: e.target.value })}
-                            placeholder="10-digit mobile"
-                            className="bg-transparent font-mono font-bold text-emerald-700 dark:text-emerald-400 text-xs outline-none border-b border-dashed border-emerald-400/40 hover:border-emerald-500 focus:border-emerald-600 w-28 py-0 px-0.5"
-                            title="Click to edit WhatsApp phone"
-                          />
-                        </div>
-                        <span className="text-[9px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full">
-                          Meta Order Notification
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="space-y-2">
-                    <div className="flex justify-between items-center">
-                      <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500 ml-1">Assigned Supplier</label>
-                      {newOrder.supplier && (
-                        <span className="text-[9px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-full">
-                          Supplier Selected
-                        </span>
-                      )}
-                    </div>
-                    <SearchableSelect
-                      options={availableSuppliers.map(s => s.name)}
-                      value={newOrder.supplier}
-                      onChange={handleSupplierChange}
-                      placeholder="Select Mill/Supplier (or type custom)..."
-                      allowCustom={true}
-                    />
-                  </div>
-                </div>
-
-                {/* Right Column: Specifications & Live Financial Calculation */}
-                <div className="space-y-6">
-                  <div>
-                    <h4 className="text-xs font-black uppercase tracking-wider text-primary mb-4 pb-1 border-b border-neutral-100 dark:border-neutral-800">02. Material Specs & Financials</h4>
-                  </div>
-
-                  <div className="space-y-2">
-                    <div className="flex justify-between items-center">
-                      <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500 ml-1">Brand Name / Product</label>
-                      {newOrder.supplier ? (
-                        <span className="text-[9px] font-bold text-primary bg-primary/10 px-2 py-0.5 rounded-full font-mono">
-                          {availableBrands.length} Brand{availableBrands.length !== 1 ? 's' : ''} Available
-                        </span>
-                      ) : (
-                        <span className="text-[9px] font-bold text-neutral-500 bg-neutral-100 dark:bg-neutral-800 px-2 py-0.5 rounded-full">
-                          All Varieties
-                        </span>
-                      )}
-                    </div>
-                    <SearchableSelect
-                      options={
-                        newOrder.supplier
-                          ? availableBrands
-                          : Array.from(new Set(inventoryProducts.map(p => (p.name || p.brand)?.trim()).filter(Boolean))).sort()
-                      }
-                      value={newOrder.product}
-                      onChange={(val) => {
-                        if (!newOrder.supplier) {
-                          const match = inventoryProducts.find(p => (p.name || p.brand)?.trim().toLowerCase() === val.trim().toLowerCase());
-                          if (match?.supplier) {
-                            setNewOrder(prev => ({ ...prev, product: val, supplier: match.supplier }));
-                            return;
-                          }
-                        }
-                        setNewOrder(prev => ({ ...prev, product: val }));
-                      }}
-                      placeholder={newOrder.supplier ? (availableBrands.length > 0 ? `Select Brand for ${newOrder.supplier}...` : `Type custom brand for ${newOrder.supplier}...`) : "Select or type rice variety..."}
-                      allowCustom={true}
-                    />
-                    {newOrder.supplier && (
-                      <p className="text-[9px] font-medium text-neutral-500 ml-1">
-                        {availableBrands.length > 0 ? (
-                          <>Showing brands exclusively for <strong className="text-neutral-700 dark:text-neutral-300">{newOrder.supplier}</strong></>
-                        ) : (
-                          <>No inventory brands registered under <strong className="text-neutral-700 dark:text-neutral-300">{newOrder.supplier}</strong> (type custom brand above)</>
-                        )}
-                      </p>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-4">
-                    <div className="space-y-2">
-                      <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500 ml-1">Volume (QTLS)</label>
-                      <input
-                        type="number"
-                        placeholder="500.00"
-                        value={newOrder.qty}
-                        onChange={(e) => setNewOrder({ ...newOrder, qty: e.target.value })}
-                        className="w-full bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 rounded-2xl px-5 py-3 text-sm font-bold outline-none focus:ring-2 focus:ring-primary/20 transition-all placeholder:text-neutral-400 text-neutral-900 dark:text-white"
-                      />
-                    </div>
-                    <div className="space-y-2">
-                      <label className="text-[10px] font-black uppercase tracking-widest text-neutral-500 ml-1">Rate (₹/QTLS)</label>
-                      <input
-                        type="number"
-                        placeholder="4250"
-                        value={newOrder.rate}
-                        onChange={(e) => setNewOrder({ ...newOrder, rate: e.target.value })}
-                        className="w-full bg-neutral-50 dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 rounded-2xl px-5 py-3 text-sm font-bold outline-none focus:ring-2 focus:ring-primary/20 transition-all placeholder:text-neutral-400 text-neutral-900 dark:text-white"
-                      />
-                    </div>
-                  </div>
-
-
-                </div>
-
-                {/* Section 03: PO Logistics Details (No of days for loading & Unloading Point) */}
-                <div className="col-span-1 md:col-span-2 pt-4 border-t border-neutral-200 dark:border-neutral-800">
-                  <div className="flex items-center justify-between mb-4 pb-1 border-b border-neutral-100 dark:border-neutral-800">
-                    <h4 className="text-xs font-black uppercase tracking-wider text-primary flex items-center gap-1.5">
-                      <Truck className="w-3.5 h-3.5" />
-                      03. Purchase Order Logistics (PO Details)
-                    </h4>
-                    <span className="text-[10px] text-neutral-500 dark:text-neutral-400 font-semibold">
-                      Directly populates the PO &quot;Details&quot; column
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6 bg-red-500/[0.03] dark:bg-red-500/[0.02] border border-red-500/20 p-5 rounded-2xl">
-                    {/* No of days for loading */}
-                    <div className="space-y-2">
-                      <div className="flex justify-between items-center">
-                        <label className="text-[10px] font-black uppercase tracking-widest text-neutral-700 dark:text-neutral-300 ml-1">
-                          No of days for loading
-                        </label>
-                        <span className="text-[9px] font-bold text-red-700 dark:text-red-400 bg-red-500/10 px-2 py-0.5 rounded-full font-mono">
-                          {newOrder.loadingDays} Day{newOrder.loadingDays !== 1 ? 's' : ''}
-                        </span>
-                      </div>
-                      <div className="space-y-2">
-                        <input
-                          type="number"
-                          min="0"
-                          max="30"
-                          placeholder="0"
-                          value={newOrder.loadingDays}
-                          onChange={(e) => setNewOrder({ ...newOrder, loadingDays: parseInt(e.target.value) || 0 })}
-                          className="w-full bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2.5 text-sm font-bold outline-none focus:ring-2 focus:ring-primary/20 transition-all text-neutral-900 dark:text-white font-mono"
-                        />
-                        <div className="flex items-center gap-1 flex-wrap">
-                          {[0, 1, 2, 3, 5, 7].map((d) => (
-                            <button
-                              key={d}
-                              type="button"
-                              onClick={() => setNewOrder({ ...newOrder, loadingDays: d })}
-                              className={cn(
-                                "px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all border cursor-pointer",
-                                newOrder.loadingDays === d
-                                  ? "bg-primary text-on-primary border-primary shadow-xs"
-                                  : "bg-white dark:bg-neutral-900 text-neutral-600 dark:text-neutral-400 border-neutral-200 dark:border-neutral-800 hover:border-primary/40"
-                              )}
-                            >
-                              {d}d
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Unloading Point */}
-                    <div className="space-y-2">
-                      <div className="flex justify-between items-center">
-                        <label className="text-[10px] font-black uppercase tracking-widest text-neutral-700 dark:text-neutral-300 ml-1">
-                          Unloading Point
-                        </label>
-                        <span className="text-[9px] font-medium text-neutral-500">
-                          Destination
-                        </span>
-                      </div>
-                      <div className="space-y-2">
-                        <input
-                          type="text"
-                          placeholder="shop, godown, warehouse..."
-                          value={newOrder.unloadingPoint}
-                          onChange={(e) => setNewOrder({ ...newOrder, unloadingPoint: e.target.value })}
-                          className="w-full bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2.5 text-sm font-medium outline-none focus:ring-2 focus:ring-primary/20 transition-all placeholder:text-neutral-400 text-neutral-900 dark:text-white"
-                        />
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {['shop', 'godown', 'warehouse', 'APMC Yard'].map((pt) => (
-                            <button
-                              key={pt}
-                              type="button"
-                              onClick={() => setNewOrder({ ...newOrder, unloadingPoint: pt })}
-                              className={cn(
-                                "px-2 py-1 rounded-md text-[9px] font-bold uppercase tracking-wider transition-all border cursor-pointer",
-                                (newOrder.unloadingPoint || '').toLowerCase() === pt.toLowerCase()
-                                  ? "bg-primary text-on-primary border-primary shadow-xs"
-                                  : "bg-white dark:bg-neutral-900 text-neutral-600 dark:text-neutral-400 border-neutral-200 dark:border-neutral-800 hover:border-primary/40"
-                              )}
-                            >
-                              {pt}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Remarks / Excess Details */}
-                    <div className="col-span-1 md:col-span-2 space-y-1.5 pt-3 border-t border-red-500/15">
-                      <div className="flex justify-between items-center">
-                        <label className="text-[10px] font-black uppercase tracking-widest text-neutral-700 dark:text-neutral-300 ml-1">
-                          Remarks
-                        </label>
-                        <span className="text-[9px] text-neutral-400 font-medium">
-                          Optional • Notes for PO
-                        </span>
-                      </div>
-                      <input
-                        type="text"
-                        placeholder="e.g. 50kg bags, extra stitches, direct mill loading, specific gate..."
-                        value={newOrder.remarks || ''}
-                        onChange={(e) => setNewOrder({ ...newOrder, remarks: e.target.value })}
-                        className="w-full bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 rounded-xl px-4 py-2 text-xs font-medium outline-none focus:ring-2 focus:ring-primary/20 transition-all placeholder:text-neutral-400 text-neutral-900 dark:text-white"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-              </div>
-
-              {/* Action Buttons */}
-              <div className="mt-8 pt-6 border-t border-neutral-100 dark:border-neutral-800 flex flex-col sm:flex-row sm:items-center sm:justify-end gap-4">
-                <button
-                  type="button"
-                  onClick={() => setIsCreateModalOpen(false)}
-                  className="px-6 py-3.5 rounded-2xl font-black text-xs uppercase tracking-widest text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-all cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  onClick={handleCreateOrder}
-                  disabled={!newOrder.buyer || !newOrder.qty || !newOrder.rate || !newOrder.product}
-                  className="bg-primary hover:bg-primary/95 text-on-primary px-8 py-4 rounded-2xl font-black text-sm uppercase tracking-wider shadow-xl shadow-primary/25 hover:scale-[1.02] active:scale-[0.98] transition-all disabled:opacity-50 disabled:grayscale disabled:scale-100 flex items-center gap-2 cursor-pointer"
-                >
-                  <CheckCircle2 className="w-4 h-4" />
-                  <span>Confirm &amp; Book Manual Order</span>
-                </button>
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      {isCreateModalOpen && (
+        <ManualOrderForm
+          newOrder={newOrder}
+          setNewOrder={setNewOrder}
+          availableBuyers={availableBuyers}
+          buyerPhone={(name) => availableBuyers.find(buyer => buyerRecipientKey(buyer.name) === buyerRecipientKey(name))?.phone || ''}
+          availableSuppliers={availableSuppliers}
+          availableBrands={availableBrands}
+          inventoryProducts={inventoryProducts}
+          handleSupplierChange={handleSupplierChange}
+          onClose={() => setIsCreateModalOpen(false)}
+          onConfirm={handleCreateOrder}
+        />
+      )}
 
       <AnimatePresence>
         {selectedMerchant && (
@@ -4830,13 +4142,13 @@ export default function OrdersDashboard() {
                     <div className="bg-surface-container-low border border-outline-variant/20 p-4 rounded-2xl text-center">
                       <p className="text-[9px] font-black uppercase tracking-widest text-secondary">Settled Payments</p>
                       <h4 className="text-xl font-black text-emerald-600 mt-1">
-                        ₹ {formatINR(merchantHistory?.payments.filter(p => p.status === 'Cleared').reduce((sum, p) => sum + p.amount, 0) || 0)}
+                        {merchantHistory?.paymentError ? "Unavailable" : "₹ "+formatINR(merchantHistory?.payments.reduce((sum, p) => sum + (p.paid || 0), 0) || 0)}
                       </h4>
                     </div>
                     <div className="bg-surface-container-low border border-outline-variant/20 p-4 rounded-2xl text-center">
                       <p className="text-[9px] font-black uppercase tracking-widest text-secondary">Outstanding Payments</p>
                       <h4 className="text-xl font-black text-orange-600 mt-1">
-                        ₹ {formatINR(merchantHistory?.payments.filter(p => p.status !== 'Cleared').reduce((sum, p) => sum + p.amount, 0) || 0)}
+                        {merchantHistory?.paymentError ? "Unavailable" : "₹ "+formatINR(merchantHistory?.payments.filter(p => p.status !== 'Cleared').reduce((sum, p) => sum + p.amount, 0) || 0)}
                       </h4>
                     </div>
                   </div>
@@ -4970,12 +4282,13 @@ export default function OrdersDashboard() {
                           <div className="flex items-center gap-2">
                             <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
                             <p className="text-xs font-bold text-red-800 dark:text-red-300">
-                              Outstanding payments pending collection for physically arrived cargo & completed trade orders
+                              Outstanding payments pending collection for delivered invoices
                             </p>
                           </div>
                         </div>
 
                         {(() => {
+                          if(merchantHistory?.paymentError) return <p role="alert">Payment history unavailable. Reopen to retry.</p>;
                           const list = merchantHistory?.payments || [];
                           const filtered = list.filter(p => p.status !== 'Cleared');
 
@@ -5332,7 +4645,7 @@ export default function OrdersDashboard() {
                       Everyday Placed Orders History (Daily Ledger)
                     </h3>
                     <p className="text-[11px] text-secondary font-bold font-mono">
-                      {new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })} • Chronological Daily Dispatch & Placed Indents
+                      {new Date().toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' })} • Chronological Daily Dispatch & Placed Indents
                     </p>
                   </div>
                 </div>

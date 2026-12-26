@@ -1,0 +1,49 @@
+name: Release checks
+
+on:
+  push:
+    branches: [release/tejas-production-readiness]
+  pull_request:
+    branches: [main, release/tejas-production-readiness]
+
+permissions:
+  contents: read
+
+jobs:
+  release-checks:
+    # Keep the runner on a release supported by the pinned Playwright version.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      FORCE_PREVIEW_ISOLATION: 'true'
+      NOTIFICATION_DRY_RUN: 'true'
+      PREVIEW_FIREBASE_PROJECT_ID: demo-tejas-ci
+      PREVIEW_FIREBASE_APP_ID: '1:123:web:ci'
+      PREVIEW_FIREBASE_API_KEY: demo-ci-key
+      PREVIEW_FIREBASE_AUTH_DOMAIN: demo-tejas-ci.firebaseapp.com
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: npm ci
+      - run: python3 -B -m unittest discover -s tests -p "phase7*_test.py"
+      - run: npm run lint
+      - run: npm run build
+      - run: npm exec -- tsx --test --test-concurrency=1 tests/{manualOrderNotification,phase5,phase4High,settlement,analyticsRevamp,performanceLoadingAndCacheIsolation}.test.ts
+      - run: bash scripts/test-firebase-local.sh
+      - name: Offline Orders browser checks
+        run: |
+          PORT=4175 bash scripts/dev-isolated.sh > "${RUNNER_TEMP}/tejas-preview.log" 2>&1 &
+          for attempt in {1..40}; do
+            if curl --silent --fail http://127.0.0.1:4175/admin > /dev/null; then break; fi
+            sleep 1
+          done
+          curl --silent --fail http://127.0.0.1:4175/admin > /dev/null
+          npm exec --yes --package=playwright@1.58.2 -- playwright install --with-deps chromium
+          npm exec --yes --package=playwright@1.58.2 -c 'NODE_PATH="$(dirname "$(dirname "$(command -v playwright)")")" node tests/manualOrderRelease.browser.cjs'

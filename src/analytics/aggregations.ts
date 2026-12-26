@@ -12,6 +12,7 @@ import type {
   VarietyMetric,
 } from './types';
 import { computeWeightedRate, resolveDatePresetBounds } from './normalizers';
+import { formatDateKeyIST } from '../utils/orderChronology';
 
 export function createDefaultFilterState(): AnalyticsFilterState {
   return {
@@ -106,7 +107,7 @@ function buildMonthlyPerformance(
   arrivals: NormalizedArrivalRecord[],
   referenceNow: Date
 ): MonthlyTradePoint[] {
-  const currentMonthKey = `${referenceNow.getFullYear()}-${String(referenceNow.getMonth() + 1).padStart(2, '0')}`;
+  const currentMonthKey = formatDateKeyIST(referenceNow).slice(0, 7);
   const map = new Map<
     string,
     {
@@ -141,9 +142,10 @@ function buildMonthlyPerformance(
     if (r.hasValidQty && r.hasValidRate) {
       entry.rateRecords.push({ qty: r.qty, rate: r.rate });
     }
+    entry.clearedAmount += r.partialPaid ?? 0;
     if (r.paymentStatus === 'Cleared') entry.clearedAmount += r.netAmount;
-    else if (r.paymentStatus === 'Overdue') entry.overdueAmount += r.netAmount;
-    else entry.pendingAmount += r.netAmount;
+    else if (r.paymentStatus === 'Overdue') entry.overdueAmount += r.netAmount - (r.partialPaid ?? 0);
+    else entry.pendingAmount += r.netAmount - (r.partialPaid ?? 0);
 
     map.set(r.monthKey, entry);
   }
@@ -257,6 +259,7 @@ function buildBuyerProfiles(arrivals: NormalizedArrivalRecord[]): BuyerProfileSu
     for (const t of txns) {
       totalQty += t.qty;
       totalTradeValue += t.grossAmount;
+      clearedAmount += t.partialPaid ?? 0;
       if (t.paymentStatus === 'Cleared') {
         clearedAmount += t.netAmount;
         if (t.daysPendingOrSettled !== null) {
@@ -264,9 +267,9 @@ function buildBuyerProfiles(arrivals: NormalizedArrivalRecord[]): BuyerProfileSu
           clearedDaysCount += 1;
         }
       } else if (t.paymentStatus === 'Overdue') {
-        overdueAmount += t.netAmount;
+        overdueAmount += t.netAmount - (t.partialPaid ?? 0);
       } else {
-        pendingAmount += t.netAmount;
+        pendingAmount += t.netAmount - (t.partialPaid ?? 0);
       }
 
       if (t.hasValidDate && t.timestamp >= lastTs) {
@@ -448,7 +451,7 @@ function buildPaymentAgeingBuckets(arrivals: NormalizedArrivalRecord[]): AgeingB
     if (days === null) continue;
     const idx = days <= 14 ? 0 : days <= 28 ? 1 : days <= 45 ? 2 : 3;
     buckets[idx].count += 1;
-    buckets[idx].amount += r.netAmount;
+    buckets[idx].amount += r.netAmount - (r.partialPaid ?? 0);
     buckets[idx].qty += r.qty;
   }
 
@@ -603,6 +606,7 @@ export function buildAnalyticsSnapshot(params: {
     suppliersSet.add(r.supplierName);
     varietiesSet.add(r.variety);
 
+    clearedPayments += r.partialPaid ?? 0;
     if (r.paymentStatus === 'Cleared') {
       clearedPayments += r.netAmount;
       clearedCount += 1;
@@ -611,10 +615,10 @@ export function buildAnalyticsSnapshot(params: {
         clearedDaysCount += 1;
       }
     } else if (r.paymentStatus === 'Overdue') {
-      overdueOnlyPayments += r.netAmount;
+      overdueOnlyPayments += r.netAmount - (r.partialPaid ?? 0);
       overdueCount += 1;
     } else {
-      pendingOnlyPayments += r.netAmount;
+      pendingOnlyPayments += r.netAmount - (r.partialPaid ?? 0);
       pendingCount += 1;
     }
 
