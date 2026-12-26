@@ -1,15 +1,47 @@
 import gzip
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from phase7_backup import ROOT, snapshot, save
+from phase7_backup import ROOT, snapshot, save, checkpointed
 
 
 class BackupTest(unittest.TestCase):
+    def test_interrupted_snapshot(self):
+        child = ROOT + '/orders/one'
+        requests = []
+
+        def read(path, params, post):
+            requests.append(path)
+            if path == ROOT + ':batchGet':
+                return [{'readTime': 'original'}]
+            self.assertEqual(params['readTime'], 'original')
+            if path == ROOT + ':listCollectionIds':
+                return {'collectionIds': ['orders']}
+            if not post:
+                return {'documents': [{'name': child, 'updateTime': 't'}]}
+            if requests.count(path) == 1:
+                raise KeyboardInterrupt()
+            return {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'progress.sqlite'
+            db = sqlite3.connect(path)
+            with self.assertRaises(KeyboardInterrupt):
+                snapshot(checkpointed(read, db))
+            db.close()
+            db = sqlite3.connect(path)
+            result = snapshot(checkpointed(read, db))
+            db.close()
+            self.assertEqual(result['documents'][0]['name'], child)
+            self.assertEqual(requests.count(ROOT + '/orders'), 1)
+            self.assertEqual(requests.count(ROOT + ':batchGet'), 1)
+            self.assertEqual(requests.count(child + ':listCollectionIds'), 2)
+
     def test_snapshot(self):
         parent = ROOT + '/arrival_sheets/private-name'
         child = parent + '/arrival_entries/private-id'

@@ -7,10 +7,12 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sqlite3
 import sys
 import tempfile
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
+from http.client import IncompleteRead
 from urllib.parse import quote, urlencode
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
@@ -51,9 +53,47 @@ def reader():
             url += '?' + urlencode(params)
         req = Request(url, json.dumps(params).encode() if post else None,
                       {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
-        with client.open(req, timeout=45) as response:
-            return json.load(response)
+        for attempt in range(3):
+            try:
+                with client.open(req, timeout=25) as response:
+                    return json.load(response)
+            except HTTPError as exc:
+                if exc.code not in (500, 502, 503, 504) or attempt == 2:
+                    raise
+            except (TimeoutError, ConnectionError, URLError, IncompleteRead):
+                if attempt == 2:
+                    raise
+            print('Temporary connection problem. Retrying...', flush=True)
+            time.sleep(2 ** attempt)
     return read
+
+
+def checkpointed(read, db):
+    # Cache only responses, never request headers. The timestamp is part of
+    # every page key. Never silently mix different Firestore snapshots.
+    db.execute("CREATE TABLE IF NOT EXISTS pages (key TEXT PRIMARY KEY, body TEXT)")
+    count = 0
+    last = 0
+
+    def fetch(path, params, post):
+        nonlocal count, last
+        key = json.dumps([path, params, post], sort_keys=True)
+        hit = db.execute("SELECT body FROM pages WHERE key=?", (key,)).fetchone()
+        if hit:
+            page = json.loads(hit[0])
+        else:
+            now = time.monotonic()
+            if now - last >= 5 or not count:
+                print(f'Checking Firestore, {count} documents saved so far...', flush=True)
+                last = now
+            page = read(path, params, post)
+            with db:
+                db.execute("INSERT INTO pages VALUES (?, ?)", (key, json.dumps(page)))
+        if not post:
+            count += sum('updateTime' in x or 'createTime' in x for x in page.get('documents', []))
+            print(f'Page saved. {count} documents so far.', flush=True)
+        return page
+    return fetch
 
 
 def snapshot(read):
@@ -155,12 +195,31 @@ if __name__ == '__main__':
     print('Stops above 5000 documents or 12000 API calls. These are not billing limits.')
     if input('Type BACKUP to start or press Enter to cancel: ') != 'BACKUP':
         sys.exit(0)
-    folder = Path(tempfile.mkdtemp(prefix='tejas-backup-', dir=Path.home()))
+    if len(sys.argv) == 3 and sys.argv[1] == '--resume':
+        folder = Path(sys.argv[2]).resolve()
+        if (folder.parent != Path.home() or not re.fullmatch(r'tejas-backup-[a-z0-9_]+', folder.name)
+                or not (folder / 'PRIVATE-progress.sqlite').is_file()
+                or (folder / 'PRIVATE-progress.sqlite').is_symlink()
+                or folder.stat().st_mode & 0o077 or time.time() - folder.stat().st_mtime > 3600):
+            sys.exit('Invalid or expired checkpoint. Start a new backup.')
+    elif len(sys.argv) == 1:
+        folder = Path(tempfile.mkdtemp(prefix='tejas-backup-', dir=Path.home()))
+    else:
+        sys.exit('Usage: python3 phase7_backup.py [--resume FOLDER]')
     print('Private folder', folder)
     try:
-        save(snapshot(reader()), folder)
-    except HTTPError as exc:
-        sys.exit(f'Incomplete. Google returned HTTP {exc.code}. Do not share partial files.')
+        print('Authorizing read-only requests...', flush=True)
+        db = sqlite3.connect(folder / 'PRIVATE-progress.sqlite')
+        try:
+            data = snapshot(checkpointed(reader(), db))
+        finally:
+            db.close()
+        save(data, folder)
+    except (KeyboardInterrupt, TimeoutError, ConnectionError, URLError, IncompleteRead) as exc:
+        if isinstance(exc, HTTPError):
+            sys.exit(f'Incomplete. Google returned HTTP {exc.code}. Do not share partial files.')
+        print('Incomplete. Keep all files private. Within one hour of starting, retry with:')
+        sys.exit(f'python3 {Path(__file__).name} --resume ~/{folder.name}')
     except Exception as exc:
         sys.exit('Incomplete. ' + type(exc).__name__ + '. Do not share partial files.')
     print('COMPLETE. Download the private files for safekeeping. Only SHARE-audit.json is for review.')
