@@ -5,6 +5,7 @@ from decimal import Decimal
 from hashlib import sha256
 import json
 import os
+from datetime import datetime
 from pathlib import Path
 import re
 import sys
@@ -14,7 +15,7 @@ from urllib.request import build_opener, Request
 
 from phase7_backup import ROOT, NoRedirect, access_token
 from phase7_review import require, number
-from ledger_preflight import field, load_backup, norm, verify
+from ledger_preflight import candidates, flagged, records, field, load_backup, norm, verify
 
 COLLECTIONS = ('placed_orders', 'ledgers', 'arrival_entries')
 PREFIX = ROOT + '/ledgers/'
@@ -90,6 +91,57 @@ def versions(data):
             if d['name'].split('/')[-2] in COLLECTIONS}
 
 
+def reconcile(old, reviewed, latest):
+    approved = prepare(old, reviewed)
+    require(datetime.fromisoformat(latest['readTime']) > datetime.fromisoformat(reviewed['readTime']),
+            'Need a newer completed backup')
+    before, after = records(reviewed), records(latest)
+    previous, current = versions(reviewed), versions(latest)
+    require(len(previous) == 1514 and all(after.get(k) == before[k] for k in previous),
+            'Original PO, ledger or arrival changed')
+    delta = current.keys() - previous.keys()
+    orders = [k for k in delta if k.startswith(ROOT + '/placed_orders/')]
+    entries = [k for k in delta if k.startswith(PREFIX)]
+    require(len(delta) == 3 and len(orders) == 1 and len(entries) == 2,
+            'Expected exactly one new PO and two ledger entries')
+    po = after[orders[0]]['fields']
+    ref = orders[0].split('/')[-1]
+    lines = po['originalOrders']['arrayValue']['values']
+    require(len(lines) == 1 and not flagged(po) and
+            all(norm(field(po, k)) in ('', norm(ref)) for k in ('id', 'purchaseOrderNo')),
+            'New PO identity or status requires review')
+    line = lines[0]['mapValue']['fields']
+    source = field(line, 'id')
+    supplier = field(line, 'supplier') or field(po, 'supplier')
+    parties = {'buyer': field(line, 'buyer'), 'supplier': supplier}
+    require(source and all(parties.values()) and not flagged(line)
+            and field(line, 'status').lower() == 'approved'
+            and norm(field(line, 'subOrderId')) in ('', norm(source))
+            and field(po, 'supplier').casefold() in ('', supplier.casefold()),
+            'New PO line requires review')
+
+    def value(obj, key):
+        return number(str(next(iter(obj[key].values()))))
+
+    qty = value(line, 'qty')
+    amount = qty * value(line, 'rate')
+    for key in entries:
+        entry = after[key]['fields']
+        side = field(entry, 'partyType').lower()
+        refs = {norm(field(entry, k)) for k in ('purchaseOrderNo', 'poNumber', 'mainPoNo')} - {''}
+        require(side in parties and not flagged(entry) and field(entry, 'status').lower() == 'placed'
+                and field(entry, 'id') in ('', key.split('/')[-1])
+                and refs == {norm(ref)} and norm(field(entry, 'subOrderId')) == norm(source)
+                and field(entry, 'partyName').casefold() == parties[side].casefold()
+                and value(entry, 'qty') == qty and value(entry, 'amount') == amount,
+                'New ledger linkage, party, status or value mismatch')
+        del parties[side]
+    rows, flags, count = candidates(latest)
+    require(count == 226 and not any(flags.values()) and build_rows(latest, rows) == approved,
+            'Missing ledger plan changed')
+    return approved
+
+
 def read_versions(call, tx):
     result = {}
     for group in COLLECTIONS:
@@ -152,10 +204,14 @@ def main():
     old = load_backup(original, sys.argv[2])
     folder = max((d for d in dirs if (d/'PRIVATE-review.html').is_file()),
                  key=lambda d: (d/'PRIVATE-review.html').stat().st_mtime)
+    reviewed = load_backup(folder)
+    folder = max((d for d in dirs if (d/'SHARE-audit.json').is_file()),
+                 key=lambda d: (d/'SHARE-audit.json').stat().st_mtime)
     fresh = load_backup(folder)
-    additions = prepare(old, fresh)
+    additions = reconcile(old, reviewed, fresh)
+    print('Backup checked. New PO and both ledger entries match. Same 125 missing entries.')
     baseline = versions(fresh)
-    require(len(baseline) == 1514 and len(additions) == 125, 'Unexpected baseline')
+    require(len(baseline) == 1517 and len(additions) == 125, 'Unexpected baseline')
     with tempfile.NamedTemporaryFile(mode='w', dir=folder, prefix='PRIVATE-ledger-plan-',
                                      suffix='.json', delete=False) as f:
         json.dump({'snapshot':fresh['readTime'], 'creates': additions}, f)
@@ -165,7 +221,7 @@ def main():
     if state == 'submitted':
         state = transact(call, baseline, additions, False)
     require(state == 'verified', 'Batch absent')
-    print('VERIFIED 125 ledger entries. 225 POs and 1289 original ledgers unchanged. Total ledgers 1414.')
+    print('VERIFIED 125 ledger entries. 226 POs and 1291 original ledgers unchanged. Total ledgers 1416.')
 
 
 if __name__ == '__main__':
@@ -174,4 +230,11 @@ if __name__ == '__main__':
         main()
     except (Exception, KeyboardInterrupt) as exc:
         reason = 'HTTP ' + str(exc.code) if isinstance(exc, HTTPError) else type(exc).__name__
+        if isinstance(exc, ValueError) and str(exc) in {
+            'Need a newer completed backup', 'Original PO, ledger or arrival changed',
+            'Expected exactly one new PO and two ledger entries', 'New PO identity or status requires review',
+            'New PO line requires review', 'New ledger linkage, party, status or value mismatch',
+            'Missing ledger plan changed', 'Source changed or missing', 'Additional documents found',
+            'Existing batch differs', 'Batch absent', 'Backup checksum mismatch'}:
+            reason = str(exc)
         sys.exit('HOLD. Verification incomplete (' + reason + '). Check with --verify before any retry.')

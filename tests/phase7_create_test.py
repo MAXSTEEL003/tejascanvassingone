@@ -15,7 +15,7 @@ import ledger_create as ledger
 HOST = os.getenv('FIRESTORE_EMULATOR_HOST', '')
 
 
-def fixture():
+def fixture(extra=False):
     docs = []
 
     def fields(**values):
@@ -41,12 +41,25 @@ def fixture():
             | {'originalOrders': {'arrayValue': {'values': lines}}})
     for key in ('A', 'B'):
         add('ledgers', key, fields(purchaseOrderNo='missing', partyType='Buyer', qty=2, amount=1000))
+    if extra:
+        for side, name in [('Buyer', 'Buyer A'), ('Supplier', 'Mill A')]:
+            add('ledgers', side+'New', fields(purchaseOrderNo='New', subOrderId='MO-New',
+                partyType=side, partyName=name, status='Placed', qty=2, amount=1000))
+        line = line | fields(id='MO-New')
+        add('placed_orders', 'New', fields(status='Awaiting Settlement', supplier='Mill A')
+            | {'originalOrders': {'arrayValue': {'values': [{'mapValue': {'fields': line}}]}}})
     return docs
 
 
 def plan(docs):
     old = dict(database=ledger.ROOT, documents=docs, readTime='2026-01-01T00:00:00Z')
     return ledger.prepare(old, dict(old, readTime='2026-01-02T00:00:00Z'))
+
+
+def revised(docs):
+    old = dict(database=ledger.ROOT, documents=docs[:-3], readTime='2026-01-01T00:00:00Z')
+    return ledger.reconcile(old, dict(old, readTime='2026-01-02T00:00:00Z'),
+                            dict(old, documents=docs, readTime='2026-01-03T00:00:00Z'))
 
 
 class Create(unittest.TestCase):
@@ -60,6 +73,17 @@ class Create(unittest.TestCase):
         self.assertEqual(ledger.ledger_id('buyer','TC-123','MO-456'), 'LEDG-B-D717E47EC958')
         self.assertEqual(ledger.ledger_id('supplier','TC-123','MO-456'), 'LEDG-S-D0660AF37AFD')
 
+    def test_revised(self):
+        docs = fixture(True)
+        for d in docs:
+            d['updateTime'] = '2025-01-01T00:00:00Z'
+        self.assertEqual(revised(docs), plan(docs[:-3]))
+        for key in ('partyType', 'partyName', 'qty', 'amount', 'purchaseOrderNo', 'subOrderId'):
+            bad = deepcopy(docs)
+            bad[-2]['fields'][key] = {'stringValue': '999'}
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                revised(bad)
+
     @unittest.skipUnless(re.fullmatch(r'127\.0\.0\.1:\d+', HOST), 'requires loopback emulator')
     def test_atomic(self):
         root = f'projects/demo-{uuid4().hex[:12]}/databases/(default)/documents'
@@ -72,7 +96,7 @@ class Create(unittest.TestCase):
             with opener.open(req, timeout=30) as response:
                 return json.loads(response.read().decode().replace(root, ledger.ROOT))
 
-        docs = fixture()
+        docs = fixture(True)
         for offset in range(0, len(docs), 300):
             chunk = docs[offset:offset+300]
             results = call('commit', {'writes': [{'update': d, 'currentDocument': {'exists': False}}
@@ -80,8 +104,8 @@ class Create(unittest.TestCase):
             for doc, result in zip(chunk, results, strict=True):
                 doc['updateTime'] = result['updateTime']
         base = ledger.versions({'documents': docs})
-        additions = plan(docs)
-        self.assertEqual(len(base), 1514)
+        additions = revised(docs)
+        self.assertEqual(len(base), 1517)
         stale = dict(base)
         stale[ledger.ROOT+'/placed_orders/PO-0'] = 'old'
         with self.assertRaisesRegex(ValueError, 'Source changed'):

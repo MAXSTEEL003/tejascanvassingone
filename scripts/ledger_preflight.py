@@ -61,6 +61,10 @@ def verify(old, fresh):
     require(datetime.fromisoformat(fresh['readTime'].replace('Z', '+00:00')) >
             datetime.fromisoformat(old['readTime'].replace('Z', '+00:00')), 'Expected newer snapshot')
     require(records(old) == records(fresh), 'Financial documents changed. Reconcile fresh audit first.')
+    return candidates(old)
+
+
+def candidates(old):
     share = audit(old)
     plan = review(share)
     actions = [a for a in plan['actions'] if a['action'] in ('Add buyer', 'Add supplier')]
