@@ -32,17 +32,22 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def reader():
+def access_token():
     token = subprocess.check_output(["gcloud", "auth", "print-access-token"],
                                     stderr=subprocess.DEVNULL, text=True).strip()
     if not token:
         raise ValueError()
+    return token
+
+
+def reader():
+    token = access_token()
     client = build_opener(NoRedirect)
     start = time.monotonic()
     calls = 0
 
     def read(path, params, post=False):
-        nonlocal calls
+        nonlocal calls, token
         calls += 1
         if calls > 12000 or time.monotonic() - start > 3000:
             raise TimeoutError()
@@ -53,11 +58,18 @@ def reader():
             url += '?' + urlencode(params)
         req = Request(url, json.dumps(params).encode() if post else None,
                       {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+        refreshed = False
         for attempt in range(3):
             try:
                 with client.open(req, timeout=25) as response:
                     return json.load(response)
             except HTTPError as exc:
+                if exc.code == 401 and not refreshed and attempt < 2:
+                    print('Refreshing Cloud Shell authorization...', flush=True)
+                    token = access_token()
+                    req.add_header('Authorization', 'Bearer ' + token)
+                    refreshed = True
+                    continue
                 if exc.code not in (500, 502, 503, 504) or attempt == 2:
                     raise
             except (TimeoutError, ConnectionError, URLError, IncompleteRead):

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -148,12 +149,34 @@ def report(folder, rows, notes, count):
     print('cloudshell download ' + str(folder / 'PRIVATE-review.html'))
 
 
+def pending(home, now):
+    candidates = []
+    for path in home.glob('tejas-backup-*/PRIVATE-progress.sqlite'):
+        if (path.is_symlink() or path.parent.is_symlink() or path.parent.stat().st_mode & 0o077
+                or (path.parent / 'PRIVATE-firestore.json.gz').exists()):
+            continue
+        db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)
+        try:
+            first = db.execute('SELECT key, body FROM pages ORDER BY rowid LIMIT 1').fetchone()
+        finally:
+            db.close()
+        if not first or json.loads(first[0])[0] != ROOT + ':batchGet':
+            continue
+        stamp = json.loads(first[1])[0]['readTime']
+        age = now - datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
+        if 0 <= age < 3300:
+            candidates.append(path.parent)
+    require(len(candidates) <= 1, 'Multiple checkpoints. Select one manually.')
+    return candidates[0] if candidates else None
+
+
 if __name__ == '__main__':
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('original', type=Path)
     parser.add_argument('digest')
     parser.add_argument('--fresh', type=Path)
+    parser.add_argument('--retry', action='store_true')
     args = parser.parse_args()
     try:
         if str(args.original) == 'auto':
@@ -164,6 +187,14 @@ if __name__ == '__main__':
         original = load_backup(args.original, args.digest)
         print('Original verified. Checking current snapshot.', flush=True)
         folder = args.fresh
+        if not folder and args.retry:
+            folder = pending(Path.home(), datetime.now().timestamp())
+            if folder:
+                print('Resuming the saved snapshot.', flush=True)
+                subprocess.run([sys.executable, str(Path(__file__).with_name('phase7_backup.py')),
+                                '--resume', str(folder)], check=True)
+            else:
+                print('No recent checkpoint. BACKUP will start a new snapshot.', flush=True)
         if not folder:
             before = set(Path.home().glob('tejas-backup-*'))
             subprocess.run([sys.executable, str(Path(__file__).with_name('phase7_backup.py'))], check=True)
