@@ -1,3 +1,4 @@
+import { SettlementError } from '../lib/settlement';
 import { cacheCommitted, changedRows, commitArrivals, uniqueArrival, linkedOrder, canonical } from '../lib/arrivalTransactions';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { 
@@ -226,13 +227,13 @@ export const normalizeRowDaysAndStatus = (row: any) => {
     return {
       ...updatedRow,
       noOfDays: sVal,
-      noOfDayRec: /clear|paid/i.test(dVal) ? 'Cleared' : 'Not Cleared'
+      noOfDayRec: /^(clear|cleared|paid)$/i.test(dVal) ? 'Cleared' : 'Not Cleared'
     };
   } else if (isDStatus && !sVal) {
     return {
       ...updatedRow,
       noOfDays: '',
-      noOfDayRec: /clear|paid/i.test(dVal) ? 'Cleared' : 'Not Cleared'
+      noOfDayRec: /^(clear|cleared|paid)$/i.test(dVal) ? 'Cleared' : 'Not Cleared'
     };
   } else if (isSDays && !dVal) {
     return {
@@ -975,6 +976,13 @@ export default function ArrivalEntry() {
             snaps.forEach((snap,i) => {
               const row = meaningfulRows[i];
               const prior = snap.data();
+              if (prior?.paymentBaseline) {
+                const protectedFields = ['amount', 'netAmt', 'lh', 'cc', 'tds', 'shortage', 'diffIn', 'chqAm',
+                  'bank', 'chqDt', 'chqNo', 'noOfDayRec', 'billNo', 'purchaseOrderNo', 'mainPoNo', 'subOrderId'];
+                if (protectedFields.some(field => String(prior[field] ?? '') !== String(row[field] ?? ''))) {
+                  throw new SettlementError('Reverse the recorded payment before changing the bill or its deductions.');
+                }
+              }
               if ((prior?.paymentRevision ?? 0) !== (row.paymentRevision ?? 0) ||
                   (prior?.sheetId && prior.sheetId !== currentSheetId)) {
                 throw new Error('Arrival changed on another device. Refresh before editing.');
@@ -993,6 +1001,7 @@ export default function ArrivalEntry() {
           window.dispatchEvent(new CustomEvent('arrival-entry-updated'));
         } catch (e) {}
       } catch (err) {
+        if (err instanceof SettlementError) alert(err.message);
         console.error('Autosave batch commit error:', err);
         setSaveStatus('failed');
       }
@@ -1126,7 +1135,7 @@ export default function ArrivalEntry() {
       const changes = await commitArrivals(db,[row],{
         kind: cleared ? 'pay' : 'reverse',
         order: linkedOrder(row,placedOrders),
-        days: r => cleared ? 'Cleared' : (r.noOfDays === 'Cleared' ? '' : r.noOfDays ?? ''),
+        days: r => r.noOfDayRec === 'Cleared' ? 'Cleared' : (r.noOfDays === 'Cleared' ? '' : r.noOfDays ?? ''),
         deductions: pay,
         payment: cleared ? {
           amount:pay.amount, bank:pay.bank, date:pay.chqDt, refNo:pay.chqNo, method:'Cheque',
@@ -1143,7 +1152,8 @@ export default function ArrivalEntry() {
       cacheCommitted(changes);
       window.dispatchEvent(new Event('arrival-entry-updated'));
       window.dispatchEvent(new Event('storage'));
-    } catch {
+    } catch (error) {
+      if (error instanceof SettlementError) return alert(error.message);
       alert(committed ? 'Saved online. Refresh the local copy.' : 'Payment unconfirmed. Check permissions, connection and PO. Refresh before retrying.');
     } finally {
       paying.current = false;
@@ -2473,6 +2483,7 @@ export default function ArrivalEntry() {
       committed = true;
       invalidateCollectionCache('arrival_entries');
       invalidateCollectionCache('placed_orders');
+      invalidateCollectionCache('ledgers');
       setSheets(prev => prev.map(s => {
         if (s.id !== currentSheetId) return s;
         const rows = changedRows(s.data,changes);
@@ -3146,6 +3157,7 @@ export default function ArrivalEntry() {
       cacheCommitted(changes,toDelId);
       invalidateCollectionCache('arrival_entries');
       invalidateCollectionCache('placed_orders');
+      invalidateCollectionCache('ledgers');
       invalidateCollectionCache('arrival_sheets');
       loadedSheetIdsRef.current.delete(toDelId);
       const remainingSheets = sheets.filter(s => s.id !== toDelId);
@@ -4044,7 +4056,7 @@ export default function ArrivalEntry() {
                                     }}
                                     title={`Arrival: ${row?.date || 'N/A'} - ${daysNum} days elapsed. Click to record payment.`}
                                   >
-                                    {daysNum} {daysNum === 1 ? 'Day' : 'Days'} Pending
+                                    {row.paymentBaseline ? '₹' + formatINR(row.outstanding) + ' due' : daysNum + (daysNum === 1 ? ' Day' : ' Days') + ' Pending'}
                                   </span>
                                   <button
                                     type="button"

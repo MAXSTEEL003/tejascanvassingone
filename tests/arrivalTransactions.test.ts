@@ -1,3 +1,4 @@
+import { buildDeterministicLedgerDocId } from '../src/utils/poLedgerLinkage';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
@@ -93,7 +94,90 @@ async function test() {
     assert.equal(after?.originalOrders[0].paymentStatus, 'Received');
     assert.deepEqual(after?.originalOrders[1], group.originalOrders[1]);
     assert.equal(after?.paymentStatus, undefined);
+    const first = { ...a, id: 'early', purchaseOrderNo: 'PO-S', amount: 1000 };
+    const second = { ...first, id: 'late', billNo: '21' };
+    const split = { ...oa, id: 'PO-S', billNo: '21' };
+    for (const r of [first, second, split]) await setDoc(ref(r.id), r);
+    const pay = async (id: string, amount: number, discount = 0) =>
+      commitArrivals(db, [(await read(id))!], {
+        ...action,
+        order: await read(split.id),
+        payment: { ...action.payment, amount, discountAmount: discount, discountPercent: 0 },
+      });
+    const reverse = async (id: string) =>
+      commitArrivals(db, [(await read(id))!], {
+        kind: 'reverse',
+        days: () => 0,
+        order: await read(split.id),
+      });
+    for (const amount of [1100, 0, -1, 0.001, NaN, Infinity]) await assert.rejects(pay(first.id, amount));
+    await assert.rejects(pay(first.id, 1, -1));
+    await assert.rejects(pay(first.id, 1, 1000));
+    assert.deepEqual(await read(first.id), first);
+    await pay(first.id, 1);
+    const partial = (await read(first.id))!;
+    assert.equal(partial.outstanding, 999);
+    assert.equal(partial.noOfDayRec, 'Partial');
+    const earlyRegistry = doc(db, 'patti_cleared_registry', 'patti-arr-s-early');
+    assert.equal((await getDoc(earlyRegistry)).exists(), false);
+    await assert.rejects(pay(first.id, 999.01));
+    await assert.rejects(commitArrivals(db, [partial], { kind: 'delete' }));
+    assert.deepEqual(await read(first.id), partial);
+    await pay(first.id, 999);
+    assert.equal((await getDoc(earlyRegistry)).data()?.chqAm, 1000);
+    assert.equal((await read(split.id))?.paymentStatus, 'Awaiting Settlement');
+    await pay(second.id, 950, 50);
+    assert.equal((await read(split.id))?.paymentStatus, 'Received');
+    assert.equal((await read(split.id))?.paymentDetails.amount, 1950);
+    await reverse(second.id);
+    assert.equal((await read(second.id))?.outstanding, 1000);
+    assert.equal((await read(second.id))?.netAmt, '1000.00');
+    assert.equal((await read(first.id))?.outstanding, 0);
+    assert.equal((await read(split.id))?.paymentStatus, 'Awaiting Settlement');
+    await reverse(first.id);
+    assert.equal((await read(first.id))?.paymentHistory.length, 3);
+    for (const delivery of [first, second]) {
+      for (const partyType of ['Buyer', 'Supplier']) {
+        await setDoc(doc(db, 'ledgers', delivery.id + partyType), {
+          partyType,
+          status: 'Arrived',
+          purchaseOrderNo: split.id,
+          arrivalId: delivery.id,
+          subOrderId: split.id,
+        });
+      }
+    }
+    await commitArrivals(db, [(await read(first.id))!], { kind: 'delete' });
+    for (const side of ['Buyer', 'Supplier']) {
+      assert.equal((await getDoc(doc(db, 'ledgers', first.id + side))).data()?.status, 'Placed');
+      assert.equal((await getDoc(doc(db, 'ledgers', second.id + side))).data()?.status, 'Arrived');
+    }
+    const ledger = (side: 'Buyer' | 'Supplier') =>
+      doc(db, 'ledgers', buildDeterministicLedgerDocId(side, ob.id, ob.id));
+    for (const side of ['Buyer', 'Supplier'] as const) {
+      await setDoc(ledger(side), {
+        partyType: side,
+        purchaseOrderNo: ob.id,
+        subOrderId: ob.id,
+        amount: 100,
+        status: 'Arrived',
+      });
+    }
+    await updateDoc(ledger('Supplier'), { status: 'Placed' });
+    await assert.rejects(commitArrivals(db, [b], { kind: 'delete' }));
+    assert.deepEqual(await read(b.id), b);
+    assert.equal((await getDoc(ledger('Buyer'))).data()?.status, 'Arrived');
+    await updateDoc(ledger('Supplier'), { status: 'Arrived' });
     await commitArrivals(db, [b], { kind: 'delete' });
+    for (const side of ['Buyer', 'Supplier'] as const) {
+      const entry = (await getDoc(ledger(side))).data();
+      assert.equal(entry?.status, 'Placed');
+      assert.equal(entry?.amount, 100);
+    }
+    console.log(
+      'PASS: partial receipts, validation, split bills, reversals, atomic buyer and supplier ledgers',
+    );
+
     assert.equal((await read('PO-B'))?.status, 'Approved');
     assert.deepEqual(await read('C'), c);
     console.log(

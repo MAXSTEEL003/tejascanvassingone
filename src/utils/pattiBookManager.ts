@@ -1,3 +1,4 @@
+import { confirmed } from '../lib/settlement';
 import { linkedOrder } from '../lib/arrivalTransactions';
 import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64";
 import { jsPDF } from 'jspdf';
@@ -6,6 +7,7 @@ import { formatINR } from '../lib/utils';
 import { getCollectionDocs, setCollectionDoc } from '../lib/firebase';
 
 export interface PattiRecordItem {
+  reversed?: boolean;
   id: string; // Unique stable identifier: e.g., 'arr-sheetId-idx' or 'po-id'
   sourceType: 'arrival_entry' | 'placed_order';
   sourceId: string;
@@ -364,7 +366,7 @@ function normalizeRecordToPatti(
   const explicitTds = getVal(['tds', 'discountAmount', 'discount'], '');
   if (explicitTds && parseFloat(explicitTds) > 0 && grossAmount > 0) {
     discountPct = String((parseFloat(explicitTds) / grossAmount).toFixed(6));
-  } else if (arrivalDt && chqDt) {
+  } else if (!row?.paymentBaseline && arrivalDt && chqDt) {
     const start = new Date(arrivalDt);
     const end = new Date(chqDt);
     if (!isNaN(start.getTime()) && !isNaN(end.getTime())) {
@@ -378,7 +380,7 @@ function normalizeRecordToPatti(
   }
 
   const numPct = parseFloat(discountPct) || 0;
-  const discountAmount = Math.round((grossAmount * numPct) * 100) / 100;
+  const discountAmount = row?.paymentBaseline ? Number(row.tds || 0) : Math.round((grossAmount * numPct) * 100) / 100;
 
   const expensesSum = Math.round((lorrySmall + discountAmount + sellerCom + manualShortage + qDiff) * 100) / 100;
   const netAmount = Math.round((grossAmount - expensesSum) * 100) / 100;
@@ -480,30 +482,13 @@ export async function getClearedPattiRecords(): Promise<PattiRecordItem[]> {
           return;
         }
 
-        // Check if cleared
-        const isRecCleared = row.noOfDayRec === 'Cleared' ||
-          /^(cleared|clear|paid)$/i.test(String(row.noOfDayRec || '')) ||
-          /^(cleared|clear|paid)$/i.test(String(row.noOfDays || ''));
-        
-        const hasChqInfo = Boolean(
-          (parseFloat(row.chqAm) > 0) &&
-          (row.chqNo && String(row.chqNo).trim())
-        );
-
+        if (!confirmed(row)) return;
         const matchingOrder = linkedOrder(row, placedOrders);
-        const isOrderCleared = matchingOrder && !matchingOrder.originalOrders?.length && (
-          matchingOrder.paymentStatus === 'Received' ||
-          matchingOrder.paymentStatus === 'Settled' ||
-          matchingOrder.paymentStatus === 'Cleared'
-        );
-
         const rowKey = row.id ? String(row.id) : `row-${sheet.id || 'def'}-${idx}`;
         const pattiKey = `patti-arr-${sheet.id || 'def'}-${rowKey}`;
         const regEntry = registry[pattiKey];
 
-        const isMarkedInRegistry = regEntry && regEntry.clearedDate;
-
-        if (isRecCleared || hasChqInfo || isOrderCleared || isMarkedInRegistry) {
+        if (!regEntry?.reversed) {
           const item = normalizeRecordToPatti(
             pattiKey,
             'arrival_entry',
@@ -522,8 +507,7 @@ export async function getClearedPattiRecords(): Promise<PattiRecordItem[]> {
   placedOrders.forEach((order: any) => {
     const isCleared = order.paymentStatus === 'Received' ||
       order.paymentStatus === 'Settled' ||
-      order.paymentStatus === 'Cleared' ||
-      Boolean(order.paymentDetails);
+      order.paymentStatus === 'Cleared';
 
     if (isCleared) {
       const poKey = `patti-po-${order.id}`;

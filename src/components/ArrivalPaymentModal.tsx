@@ -73,16 +73,14 @@ export default function ArrivalPaymentModal({
   // Base Calculations from Row
   const rawQty = parseFloat(row?.qty) || 0;
   const rawRate = parseFloat(row?.rate) || 0;
-  const rawGross = parseFloat(row?.amount) || (rawQty * rawRate) || 0;
-  const rawNet = parseFloat(row?.netAmt) || rawGross;
+  const rawGross = parseFloat(String(row?.amount).replace(/,/g, '')) || (rawQty * rawRate) || 0;
+  const rawNet = parseFloat(String(row?.netAmt).replace(/,/g, '')) || rawGross;
 
   // Form States
   const [paymentAmount, setPaymentAmount] = useState<string>('');
   const [paymentDate, setPaymentDate] = useState<string>('');
   const [refNo, setRefNo] = useState<string>('');
   const [bankName, setBankName] = useState<string>('');
-  const [paymentStatus, setPaymentStatus] = useState<'Cleared' | 'Not Cleared'>('Cleared');
-
   // Deduction States
   const [showDeductions, setShowDeductions] = useState<boolean>(false);
   const [shortage, setShortage] = useState<string>('0');
@@ -95,21 +93,10 @@ export default function ArrivalPaymentModal({
   // Sync state whenever modal opens or row changes
   useEffect(() => {
     if (row && isOpen) {
-      const existingChqAm = row.chqAm !== undefined && row.chqAm !== null && String(row.chqAm).trim() !== ''
-        ? parseFloat(String(row.chqAm).replace(/,/g, ''))
-        : null;
-
-      const initialAmt = (existingChqAm && existingChqAm > 0)
-        ? String(existingChqAm)
-        : (rawNet > 0 ? String(rawNet) : (rawGross > 0 ? String(rawGross) : ''));
-
-      setPaymentAmount(initialAmt);
+      setPaymentAmount(String(row.paymentBaseline ? row.outstanding : rawNet));
       setPaymentDate(row.chqDt ? String(row.chqDt) : new Date().toISOString().split('T')[0]);
       setRefNo(row.chqNo ? String(row.chqNo) : '');
       setBankName(row.bank ? String(row.bank) : '');
-
-      const isAlreadyCleared = /^(cleared|clear|paid)$/i.test(String(row.noOfDayRec || '').trim());
-      setPaymentStatus(isAlreadyCleared ? 'Cleared' : 'Cleared');
 
       setShortage(row.shortage !== undefined && row.shortage !== null ? String(row.shortage) : '0');
       setTds(row.tds !== undefined && row.tds !== null ? String(row.tds) : '0');
@@ -137,8 +124,8 @@ export default function ArrivalPaymentModal({
     const d = parseFloat(diffIn) || 0;
     const l = parseFloat(lh) || 0;
     const c = parseFloat(cc) || 0;
-    return Math.max(0, rawGross - l - c - t - s - d);
-  }, [rawGross, shortage, tds, diffIn, lh, cc]);
+    return Math.max(0, rawGross - l - c - t - s - d - (row?.paymentBaseline ? Number(row.chqAm) : 0));
+  }, [row, rawGross, shortage, tds, diffIn, lh, cc]);
 
   if (!isOpen || !row) return null;
 
@@ -153,7 +140,7 @@ export default function ArrivalPaymentModal({
       chqNo: refNo.trim(),
       chqDt: paymentDate,
       bank: bankName.trim(),
-      status: paymentStatus,
+      status: 'Cleared',
       shortage: parseFloat(shortage) || 0,
       tds: parseFloat(tds) || 0,
       diffIn: parseFloat(diffIn) || 0,
@@ -164,6 +151,7 @@ export default function ArrivalPaymentModal({
   };
 
   const handleRevertToPending = () => {
+    if (!window.confirm('Reverse all payments for this bill and restore the original deductions?')) return;
     onSavePayment({
       amount: 0,
       chqNo: '',
@@ -174,7 +162,7 @@ export default function ArrivalPaymentModal({
   };
 
   const setFullAmount = () => {
-    setPaymentAmount(String(dynamicNetAmount > 0 ? dynamicNetAmount : rawNet));
+    setPaymentAmount(dynamicNetAmount.toFixed(2));
   };
 
   return (
@@ -261,7 +249,7 @@ export default function ArrivalPaymentModal({
               <div>
                 <span className="text-[10px] uppercase font-bold text-secondary block">Net Bill Amount (Due)</span>
                 <span className="font-mono font-black text-emerald-700 dark:text-emerald-400 text-sm">
-                  ₹ {formatINR(dynamicNetAmount > 0 ? dynamicNetAmount : rawNet)}
+                  ₹ {formatINR(dynamicNetAmount)}
                 </span>
               </div>
             </div>
@@ -274,14 +262,14 @@ export default function ArrivalPaymentModal({
               <div className="flex items-center justify-between">
                 <label className="text-xs font-black uppercase tracking-wider text-secondary flex items-center gap-1.5">
                   <DollarSign className="w-3.5 h-3.5 text-emerald-600" />
-                  Received / Settled Amount (₹) <span className="text-rose-500">*</span>
+                  New Payment (₹) <span className="text-rose-500">*</span>
                 </label>
                 <button
                   type="button"
                   onClick={setFullAmount}
                   className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400 hover:underline uppercase tracking-wider cursor-pointer"
                 >
-                  Fill Full (₹ {formatINR(dynamicNetAmount > 0 ? dynamicNetAmount : rawNet)})
+                  Fill Full (₹ {formatINR(dynamicNetAmount)})
                 </button>
               </div>
               <div className="relative">
@@ -290,7 +278,7 @@ export default function ArrivalPaymentModal({
                 </span>
                 <input
                   type="number"
-                  step="any"
+                  min="0.01" step="0.01"
                   required
                   placeholder="0.00"
                   value={paymentAmount}
@@ -445,54 +433,21 @@ export default function ArrivalPaymentModal({
               )}
             </div>
 
-            {/* Status Radio Pills */}
-            <div className="space-y-1.5">
-              <label className="text-xs font-black uppercase tracking-wider text-secondary">
-                Settlement Status to Apply
-              </label>
-              <div className="grid grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  onClick={() => setPaymentStatus('Cleared')}
-                  className={cn(
-                    "p-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer",
-                    paymentStatus === 'Cleared'
-                      ? "bg-emerald-600 text-white border-emerald-600 shadow-md shadow-emerald-600/20"
-                      : "bg-surface-container-low text-secondary border-outline-variant hover:bg-surface-container"
-                  )}
-                >
-                  <CheckCircle2 className="w-4 h-4" />
-                  <span>Mark as Cleared</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPaymentStatus('Not Cleared')}
-                  className={cn(
-                    "p-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer",
-                    paymentStatus === 'Not Cleared'
-                      ? "bg-amber-600 text-white border-amber-600 shadow-md shadow-amber-600/20"
-                      : "bg-surface-container-low text-secondary border-outline-variant hover:bg-surface-container"
-                  )}
-                >
-                  <RotateCcw className="w-4 h-4" />
-                  <span>Partial / Not Cleared</span>
-                </button>
-              </div>
-            </div>
+            <p className="text-xs">Enter only the new payment. The bill clears when the remaining balance reaches zero.</p>
           </form>
         </div>
 
         {/* Modal Footer */}
         <div className="px-6 py-4 border-t border-outline-variant/40 bg-surface-container-low flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2">
-            {isAlreadyCleared && (
+            {row.paymentBaseline && (
               <button
                 type="button"
                 onClick={handleRevertToPending}
                 className="px-3 py-2 rounded-xl text-xs font-bold text-rose-600 hover:bg-rose-500/10 border border-rose-500/20 transition-colors cursor-pointer"
                 title="Clear payment fields and reset row to pending"
               >
-                Revert to Pending
+                Reverse all payments
               </button>
             )}
             {onNavigateToPayments && (

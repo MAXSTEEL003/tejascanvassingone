@@ -1,5 +1,17 @@
-import { collection, doc, getDocsFromServer, runTransaction, type Firestore } from 'firebase/firestore';
-import { buildDeterministicLedgerDocId } from '../utils/poLedgerLinkage';
+import { confirmed, settle, type Payment } from './settlement';
+import {
+  collection,
+  doc,
+  getDocsFromServer,
+  query,
+  where,
+  runTransaction,
+  type Firestore,
+} from 'firebase/firestore';
+import {
+  buildAutoLinkedLedgerEntriesForOrder,
+  buildDeterministicLedgerDocId,
+} from '../utils/poLedgerLinkage';
 import { applySubOrderArrivalRevert, resolveUniqueSubOrderIndex } from '../utils/arrivalOrderMerge';
 
 type Row = Record<string, any>;
@@ -64,16 +76,7 @@ function verifyRow(expected: Row, current: Row) {
   requireMatch((expected.paymentRevision ?? 0) === (current.paymentRevision ?? 0));
 }
 
-export type Payment = {
-  amount: number;
-  bank: string;
-  date: string;
-  refNo: string;
-  method: string;
-  shortage: number;
-  discountAmount: number;
-  discountPercent: number;
-};
+export type { Payment } from './settlement';
 type Action =
   | { kind: 'delete'; sheetId?: string }
   | {
@@ -118,6 +121,18 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
     requireMatch(rows.every((r) => r.sheetId === sheet));
     requireMatch(peers.every((d) => d.data().sheetId !== sheet || ids.has(d.id)));
   }
+  const ledgerRefs = new Map<string, string[]>();
+  if (deleting) {
+    for (const orderId of new Set(orderIds.values())) {
+      const docs = await getDocsFromServer(
+        query(collection(db, 'ledgers'), where('purchaseOrderNo', '==', orderId)),
+      );
+      ledgerRefs.set(
+        orderId,
+        docs.docs.map((d) => d.id),
+      );
+    }
+  }
   return runTransaction(db, async (tx) => {
     const orders = new Map<string, Row>();
     const patches = new Map<string, Row>();
@@ -137,7 +152,10 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
       const row = await read('arrival_entries', id);
       verifyRow(selected, row);
       if (sheet) requireMatch(row.sheetId === sheet);
-      if (deleting && (/^(cleared|paid|clear)$/i.test(text(row.noOfDayRec)) || Number(row.chqAm) > 0)) {
+      if (
+        deleting &&
+        (confirmed(row) || row.paymentBaseline || Number(text(row.chqAm).replace(/,/g, '')) > 0)
+      ) {
         throw new Error('Reverse the payment before deleting the arrival.');
       }
       const orderId = orderIds.get(po(row));
@@ -147,6 +165,7 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
           action.kind === 'pay' ? payment && Number.isFinite(payment.amount) && payment.amount > 0 : !payment,
         );
       }
+      const receipt: Row | undefined = deleting ? undefined : settle(row, payment, action.deductions);
       if (orderId) {
         const order = orders.get(orderId) ?? (await read('placed_orders', orderId));
         const grouped = !!order.originalOrders?.length;
@@ -159,31 +178,72 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
           );
         const target = grouped ? order.originalOrders[index] : order;
         const bill = text(target.actualSupplierBillNo || target.billNo);
-        const sibling = peers.some((d) => {
-          if (ids.has(d.id) || !same(po(d.data()), po(row))) return false;
-          if (!grouped) return true;
-          const other = text(d.data().subOrderId);
-          const otherIndex = other ? resolveUniqueSubOrderIndex(order.originalOrders, other).index : -1;
-          return otherIndex < 0 || otherIndex === index;
-        });
+        // Read sibling balances inside the transaction so concurrent payments retry.
+        const siblings: Row[] = [];
+        for (const d of peers) {
+          if (ids.has(d.id) || !same(po(d.data()), po(row))) continue;
+          const other = await read('arrival_entries', d.id);
+          requireMatch(same(po(other), po(row)));
+          if (grouped) {
+            const otherIndex = resolveUniqueSubOrderIndex(order.originalOrders, text(other.subOrderId)).index;
+            requireMatch(otherIndex >= 0);
+            if (otherIndex !== index) continue;
+          }
+          siblings.push({ ...other, id: d.id });
+        }
         let patch: Row = {};
         if (deleting) {
-          if (!sibling && (!bill || same(bill, text(row.billNo)))) {
+          if (!siblings.length) {
             const result = applySubOrderArrivalRevert(order, { subOrderId: sub, billNo: row.billNo });
             requireMatch(!result.shouldAbort && result.updateFields);
             patch = result.updateFields;
-            const ledgerSub = text(target.subOrderId || (grouped ? sub : orderId));
-            const ledgerId = buildDeterministicLedgerDocId('Buyer', orderId, ledgerSub);
-            const ledger = (await tx.get(doc(db, 'ledgers', ledgerId))).data();
-            if (ledger && ledger.status === 'Arrived') {
-              requireMatch(
-                ledger.partyType === 'Buyer' && same(po(ledger), orderId) && ledger.subOrderId === ledgerSub,
-              );
-              ledgers.add(ledgerId);
+            if (target.arrivalPayments) {
+              const reset = {
+                arrivalPayments: {},
+                paymentDetails: null,
+                paymentStatus: 'Awaiting Settlement',
+                paymentRevision: (target.paymentRevision ?? 0) + 1,
+              };
+              if (grouped) Object.assign(patch.originalOrders[index], reset);
+              else Object.assign(patch, reset);
             }
           }
+          // Split deliveries may use a pending ledger ID instead of the original PO ID.
+          const { canonicalOrder } = buildAutoLinkedLedgerEntriesForOrder({ ...order, id: orderId }, []);
+          const ledgerSub = grouped
+            ? canonicalOrder.originalOrders[index].subOrderId
+            : canonicalOrder.subOrderId || orderId;
+          const candidates = new Set(ledgerRefs.get(orderId));
+          for (const side of ['Buyer', 'Supplier'] as const) {
+            candidates.add(buildDeterministicLedgerDocId(side, orderId, ledgerSub));
+          }
+          const sides = new Set<string>();
+          for (const ledgerId of candidates) {
+            const ledger = (await tx.get(doc(db, 'ledgers', ledgerId))).data();
+            if (!ledger || ledger.status !== 'Arrived') continue;
+            const side = ledger.partyType;
+            const exact = ledger.arrivalId === id;
+            const deterministic = ledgerId === buildDeterministicLedgerDocId(side, orderId, ledgerSub);
+            const matchesSub =
+              ledger.subOrderId === ledgerSub ||
+              (sub && ledger.subOrderId === sub) ||
+              (!grouped && !ledger.subOrderId);
+            if (ledger.arrivalId && !exact) continue;
+            if (!exact && (siblings.length || (!matchesSub && !deterministic))) continue;
+            requireMatch(matchesSub && same(po(ledger), orderId) && ['Buyer', 'Supplier'].includes(side));
+            requireMatch(!sides.has(side));
+            sides.add(side);
+            ledgers.add(ledgerId);
+          }
+          requireMatch(!sides.size || sides.size === 2);
         } else {
-          requireMatch(!bill || same(bill, text(row.billNo)));
+          requireMatch(
+            !bill ||
+              same(bill, text(row.billNo)) ||
+              siblings.length ||
+              Object.values(target.supplierBillNos ?? {}).some((b) => same(text(b), text(row.billNo))) ||
+              target.arrivalPayments?.[id],
+          );
           const originals = action.order?.originalOrders ?? [];
           const original = grouped
             ? originals[resolveUniqueSubOrderIndex(originals, sub).index]
@@ -193,21 +253,38 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
               original.paymentStatus === target.paymentStatus &&
               (original.paymentRevision ?? 0) === (target.paymentRevision ?? 0),
           );
-          // A partial shipment cannot settle an entire PO or another delivery.
-          if (!sibling) {
-            const fields = {
-              paymentStatus: payment ? 'Received' : 'Awaiting Settlement',
-              paymentDetails: payment ?? null,
-              paymentRevision: (target.paymentRevision ?? 0) + 1,
-            };
-            patch = grouped
-              ? {
-                  originalOrders: order.originalOrders.map((s: Row, i: number) =>
-                    i === index ? { ...s, ...fields } : s,
-                  ),
-                }
-              : fields;
-          }
+        }
+        if (receipt || (siblings.length && target.arrivalPayments)) {
+          const deliveries = [...siblings, ...(receipt ? [{ ...row, ...receipt, id }] : [])];
+          const received = target.status !== 'Partial Arrival' && deliveries.every(confirmed);
+          const paid = deliveries.reduce((sum, d) => sum + Math.round(Number(d.chqAm || 0) * 100), 0);
+          requireMatch(Number.isSafeInteger(paid) && paid >= 0);
+          const fields = {
+            paymentStatus: received ? 'Received' : 'Awaiting Settlement',
+            paymentDetails: received
+              ? payment && !siblings.length
+                ? { ...payment, amount: paid / 100 }
+                : { amount: paid / 100 }
+              : null,
+            arrivalPayments: Object.fromEntries(
+              deliveries.map((d) => [
+                d.id,
+                {
+                  billNo: text(d.billNo),
+                  paid: Number(d.chqAm || 0),
+                  cleared: confirmed(d),
+                },
+              ]),
+            ),
+            paymentRevision: (target.paymentRevision ?? 0) + 1,
+          };
+          patch = grouped
+            ? {
+                originalOrders: order.originalOrders.map((s: Row, i: number) =>
+                  i === index ? { ...s, ...fields } : s,
+                ),
+              }
+            : fields;
         }
         orders.set(orderId, { ...order, ...patch, id: orderId });
         if (Object.keys(patch).length) patches.set(orderId, { ...patches.get(orderId), ...patch });
@@ -216,31 +293,9 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
         updates.set(id, null);
         continue;
       }
-      const number = (x: unknown) => parseFloat(String(x)) || 0;
-      const {
-        lh = number(row.lh),
-        cc = number(row.cc),
-        diffIn = number(row.diffIn),
-      } = action.deductions ?? {};
-      const tds = action.deductions?.tds ?? (payment?.discountAmount || number(row.tds));
-      const shortage = action.deductions?.shortage ?? payment?.shortage ?? number(row.shortage);
-      requireMatch([lh, cc, diffIn, tds, shortage].every(Number.isFinite));
-      const patch: Row = {
-        noOfDayRec: payment ? 'Cleared' : 'Not Cleared',
-        chqAm: payment?.amount ?? '',
-        chqNo: payment?.refNo ?? '',
-        chqDt: payment?.date ?? '',
-        bank: payment?.bank ?? '',
-        lh,
-        cc,
-        diffIn,
-        shortage,
-        tds,
-        lastUpdated: Date.now(),
-        paymentRevision: (row.paymentRevision ?? 0) + 1,
-        netAmt: (number(row.amount) - lh - cc - tds - shortage - diffIn - (payment?.amount ?? 0)).toFixed(2),
-      };
-      patch.noOfDays = action.days({ ...row, ...patch });
+      requireMatch(receipt);
+      const patch = receipt;
+      patch.noOfDays = action.days({ ...row, ...patch, noOfDays: '' });
       updates.set(id, patch);
       const sheetId = selected.sheetId || 'def';
       const registryId = key('patti-arr-' + sheetId + '-' + id);
@@ -248,7 +303,7 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
       requireMatch(!prior || (prior.sourceId === id && (!prior.sheetId || prior.sheetId === sheetId)));
       registry.set(
         registryId,
-        payment
+        payment && confirmed(patch)
           ? {
               ...prior,
               reversed: false,
@@ -263,7 +318,7 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
               millerName: row.millerName || '',
               partyName: row.partyName || '',
               rawBillNo: row.billNo || '',
-              chqAm: payment.amount,
+              chqAm: patch.chqAm,
               chqNo: payment.refNo,
               chqDt: payment.date,
               bank: payment.bank,
@@ -312,6 +367,7 @@ export function cacheCommitted(changes: Changes, removedSheet?: string) {
     patch('ledgers', (rows) =>
       rows.map((r: Row) => (changes.ledgers.has(r.id) ? { ...r, status: 'Placed' } : r)),
     );
+  if (changes.ledgers.size) window.dispatchEvent(new Event('ledgers-updated'));
   patch('placed_orders', (orders) => orders.map((o: Row) => changes.orders.get(canonical(o.id)) ?? o));
   if (changes.registry.size) {
     const name = 'patti_cleared_registry_v1';

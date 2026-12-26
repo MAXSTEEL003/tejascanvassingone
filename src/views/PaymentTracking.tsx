@@ -1,3 +1,4 @@
+import { confirmed, SettlementError } from '../lib/settlement';
 import React, { useState, useEffect, useCallback, useMemo, memo } from 'react';
 import {
   CreditCard,
@@ -379,8 +380,11 @@ const PaymentRow = memo(function PaymentRow({
                     "w-2 h-2 rounded-full",
                     over60 ? "bg-rose-500 animate-pulse" : "bg-amber-500 animate-pulse"
                   )} />
-                  <span>{over60 ? 'Overdue' : 'Pending'}</span>
+                  <span>{over60 ? 'Overdue' : txn.rawRow.paymentBaseline ? 'Partial' : 'Pending'}</span>
                 </span>
+                {txn.rawRow.paymentBaseline && (
+                  <span className="text-xs">₹{formatINR(txn.chqAm)} paid · ₹{formatINR(txn.amount)} due</span>
+                )}
                 <span className={cn(
                   "text-[9px] font-mono font-bold tracking-tight",
                   over60 ? "text-rose-600 dark:text-rose-400 font-black" : "text-neutral-500 dark:text-neutral-400"
@@ -414,7 +418,8 @@ const PaymentRow = memo(function PaymentRow({
               >
                 {isShipmentArrived ? "Log Credit" : "Locked"}
               </button>
-            ) : (
+            ) : null}
+            {(isCleared || txn.rawRow.paymentBaseline) && (
               <button
                 onClick={(e) => { e.stopPropagation(); onReversePayment(txn); }}
                 className="btn-tactile px-2.5 py-1.5 bg-neutral-50 dark:bg-neutral-800 text-neutral-500 hover:text-rose-500 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/20 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all border border-neutral-200/50 dark:border-neutral-700/50 inline-flex items-center gap-1 cursor-pointer"
@@ -645,14 +650,7 @@ export default function PaymentTracking() {
     const resolvedChqDt = chqDtDirect || extractChequeDate(row);
     const hasChq = Boolean(resolvedChqDt && String(resolvedChqDt).trim() !== '');
 
-    const isCleared = isClearedDirect !== undefined
-      ? isClearedDirect
-      : (
-        row.noOfDayRec === 'Cleared' ||
-        /^(cleared|clear|paid)$/i.test(String(row.noOfDayRec || '')) ||
-        /^(cleared|clear|paid)$/i.test(String(row.noOfDays || '')) ||
-        hasChq
-      );
+    const isCleared = isClearedDirect ?? confirmed(row);
 
     // If row already has an explicit numeric noOfDays in ArrivalEntry
     const explicitDays = String(row.noOfDays ?? '').trim();
@@ -855,25 +853,15 @@ export default function PaymentTracking() {
         if (rPo && rParty && deletedArrivalIds.has(`${rPo}_${rParty}`)) return null;
 
         const matchingOrder = linkedOrder(row, placedOrders);
-        const paymentOrder = matchingOrder?.originalOrders?.length || row.paymentRevision ? undefined : matchingOrder;
-        const calculatedNet = parseFloat(row.netAmt) || parseFloat(row.amount) || ((parseFloat(row.qty) || 0) * (parseFloat(row.rate) || 0)) || 0;
+        const isCleared = confirmed(row);
+        const calculatedNet = !isCleared && row.paymentBaseline && row.outstanding != null
+          ? Number(row.outstanding)
+          : parseFloat(row.netAmt) || parseFloat(row.amount) || (Number(row.qty) * Number(row.rate)) || 0;
+        const resolvedChqDt = extractChequeDate(row);
+        const resolvedChqNo = extractChequeNumber(row);
+        const resolvedChqAm = extractChequeAmount(row);
+        const resolvedBank = extractBankName(row);
 
-        const resolvedChqDt = extractChequeDate(row, paymentOrder);
-        const resolvedChqNo = extractChequeNumber(row, paymentOrder);
-        const resolvedChqAm = extractChequeAmount(row, paymentOrder);
-        const resolvedBank = extractBankName(row, paymentOrder);
-
-        const hasAnyChqDetail =
-          (resolvedChqAm > 0) ||
-          (resolvedChqNo !== '') ||
-          (resolvedChqDt !== '') ||
-          (resolvedBank !== '');
-
-        const isCleared = row.noOfDayRec === 'Cleared' ||
-          /^(cleared|clear|paid)$/i.test(String(row.noOfDayRec || '')) ||
-          /^(cleared|clear|paid)$/i.test(String(row.noOfDays || '')) ||
-          hasAnyChqDetail ||
-          (paymentOrder && (paymentOrder.paymentStatus === 'Received' || paymentOrder.paymentStatus === 'Settled' || paymentOrder.paymentStatus === 'Cleared'));
         const daysCount = calculatePendingDays(row, isCleared, resolvedChqDt);
 
         const rawBill = row.billNo || matchingOrder?.billNo || '';
@@ -1044,7 +1032,9 @@ export default function PaymentTracking() {
     let totalDifference = 0;
 
     contractTxns.forEach(txn => {
-      totalAmt += txn.amount;
+      const partial = txn.rawRow.paymentBaseline && txn.status !== 'Cleared' ? txn.chqAm : 0;
+      clearedAmt += partial;
+      totalAmt += txn.amount + partial;
       if (txn.status === 'Cleared') {
         clearedAmt += txn.amount;
       } else {
@@ -1074,7 +1064,9 @@ export default function PaymentTracking() {
     contractTxns.forEach(txn => {
       if (txn.isLifted && txn.originalBuyer && txn.buyer?.toLowerCase().trim() !== txn.originalBuyer?.toLowerCase().trim()) {
         count++;
-        totalAmt += txn.amount;
+        const partial = txn.rawRow.paymentBaseline && txn.status !== 'Cleared' ? txn.chqAm : 0;
+        clearedAmt += partial;
+        totalAmt += txn.amount + partial;
         if (txn.status === 'Cleared') {
           clearedAmt += txn.amount;
         } else {
@@ -1243,25 +1235,16 @@ export default function PaymentTracking() {
       return;
     }
 
-    // Shortage is removed as the pending quantity will later arrive
-    const autoShortageVal = 0;
-
-    // Auto-select discount percentage based on credit timeline (Outstanding Days)
-    const defaultDiscountPercent = txn.daysOutstanding <= 14 ? 4
-      : txn.daysOutstanding <= 21 ? 3
-        : txn.daysOutstanding <= 30 ? 2
-          : txn.daysOutstanding <= 45 ? 1
-            : 0;
-
-    const defaultDiscountAmount = Math.round((txn.amount * defaultDiscountPercent) / 100);
-    const initialNetAmount = Math.max(0, txn.amount - defaultDiscountAmount);
+    // Deductions require explicit input and are applied once per receipt.
+    const defaultDiscountPercent = 0;
+    const defaultDiscountAmount = 0;
 
     setWarningAlert(null);
     setSelectedTxn(txn);
     setPaymentData({
       bank: txn.bank || '',
       date: txn.chqDt || new Date().toISOString().split('T')[0],
-      amount: String(initialNetAmount),
+      amount: String(txn.amount),
       shortage: '0',
       method: 'RTGS',
       refNo: txn.chqNo || '',
@@ -1287,7 +1270,7 @@ export default function PaymentTracking() {
         kind, payment, order: txn.rawOrder, days: calculatePendingDays
       });
       committed = true;
-      for (const name of ['arrival_entries','placed_orders','patti_cleared_registry']) invalidateCollectionCache(name);
+      for (const name of ['arrival_entries','placed_orders','patti_cleared_registry','ledgers']) invalidateCollectionCache(name);
       setAllSheets(prev => prev.map(s => ({...s,data:changedRows(s.data,changes)})));
       setPlacedOrders(prev => prev.map(o => changes.orders.get(canonical(o.id)) ?? o));
       setShowPaymentModal(false);
@@ -1297,8 +1280,11 @@ export default function PaymentTracking() {
       window.dispatchEvent(new Event('storage'));
       setRecordsStatus('ready');
     } catch (err) {
+      if (err instanceof SettlementError || (err instanceof Error && err.message.startsWith('Reverse the payment'))) {
+        setRecordsStatus('ready');
+        return window.alert(err.message);
+      }
       setRecordsStatus('error');
-      if (err instanceof Error && err.message.startsWith('Reverse the payment')) return window.alert(err.message);
       window.alert(committed ? 'Saved online. Refresh to reload the local copy.' :
         'Could not confirm the change. Check your connection, permissions and arrival/PO references. Refresh before retrying.');
     } finally {
@@ -1310,7 +1296,10 @@ export default function PaymentTracking() {
     e.preventDefault();
     return saveTransaction(selectedTxn, 'pay');
   };
-  const handleReversePayment = (txn: any) => saveTransaction(txn,'reverse');
+  const handleReversePayment = (txn: any) => {
+    if (window.confirm('Reverse all payments for bill ' + txn.billNo + ' and restore the original deductions?'))
+      return saveTransaction(txn, 'reverse');
+  };
   const toggleRowSelected = (txn: any) => {
     setSelectedTxn((prev: any) => prev?.rawRow?.id === txn.rawRow.id ? null : txn);
   };
@@ -2226,10 +2215,10 @@ export default function PaymentTracking() {
                     {/* Actual amount to receive ledger clearance */}
                     <div className="space-y-2 bg-emerald-500/10 dark:bg-emerald-950/20 p-4 rounded-2xl border border-emerald-500/20 mt-2">
                       <div className="flex justify-between items-center mb-1">
-                        <label className="text-[10px] font-black uppercase tracking-widest text-emerald-800 dark:text-emerald-300">Net Cleared Bank Amount (₹)</label>
+                        <label className="text-[10px] font-black uppercase tracking-widest text-emerald-800 dark:text-emerald-300">Payment This Time (₹)</label>
                         <button
                           type="button"
-                          onClick={() => setPaymentData({ ...paymentData, amount: String(selectedTxn.amount) })}
+                          onClick={() => setPaymentData({ ...paymentData, amount: (selectedTxn.amount - Number(paymentData.discountAmount) - Number(paymentData.shortage)).toFixed(2) })}
                           className="text-[9px] font-black uppercase text-primary tracking-wider hover:underline flex items-center gap-1 transition-all"
                         >
                           <Sparkles className="w-3 h-3 shrink-0" />
@@ -2239,7 +2228,7 @@ export default function PaymentTracking() {
                       <input
                         required
                         type="number"
-                        placeholder="0.00"
+                        placeholder="0.00" min="0.01" step="0.01"
                         value={paymentData.amount}
                         onChange={(e) => setPaymentData({ ...paymentData, amount: e.target.value })}
                         className="w-full bg-white dark:bg-neutral-900 border border-emerald-600/30 rounded-2xl px-4 py-3 text-sm font-black outline-none focus:ring-2 focus:ring-emerald-500/20 transition-all text-emerald-600 font-mono text-right"

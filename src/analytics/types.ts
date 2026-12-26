@@ -71,6 +71,7 @@ export interface NormalizedArrivalRecord {
   shortage: number;
   diffIn: number;
   netAmount: number; // Reconciled net payable/settlement value
+  partialPaid?: number;
   chequeAmount: number;
   chequeNo: string;
   chequeDate: string; // YYYY-MM-DD or ''

@@ -226,18 +226,7 @@ export function recalculateRowBusinessLogic(row: any, updatedColId?: string): an
     }
   }
 
-  // 3. Payment Status auto-clearing based on cheque details
-  const hasCheque =
-    (updated.chqAm && parseFloat(String(updated.chqAm).replace(/,/g, '')) > 0) ||
-    (updated.chqNo && String(updated.chqNo).trim() !== '') ||
-    (updated.chqDt && String(updated.chqDt).trim() !== '') ||
-    (updated.bank && String(updated.bank).trim() !== '');
-
-  if (hasCheque && !updated.noOfDayRec) {
-    updated.noOfDayRec = 'Cleared';
-  } else if (!updated.noOfDayRec) {
-    updated.noOfDayRec = 'Not Cleared';
-  }
+  if (!updated.noOfDayRec) updated.noOfDayRec = 'Not Cleared';
 
   return updated;
 }

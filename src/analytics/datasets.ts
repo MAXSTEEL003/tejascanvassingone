@@ -408,16 +408,10 @@ export function buildArrivalDataset(input: BuildArrivalDatasetInput): ArrivalDat
       const chequeNo = extractArrivalChequeNumber(row);
       const chequeAmount = extractArrivalChequeAmount(row);
       const bank = extractArrivalBank(row);
-      const hasAnyChqDetail = chequeAmount > 0 || chequeNo !== '' || chequeDate !== '' || bank !== '';
-
       const rawStatusText = String(row.noOfDayRec ?? '').trim();
       const rawDaysText = String(row.noOfDays ?? '').trim();
       const rowStatusField = String(row.status ?? '').trim();
-      const isCleared =
-        /^(cleared|clear|paid|settled)$/i.test(rawStatusText) ||
-        /^(cleared|clear|paid|settled)$/i.test(rawDaysText) ||
-        /^(cleared|clear|paid|settled)$/i.test(rowStatusField) ||
-        hasAnyChqDetail;
+      const isCleared = /^(cleared|clear|paid|settled)$/i.test(rawStatusText || rawDaysText || rowStatusField);
 
       // Guard against legacy records where payment discount was accidentally copied into cc
       const rawCc = toFiniteNumber(row.cc ?? row.cC ?? row.commission);
@@ -514,6 +508,7 @@ export function buildArrivalDataset(input: BuildArrivalDatasetInput): ArrivalDat
         shortage,
         diffIn,
         netAmount,
+        partialPaid: !isCleared && row.paymentBaseline ? chequeAmount : 0,
         chequeAmount: isCleared && chequeAmount <= 0 ? netAmount : chequeAmount,
         chequeNo,
         chequeDate,
