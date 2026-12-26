@@ -1,3 +1,4 @@
+import { resolveBrokerageBill } from '../lib/brokerageBill';
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { 
@@ -114,7 +115,7 @@ export default function BrokerageView() {
     // Deduplicate by ID
     const uniqueMap = new Map();
     rawList.forEach(item => {
-      if (item && item.id) {
+      if (item && item.id && !uniqueMap.has(item.id)) {
         uniqueMap.set(item.id, item);
       }
     });
@@ -133,53 +134,7 @@ export default function BrokerageView() {
   const commissionLines = React.useMemo(() => {
     const lines: CommissionLine[] = [];
 
-    // Helper to resolve bill number and matching arrival row
-    const resolveArrivalMatch = (order: any, sub?: any, supplierName?: string) => {
-      const orderIdNorm = String(order?.id || '').trim().toLowerCase().replace(/^#/, '');
-      const parentIdNorm = String(order?.parentBatchId || '').trim().toLowerCase().replace(/^#/, '');
-      const subIdNorm = sub?.id ? String(sub.id).trim().toLowerCase().replace(/^#/, '') : '';
 
-      // Match against arrival entries by purchaseOrderNo
-      const match = dbArrivals.find((row: any) => {
-        if (!row) return false;
-        const po = String(row.purchaseOrderNo || '').trim().toLowerCase().replace(/^#/, '');
-        if (!po) return false;
-        return (
-          po === orderIdNorm ||
-          (parentIdNorm && po === parentIdNorm) ||
-          (subIdNorm && po === subIdNorm)
-        );
-      });
-
-      if (match?.billNo && String(match.billNo).trim()) {
-        return { billNo: String(match.billNo).trim(), isVerifiedBill: true, matchingArrival: match };
-      }
-
-      // Secondary match by Supplier and Buyer Party name if PO was unlinked
-      const supNorm = sanitizeSupplierName(supplierName || sub?.supplier || order?.supplier || '', '').toLowerCase();
-      const buyerNorm = (buyerName || '').trim().toLowerCase();
-      const secondaryMatch = dbArrivals.find((row: any) => {
-        if (!row?.billNo || !String(row.billNo).trim()) return false;
-        const rowMiller = sanitizeSupplierName(row.millerName || '', '').toLowerCase();
-        const rowParty = String(row.partyName || '').trim().toLowerCase();
-        return rowMiller && rowParty && rowMiller === supNorm && rowParty === buyerNorm;
-      });
-
-      if (secondaryMatch?.billNo && String(secondaryMatch.billNo).trim()) {
-        return { billNo: String(secondaryMatch.billNo).trim(), isVerifiedBill: true, matchingArrival: secondaryMatch };
-      }
-
-      // Check explicit direct actual bill on order
-      if (order?.actualSupplierBillNo && String(order.actualSupplierBillNo).trim()) {
-        return { billNo: String(order.actualSupplierBillNo).trim(), isVerifiedBill: true, matchingArrival: match || secondaryMatch };
-      }
-      if (sub?.actualSupplierBillNo && String(sub.actualSupplierBillNo).trim()) {
-        return { billNo: String(sub.actualSupplierBillNo).trim(), isVerifiedBill: true, matchingArrival: match || secondaryMatch };
-      }
-
-      const fallback = (sub && sub.billNo) || order?.billNo || order?.id || 'N/A';
-      return { billNo: fallback, isVerifiedBill: false, matchingArrival: match || secondaryMatch };
-    };
 
     // Helper to resolve brand name and rice type for variety breakdown
     const resolveVarietyInfo = (order: any, sub?: any, matchingArrival?: any, supplierName?: string) => {
@@ -250,12 +205,13 @@ export default function BrokerageView() {
       
       if (order.originalOrders && Array.isArray(order.originalOrders)) {
         order.originalOrders.forEach((sub: any, subIdx: number) => {
+          if (String(sub.buyer || order.buyer || '').trim().toLowerCase() !== buyerName.trim().toLowerCase()) return;
           const qty = parseFloat(sub.qty) || 0;
           const rate = parseFloat(sub.rate) || 0;
           const product = sub.product || 'Grain';
           const supplier = sanitizeSupplierName(sub.supplier || order.supplier, 'DIRECT MILL');
           const value = qty * rate;
-          const { billNo, isVerifiedBill, matchingArrival } = resolveArrivalMatch(order, sub, supplier);
+          const { billNo, isVerifiedBill, matchingArrival } = resolveBrokerageBill(dbArrivals, order, sub);
           const { brand, riceType } = resolveVarietyInfo(order, sub, matchingArrival, supplier);
           
           let commission = 0;
@@ -306,7 +262,7 @@ export default function BrokerageView() {
         }
         const value = qty * rate;
         const supplier = sanitizeSupplierName(order.supplier, 'DIRECT MILL');
-        const { billNo, isVerifiedBill, matchingArrival } = resolveArrivalMatch(order, undefined, supplier);
+        const { billNo, isVerifiedBill, matchingArrival } = resolveBrokerageBill(dbArrivals, order);
         const { brand, riceType } = resolveVarietyInfo(order, undefined, matchingArrival, supplier);
         
         let commission = 0;

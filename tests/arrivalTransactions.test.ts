@@ -1,3 +1,5 @@
+import { commitPattiExport, watchPattiExports } from '../src/lib/pattiExports';
+import type { PattiRecordItem, PattiExportRecord } from '../src/utils/pattiBookManager';
 import { buildDeterministicLedgerDocId } from '../src/utils/poLedgerLinkage';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -95,7 +97,7 @@ async function test() {
     assert.deepEqual(after?.originalOrders[1], group.originalOrders[1]);
     assert.equal(after?.paymentStatus, undefined);
     const first = { ...a, id: 'early', purchaseOrderNo: 'PO-S', amount: 1000 };
-    const second = { ...first, id: 'late', billNo: '21' };
+    const second = { ...first, id: 'late', billNo: '21', mainPoNo: '#po-s', purchaseOrderNo: '' };
     const split = { ...oa, id: 'PO-S', billNo: '21' };
     for (const r of [first, second, split]) await setDoc(ref(r.id), r);
     const pay = async (id: string, amount: number, discount = 0) =>
@@ -126,6 +128,65 @@ async function test() {
     await pay(first.id, 999);
     assert.equal((await getDoc(earlyRegistry)).data()?.chqAm, 1000);
     assert.equal((await read(split.id))?.paymentStatus, 'Awaiting Settlement');
+    const secondPC = env
+      .authenticatedContext('admin2', { admin: true, role: 'admin' })
+      .firestore() as unknown as Firestore;
+    const patti = {
+      id: earlyRegistry.id,
+      sheetId: 's',
+      sourceId: first.id,
+      sourceType: 'arrival_entry',
+      rawRow: await read(first.id),
+    } as PattiRecordItem;
+    const event = (exportId: string) =>
+      ({
+        exportId,
+        exportedAt: Date.now(),
+        pattiIds: [patti.id],
+        recordCount: 1,
+        status: 'success',
+      }) as PattiExportRecord;
+    await updateDoc(earlyRegistry, { preserved: 'original' });
+    await assert.rejects(commitPattiExport(staff, [patti], event('denied')));
+    assert.equal((await getDoc(doc(db, 'patti_exports', 'denied'))).exists(), false);
+    assert.equal((await getDoc(earlyRegistry)).data()?.exportCount, 0);
+    let stopWatching = () => {};
+    const synchronized = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Patti sync timed out')), 15000);
+      stopWatching = watchPattiExports(
+        secondPC,
+        (entries, history) => {
+          if (entries[patti.id]?.exportCount === 2 && history.length === 2) {
+            clearTimeout(timer);
+            resolve();
+          }
+        },
+        reject,
+      );
+    });
+    try {
+      await Promise.all([
+        commitPattiExport(db, [patti], event('one')),
+        commitPattiExport(secondPC, [patti], event('two')),
+      ]);
+      await synchronized;
+    } finally {
+      stopWatching();
+    }
+    const exported = (await getDoc(earlyRegistry)).data()!;
+    assert.equal(exported.preserved, 'original');
+    assert.equal(exported.exportStatus, 'exported');
+    await assert.rejects(commitPattiExport(db, [patti], event('one')));
+    await assert.rejects(
+      commitPattiExport(db, [patti, { ...patti, id: 'patti-arr-s-missing', sourceId: 'missing' }], {
+        ...event('aborted'),
+        recordCount: 2,
+        pattiIds: [patti.id, 'patti-arr-s-missing'],
+      }),
+    );
+    assert.equal((await getDoc(doc(db, 'patti_exports', 'aborted'))).exists(), false);
+    assert.deepEqual((await getDoc(earlyRegistry)).data(), exported);
+    console.log('PASS: two-PC Patti sync, concurrent counts, denied writes, rollback, preserved metadata');
     await pay(second.id, 950, 50);
     assert.equal((await read(split.id))?.paymentStatus, 'Received');
     assert.equal((await read(split.id))?.paymentDetails.amount, 1950);
@@ -135,7 +196,13 @@ async function test() {
     assert.equal((await read(first.id))?.outstanding, 0);
     assert.equal((await read(split.id))?.paymentStatus, 'Awaiting Settlement');
     await reverse(first.id);
+    await assert.rejects(commitPattiExport(db, [patti], event('reversed')));
     assert.equal((await read(first.id))?.paymentHistory.length, 3);
+    await pay(first.id, 1000);
+    const renewed = (await getDoc(earlyRegistry)).data()!;
+    assert.equal(renewed.exportStatus, 'pending');
+    assert.equal(renewed.exportCount, 2);
+    await reverse(first.id);
     for (const delivery of [first, second]) {
       for (const partyType of ['Buyer', 'Supplier']) {
         await setDoc(doc(db, 'ledgers', delivery.id + partyType), {

@@ -4,7 +4,8 @@ import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64";
 import { jsPDF } from 'jspdf';
 import { normalizeDate } from './dateUtils';
 import { formatINR } from '../lib/utils';
-import { getCollectionDocs, setCollectionDoc } from '../lib/firebase';
+import { commitPattiExport, watchPattiExports } from '../lib/pattiExports';
+import { db, getSingleDoc, getCollectionDocs, setCollectionDoc, invalidateCollectionCache } from '../lib/firebase';
 
 export interface PattiRecordItem {
   reversed?: boolean;
@@ -193,6 +194,25 @@ export function saveLocalExportHistory(history: PattiExportRecord[]): void {
   } catch (e) {
     console.warn('Failed writing patti export history to localStorage', e);
   }
+}
+
+// Merge by stable ID so a refresh cannot discard older local-only history.
+function cacheExports(entries: Record<string, Partial<PattiRecordItem>>, incoming: PattiExportRecord[]) {
+  const registry = getLocalRegistry();
+  for (const [id, entry] of Object.entries(entries)) {
+    registry[id] = { ...registry[id], ...entry };
+  }
+  saveLocalRegistry(registry);
+  const history = new Map(getLocalExportHistory().map(event => [event.exportId, event]));
+  for (const event of incoming) history.set(event.exportId, event);
+  saveLocalExportHistory([...history.values()].sort((a,b) => b.exportedAt - a.exportedAt));
+}
+
+export function subscribePattiExports(refresh: () => void, failed: (err: Error) => void) {
+  return watchPattiExports(db, (entries, history) => {
+    cacheExports(entries, history);
+    refresh();
+  }, failed);
 }
 
 /**
@@ -485,7 +505,7 @@ export async function getClearedPattiRecords(): Promise<PattiRecordItem[]> {
         if (!confirmed(row)) return;
         const matchingOrder = linkedOrder(row, placedOrders);
         const rowKey = row.id ? String(row.id) : `row-${sheet.id || 'def'}-${idx}`;
-        const pattiKey = `patti-arr-${sheet.id || 'def'}-${rowKey}`;
+        const pattiKey = `patti-arr-${row.sheetId || sheet.id || 'def'}-${rowKey}`;
         const regEntry = registry[pattiKey];
 
         if (!regEntry?.reversed) {
@@ -493,7 +513,7 @@ export async function getClearedPattiRecords(): Promise<PattiRecordItem[]> {
             pattiKey,
             'arrival_entry',
             rowKey,
-            { ...row, sheetId: sheet.id, sheetName: sheet.name, _sheetIndex: idx },
+            { ...row, sheetId: row.sheetId || sheet.id, sheetName: sheet.name, _sheetIndex: idx },
             matchingOrder,
             regEntry
           );
@@ -503,13 +523,28 @@ export async function getClearedPattiRecords(): Promise<PattiRecordItem[]> {
     }
   });
 
+  // Another device may have settled an arrival outside this PC's loaded sheets.
+  // Resolve only missing registry sources, without replacing local sheet data.
+  const missing = Object.entries(registry).filter(([id, entry]) =>
+    !recordsMap.has(id) && !entry.reversed && entry.sourceId && entry.sourceType === 'arrival_entry');
+  for (let start = 0; start < missing.length; start += 20) {
+    await Promise.all(missing.slice(start, start + 20).map(async ([id, entry]) => {
+      const sourceId = entry.sourceId!;
+      const row = await getSingleDoc('arrival_entries', sourceId);
+      if (!row || row.id !== sourceId || !confirmed(row) ||
+          (entry.sheetId && row.sheetId && entry.sheetId !== row.sheetId)) return;
+      recordsMap.set(id, normalizeRecordToPatti(id, 'arrival_entry', sourceId,
+        { ...row, sheetId: row.sheetId || entry.sheetId }, linkedOrder(row, placedOrders), entry));
+    }));
+  }
+
   // 4. Also check standalone placed orders if not already linked to an arrival
   placedOrders.forEach((order: any) => {
     const isCleared = order.paymentStatus === 'Received' ||
       order.paymentStatus === 'Settled' ||
       order.paymentStatus === 'Cleared';
 
-    if (isCleared) {
+    if (isCleared && !order.arrivalPayments) {
       const poKey = `patti-po-${order.id}`;
       // Check if already covered by an arrival row matching this order
       const alreadyCovered = Array.from(recordsMap.values()).some(
@@ -557,9 +592,11 @@ export async function getClearedPattiRecords(): Promise<PattiRecordItem[]> {
 export async function recordPattiExport(
   records: PattiRecordItem[],
   separatePagesPerMiller: boolean = false,
-  layout: PattiPdfLayout = '2x2'
+  layout: PattiPdfLayout = '2x2',
+  actualFilename?: string,
+  actualPages?: number
 ): Promise<PattiExportRecord> {
-  const exportId = `EXP-PATTI-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+  const exportId = `EXP-PATTI-${crypto.randomUUID()}`;
   const now = Date.now();
   const exportedDate = new Date().toISOString().split('T')[0];
   const filename = `Patti_Book_${layout}_${exportedDate}.pdf`;
@@ -591,38 +628,20 @@ export async function recordPattiExport(
     exportId,
     exportedAt: now,
     exportedDate,
-    filename,
+    filename: actualFilename || filename,
     recordCount: records.length,
     pattiIds,
     recordsSummary,
-    pagesCount,
+    pagesCount: actualPages ?? pagesCount,
     separatePagesPerMiller,
     layout,
     status: 'success'
   };
 
-  // Update export history
-  const history = getLocalExportHistory();
-  history.unshift(exportRecord);
-  saveLocalExportHistory(history);
-
-  // Update registry status for each record
-  const registry = getLocalRegistry();
-  pattiIds.forEach(id => {
-    const existing = registry[id] || {};
-    registry[id] = {
-      ...existing,
-      exportStatus: 'exported',
-      exportCount: (existing.exportCount || 0) + 1,
-      lastExportedAt: now,
-      lastExportId: exportId
-    };
-  });
-  saveLocalRegistry(registry);
-
-  // Sync to Firestore non-blocking
-  setCollectionDoc('patti_exports', exportId, exportRecord).catch(() => {});
-
+  const updates = await commitPattiExport(db, records, exportRecord);
+  invalidateCollectionCache('patti_exports');
+  invalidateCollectionCache('patti_cleared_registry');
+  cacheExports(updates, [exportRecord]);
   window.dispatchEvent(new Event('patti-registry-updated'));
   window.dispatchEvent(new Event('patti-export-recorded'));
 

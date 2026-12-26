@@ -4037,8 +4037,8 @@ export function normalizeExcelData(rawRows: any[]): RiceTransaction[] {
     const bank = String(findValue(['bank', 'paymentbank', 'chequebank'], '')).trim();
     
     // Status Resolution
-    const rawStatus = String(findValue(['paymentstatus', 'status'], '')).trim().toLowerCase();
-    const paymentStatus: 'Cleared' | 'Pending' = (rawStatus.includes('clear') || rawStatus.includes('paid') || chequeAmount >= netAmount * 0.95 || paymentReceivedDays > 0)
+    const rawStatus = String(findValue(['paymentstatus', 'noofdayrec'], '') || findValue(['status'], '')).trim().toLowerCase();
+    const paymentStatus: 'Cleared' | 'Pending' = /^(cleared|clear|paid|received|settled)$/.test(rawStatus)
       ? 'Cleared'
       : 'Pending';
 

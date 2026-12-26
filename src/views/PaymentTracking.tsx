@@ -687,6 +687,7 @@ export default function PaymentTracking() {
     return Math.max(0, diffDays);
   }, []);
 
+  const writing = React.useRef(false);
   const loadData = useCallback(async () => {
     setRecordsStatus('syncing');
     try {
@@ -750,24 +751,13 @@ export default function PaymentTracking() {
 
   useEffect(() => {
     loadData();
-    window.addEventListener('storage', loadData);
-    window.addEventListener('arrival-entry-updated', loadData);
-    window.addEventListener('operational-orders-updated', loadData);
-    window.addEventListener('ledgers-updated', loadData);
-
-    // Command palette listen event
-    const handleGotoArrival = () => {
-      loadData();
-    };
-    window.addEventListener('goto-arrival-event', handleGotoArrival);
-
-    return () => {
-      window.removeEventListener('storage', loadData);
-      window.removeEventListener('arrival-entry-updated', loadData);
-      window.removeEventListener('operational-orders-updated', loadData);
-      window.removeEventListener('ledgers-updated', loadData);
-      window.removeEventListener('goto-arrival-event', handleGotoArrival);
-    };
+    // Our own commit already patched the exact rows. Avoid reloading the
+    // entire payment browser for its synchronous cache notifications.
+    const refresh = () => { if (!writing.current) void loadData(); };
+    const events = ['storage', 'arrival-entry-updated', 'operational-orders-updated',
+      'ledgers-updated', 'goto-arrival-event'];
+    events.forEach(name => window.addEventListener(name, refresh));
+    return () => events.forEach(name => window.removeEventListener(name, refresh));
   }, [loadData]);
 
   // Derive active arrivalRows depending on selectedSheets ('all', 'running-month', or multiple sheet IDs)
@@ -1254,7 +1244,6 @@ export default function PaymentTracking() {
     setShowPaymentModal(true);
   }, []);
 
-  const writing = React.useRef(false);
   const saveTransaction = async (txn: any, kind: 'pay' | 'reverse' | 'delete') => {
     if (!txn || writing.current) return;
     writing.current = true;

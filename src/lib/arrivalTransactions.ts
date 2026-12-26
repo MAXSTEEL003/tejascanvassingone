@@ -7,6 +7,7 @@ import {
   where,
   runTransaction,
   type Firestore,
+  type QueryDocumentSnapshot,
 } from 'firebase/firestore';
 import {
   buildAutoLinkedLedgerEntriesForOrder,
@@ -115,11 +116,33 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
       orderIds.set(po(row), key(order.id));
     }
   }
-  const peers =
-    sheet || orderIds.size ? (await getDocsFromServer(collection(db, 'arrival_entries'))).docs : [];
+  // Query both legacy and current PO columns. A sheet deletion also needs
+  // the complete membership of that sheet, including arrivals without a PO.
+  const arrivals = collection(db, 'arrival_entries');
+  const peers = new Map<string, QueryDocumentSnapshot>();
+  const aliases = new Set<string>();
+  for (const [stored, id] of orderIds) {
+    for (const value of [stored, id, id.toUpperCase(), id.toLowerCase()]) {
+      aliases.add(value);
+      aliases.add('#' + value);
+    }
+  }
+  for (const row of rows) {
+    if (po(row)) aliases.add(String(row.mainPoNo || row.purchaseOrderNo));
+  }
+  const values = [...aliases];
+  for (let start = 0; start < values.length; start += 30) {
+    const pages = await Promise.all(
+      ['purchaseOrderNo', 'mainPoNo'].map((field) =>
+        getDocsFromServer(query(arrivals, where(field, 'in', values.slice(start, start + 30)))),
+      ),
+    );
+    for (const page of pages) for (const d of page.docs) peers.set(d.id, d);
+  }
   if (sheet) {
     requireMatch(rows.every((r) => r.sheetId === sheet));
-    requireMatch(peers.every((d) => d.data().sheetId !== sheet || ids.has(d.id)));
+    const members = await getDocsFromServer(query(arrivals, where('sheetId', '==', sheet)));
+    requireMatch(members.docs.every((d) => ids.has(d.id)));
   }
   const ledgerRefs = new Map<string, string[]>();
   if (deleting) {
@@ -180,7 +203,9 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
         const bill = text(target.actualSupplierBillNo || target.billNo);
         // Read sibling balances inside the transaction so concurrent payments retry.
         const siblings: Row[] = [];
-        for (const d of peers) {
+        for (const knownId of Object.keys(target.arrivalPayments ?? {}))
+          requireMatch(ids.has(knownId) || peers.has(knownId));
+        for (const d of peers.values()) {
           if (ids.has(d.id) || !same(po(d.data()), po(row))) continue;
           const other = await read('arrival_entries', d.id);
           requireMatch(same(po(other), po(row)));
@@ -313,7 +338,7 @@ export async function commitArrivals(db: Firestore, rows: Row[], action: Action)
               sheetId,
               clearedDate: payment.date,
               clearedAt: Date.now(),
-              exportStatus: prior?.exportStatus || 'pending',
+              exportStatus: 'pending',
               exportCount: prior?.exportCount || 0,
               millerName: row.millerName || '',
               partyName: row.partyName || '',
