@@ -1,6 +1,6 @@
 import { FieldValue, type Firestore } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
-import { getFirebaseAdminApp } from "../../api/firebaseTokenVerifier.js";
+import { getFirebaseAdminApp } from "../../backend/firebaseTokenVerifier.js";
 import {
   buildHistoricalBuyerOwnershipPlan,
   DEFAULT_PROTECTED_PO_IDS,

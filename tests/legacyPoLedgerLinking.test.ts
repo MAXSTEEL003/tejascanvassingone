@@ -12,7 +12,7 @@ import {
   executeServerOrderCorrection,
   fetchServerPoLedgerLinkageReport,
   type ServerCorrectionFirestoreAdapter,
-} from '../api/placedOrderCorrectionHandler.js';
+} from '../backend/placedOrderCorrectionHandler.js';
 
 let passed = 0;
 let failed = 0;

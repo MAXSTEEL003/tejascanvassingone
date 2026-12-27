@@ -6,8 +6,8 @@ import {
   getFirebaseAdminApp,
   getExpectedFirebaseProjectId,
   getLastFirebaseAdminInitError,
-} from "../../api/firebaseTokenVerifier.js";
-import firebaseConfig, { getBackendPreviewIsolationStatus } from "../../api/firebaseAppletConfig.js";
+} from "../../backend/firebaseTokenVerifier.js";
+import firebaseConfig, { getBackendPreviewIsolationStatus } from "../../backend/firebaseAppletConfig.js";
 import {
   isNotificationDryRunMode,
   isPreviewEnvironment,

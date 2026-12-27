@@ -1,6 +1,6 @@
-import { syncAcceptedOrdersFromAppB } from '../api/millerUpdatesService';
-import { syncPoToSupplierPortal } from '../api/supplierPortalService';
-import { verifyIntegrationSignature } from '../api/millerUpdatesService';
+import { syncAcceptedOrdersFromAppB } from '../backend/millerUpdatesService';
+import { syncPoToSupplierPortal } from '../backend/supplierPortalService';
+import { verifyIntegrationSignature } from '../backend/millerUpdatesService';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import app, { createSignedToken } from '../api/index';

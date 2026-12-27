@@ -4,7 +4,7 @@ process.env.NODE_ENV = 'test';
 import assert from 'assert';
 import crypto from 'crypto';
 import app, { createSignedToken } from '../api/index';
-import { verifyFirebaseIdToken, checkFirebaseUserAccountStatus, getExpectedFirebaseProjectId } from '../api/firebaseTokenVerifier';
+import { verifyFirebaseIdToken, checkFirebaseUserAccountStatus, getExpectedFirebaseProjectId } from '../backend/firebaseTokenVerifier';
 
 async function runSecurityTests() {
   console.log("=== STARTING ADMIN AUTHENTICATION CRYPTOGRAPHIC SECURITY TESTS ===");

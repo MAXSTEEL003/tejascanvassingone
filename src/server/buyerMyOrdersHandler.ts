@@ -1,7 +1,7 @@
 import type express from "express";
 import { getFirestore as getAdminFirestore, type Query } from "firebase-admin/firestore";
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
-import { getFirebaseAdminApp } from "../../api/firebaseTokenVerifier.js";
+import { getFirebaseAdminApp } from "../../backend/firebaseTokenVerifier.js";
 import { normalizeBuyerOrderSearch, normalizeBuyerOrderStatus } from "../utils/buyerOrderFilters.js";
 import {
   normalizeSortDirection,

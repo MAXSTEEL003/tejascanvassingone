@@ -63,7 +63,7 @@ async function run() {
   const apiMod = await import("../api/index.js");
   const app = apiMod.default;
   const { isMillerPortalEnabled } = apiMod;
-  const { mintFirebaseCustomToken } = await import("../api/firebaseTokenVerifier.js");
+  const { mintFirebaseCustomToken } = await import("../backend/firebaseTokenVerifier.js");
 
   // Start ephemeral Express server for endpoint tests
   const server = await new Promise<import("http").Server>((resolve) => {

@@ -1,7 +1,7 @@
-import { reserveManualDispatch } from './manualDispatch';
-import { matchesSecret, savePartnerSecret } from './partnerCredentials';
-import { activeStaff, findStaff, changeStaff, type StaffRecord } from './staffStore';
-import { recordOfflineReceipt } from './offlineReceipts';
+import { reserveManualDispatch } from '../backend/manualDispatch';
+import { matchesSecret, savePartnerSecret } from '../backend/partnerCredentials';
+import { activeStaff, findStaff, changeStaff, type StaffRecord } from '../backend/staffStore';
+import { recordOfflineReceipt } from '../backend/offlineReceipts';
 import { isOfflinePlacedOrder } from '../src/utils/offlineOrderPolicy';
 import express from "express";
 import crypto from "crypto";
@@ -18,7 +18,7 @@ import {
   sendEmailViaGmailApi,
   checkMailboxBounces,
   testGmailApiConnection,
-} from "./gmailOAuthService.js";
+} from "../backend/gmailOAuthService.js";
 import {
   getTrackingRecord,
   getAllTrackingRecords,
@@ -29,19 +29,19 @@ import {
   recordEmailOpen,
   generateAcknowledgementToken,
   verifyAcknowledgementToken,
-} from "./poEmailTrackingStore.js";
+} from "../backend/poEmailTrackingStore.js";
 import {
   syncPoToSupplierPortal,
   buildSupplierPortalPayload,
-} from "./supplierPortalService.js";
+} from "../backend/supplierPortalService.js";
 import {
   getSyncRecord,
   getAllSyncRecords,
-} from "./supplierPortalSyncStore.js";
+} from "../backend/supplierPortalSyncStore.js";
 import {
   processSupplierUpdateWebhook,
   syncAcceptedOrdersFromAppB,
-} from "./millerUpdatesService.js";
+} from "../backend/millerUpdatesService.js";
 import {
   getAllMillerUpdates,
   getUnreadUpdatesCount,
@@ -49,13 +49,13 @@ import {
   markAllUpdatesAsRead,
   removeTestUpdates,
   clearAllMillerUpdates,
-} from "./millerUpdatesStore.js";
+} from "../backend/millerUpdatesStore.js";
 import {
   verifyFirebaseIdToken,
   getFirebaseAdminApp,
   mintFirebaseCustomToken,
-} from "./firebaseTokenVerifier.js";
-import { checkout, CheckoutConflict, InvalidCheckout } from './storeCheckout';
+} from "../backend/firebaseTokenVerifier.js";
+import { checkout, CheckoutConflict, InvalidCheckout } from '../backend/storeCheckout';
 import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
 import {
@@ -63,10 +63,10 @@ import {
   executeServerOrderCorrection,
   fetchServerOrderEditLogs,
   fetchServerPoLedgerLinkageReport,
-} from "./placedOrderCorrectionHandler.js";
+} from "../backend/placedOrderCorrectionHandler.js";
 import { handleBuyerMyOrdersRequest } from "../src/server/buyerMyOrdersHandler.js";
-import { TC_COMPANY_LOGO_BASE64 } from "./logoBase64.js";
-import { getBackendPreviewIsolationStatus } from "./firebaseAppletConfig.js";
+import { TC_COMPANY_LOGO_BASE64 } from "../backend/logoBase64.js";
+import { getBackendPreviewIsolationStatus } from "../backend/firebaseAppletConfig.js";
 import {
   isNotificationDryRunMode,
   isPreviewEnvironment,

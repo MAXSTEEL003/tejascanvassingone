@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import crypto from 'crypto';
-import { DEFAULT_FIREBASE_API_KEY, checkFirebaseUserAccountStatus } from '../api/firebaseTokenVerifier';
+import { DEFAULT_FIREBASE_API_KEY, checkFirebaseUserAccountStatus } from '../backend/firebaseTokenVerifier';
 import { generatePoPdfBase64, buildPoPdfDocument } from '../src/utils/poPdfGenerator';
 import { createSignedToken, verifySignedToken, verifyAdminRequest, hashPassword, verifyPassword } from '../api/index';
 

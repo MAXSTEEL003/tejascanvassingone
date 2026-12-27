@@ -1,6 +1,6 @@
 process.env.NODE_ENV = 'test';
 import { resolveSupplierProfile, isAuthenticSupplierEmail } from '../src/utils/poEmailTemplate';
-import { getTrackingRecord, isOrderAlreadySent } from '../api/poEmailTrackingStore';
+import { getTrackingRecord, isOrderAlreadySent } from '../backend/poEmailTrackingStore';
 
 async function runTests() {
   console.log("--- Starting PO Email & Supplier Resolution Tests ---");

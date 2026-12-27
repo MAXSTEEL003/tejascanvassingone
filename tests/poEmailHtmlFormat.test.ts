@@ -5,7 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { generateSupplierPOEmailHtml, TC_OFFICIAL_LOGO_URL } from '../src/utils/poEmailTemplate';
 import { buildPoPdfDocument, getPoPdfFileName, generatePoPdfBase64 } from '../src/utils/poPdfGenerator';
-import { buildMimeMessage } from '../api/gmailOAuthService';
+import { buildMimeMessage } from '../backend/gmailOAuthService';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);

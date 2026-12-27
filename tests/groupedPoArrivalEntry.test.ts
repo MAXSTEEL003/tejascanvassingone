@@ -7,7 +7,7 @@ import {
   resolveUniqueSubOrderIndex,
   getSubOrderCompositeKey,
 } from '../src/utils/arrivalOrderMerge';
-import { buildWebhookPlacedOrderPatch } from '../api/millerUpdatesService';
+import { buildWebhookPlacedOrderPatch } from '../backend/millerUpdatesService';
 
 function createMockTc5693Order() {
   return {

@@ -11,7 +11,7 @@ import {
   EXPECTED_FIREBASE_PROJECT_ID,
   getBackendPreviewIsolationStatus,
   resolveBackendFirebaseConfig,
-} from "../api/firebaseAppletConfig.js";
+} from "../backend/firebaseAppletConfig.js";
 import { resolveFrontendFirebaseConfig } from "../src/lib/firebaseAppletConfig.js";
 import {
   getExpectedFirebaseProjectId,
@@ -19,8 +19,8 @@ import {
   getLastFirebaseAdminInitError,
   resetFirebaseAdminInitStateForTest,
   validateAdminServiceAccountMatchesProject,
-} from "../api/firebaseTokenVerifier.js";
-import { sendEmailViaGmailApi } from "../api/gmailOAuthService.js";
+} from "../backend/firebaseTokenVerifier.js";
+import { sendEmailViaGmailApi } from "../backend/gmailOAuthService.js";
 import {
   NotificationReliabilityService,
   createInMemoryNotificationAdapter,
