@@ -63,7 +63,7 @@ async function check(browser, mobile, theme) {
   const width = mobile ? 390 : 1440;
   const height = mobile ? 844 : 900;
   const context = await browser.newContext({
-    viewport: { width, height }, isMobile: mobile, hasTouch: mobile, colorScheme: theme, serviceWorkers: 'block',
+    viewport: { width, height }, isMobile: mobile, hasTouch: mobile, colorScheme: theme === 'light' ? 'dark' : 'light', serviceWorkers: 'block',
   });
   try {
     let verified = false;
@@ -77,7 +77,7 @@ async function check(browser, mobile, theme) {
     });
     await context.addInitScript(({ origin, theme }) => {
       if (location.origin !== origin) return;
-      localStorage.setItem('theme', theme);
+      if (theme === 'dark') localStorage.setItem('theme', theme);
       localStorage.setItem('tejas_auth_token_v1', [btoa(JSON.stringify({alg:'HS256'})),
         btoa(JSON.stringify({role:'admin',sub:'review',username:'admin',exp:4102444800})),btoa('synthetic')].join('.'));
       localStorage.setItem('tejas_auth_user_v1', JSON.stringify({ role: 'admin', username: 'admin', name: 'Review Fixture', email: 'review@example.invalid' }));
@@ -122,6 +122,32 @@ async function check(browser, mobile, theme) {
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await mark.waitFor();
     await page.goto(origin + '/admin');
+    if (!mobile) {
+      // Navigate without unloading the About CSS chunk.
+      await page.goto(origin + '/about');
+      const trigger = page.getByLabel('Open sign in options');
+      await trigger.evaluate(el => el.click());
+      const close = page.getByRole('button', { name: 'Close dialog' });
+      await close.waitFor();
+      assert.equal(await close.evaluate(el => getComputedStyle(el).cursor), 'pointer');
+      await close.click();
+      await page.evaluate(() => {
+        history.pushState({}, '', '/admin');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+    }
+    const heading = page.getByRole('heading', { name: /Procurement & Orders/i }).first();
+    await heading.waitFor();
+    await expectTheme();
+    async function expectTheme() {
+      const isDark = theme === 'dark';
+      assert.equal(await page.evaluate(() => document.documentElement.classList.contains('dark')), isDark);
+      await page.waitForFunction(dark => {
+        const root = document.querySelector('[data-admin-portal="true"]');
+        const bg = root && getComputedStyle(root).backgroundColor;
+        return bg === (dark ? 'rgb(9, 9, 11)' : 'rgb(248, 250, 252)');
+      }, isDark, { timeout: 5000 });
+    }
     await checkWorkspaceHeader(page, width, height);
     const launch = page.getByRole('button', { name: 'Create Manual Order', exact: true }).filter({ visible: true }).first();
     await launch.click();
