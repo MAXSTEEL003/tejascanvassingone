@@ -137,6 +137,7 @@ function readCachedCollectionBackup(collectionName: string): any[] {
 
 async function fetchCollectionFromServerOnly(collectionName: string): Promise<any[]> {
   const snap = await getDocsFromServer(collection(db, collectionName));
+  if (collectionName === 'arrival_entries') return snap.docs.map(d => ({...d.data(), id: d.id}));
   const map = new Map<string, any>();
   snap.forEach(docSnap => {
     const rawId = docSnap.id.replace(/^#/, '');
@@ -256,7 +257,8 @@ export default function AnalyticsDashboard() {
         ]);
 
         const arrivalRes = buildArrivalDataset({
-          localSheets,
+          serverVerified: arrivalsOutcome.fromServer,
+          localSheets: arrivalsOutcome.fromServer ? [] : localSheets,
           cloudArrivals: Array.isArray(arrivalsOutcome.data) ? arrivalsOutcome.data : [],
           cloudSheetsMeta: Array.isArray(sheetsOutcome.data) ? sheetsOutcome.data : [],
           pattiRegistry,

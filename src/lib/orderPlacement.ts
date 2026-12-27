@@ -16,15 +16,21 @@ export class AlreadyPlacedError extends Error {}
 // before placing, even if the dashboard has stale or filtered orders.
 // Concurrent placements still serialize on the request documents below.
 async function rejectPlacedSources(db: Firestore, lines: Row[]) {
-  const normalize = (id: unknown) => String(id ?? '').trim().replace(/^#/, '').toLowerCase();
-  const ids = new Set(lines.map(line => normalize(line.id)));
+  const normalize = (id: unknown) =>
+    String(id ?? '')
+      .trim()
+      .replace(/^#/, '')
+      .toLowerCase();
+  const ids = new Set(lines.map((line) => normalize(line.id)));
   check(!ids.has('') && ids.size === lines.length);
   const existing = await getDocsFromServer(collection(db, 'placed_orders'));
   for (const po of existing.docs) {
     const originals = po.data().originalOrders ?? [];
     check(Array.isArray(originals));
-    if (originals.some(line => ids.has(normalize(line?.id)))) {
-      throw new AlreadyPlacedError(`A selected request is already on PO ${po.id}. Review it before placing another order.`);
+    if (originals.some((line) => ids.has(normalize(line?.id)))) {
+      throw new AlreadyPlacedError(
+        `A selected request is already on PO ${po.id}. Review it before placing another order.`,
+      );
     }
   }
 }
@@ -35,7 +41,25 @@ export async function placeGroup(db: Firestore, order: Row) {
   const lines: Row[] = order.originalOrders;
   check(lines.length && new Set(lines.map((r) => r.id)).size === lines.length);
   await rejectPlacedSources(db, lines);
-  const { newEntries } = buildAutoLinkedLedgerEntriesForOrder(order, []);
+  const { newEntries, canonicalOrder } = buildAutoLinkedLedgerEntriesForOrder(order, []);
+  check(
+    order.id &&
+      order.supplier?.trim() &&
+      lines.every(
+        (line, i) =>
+          line.buyer?.trim() &&
+          line.subOrderId &&
+          line.subOrderId === canonicalOrder.originalOrders[i].subOrderId &&
+          (!line.poNumber || line.poNumber === order.id),
+      ),
+    'Review the buyer, supplier and permanent sub-order references.',
+  );
+  check(!order.purchaseOrderNo || order.purchaseOrderNo === order.id);
+  check(!order.poNumber || order.poNumber === order.id);
+  check(
+    Math.abs(Number(order.qty) - lines.reduce((sum, line) => sum + Number(line.qty), 0)) < 0.000001,
+    'The grouped quantity does not match the selected lines.',
+  );
   check(
     newEntries.length === 2 * lines.length && new Set(newEntries.map((r) => r.id)).size === newEntries.length,
   );
@@ -55,7 +79,8 @@ export async function placeGroup(db: Firestore, order: Row) {
         line = lines[i];
       check(
         current &&
-          !current.convertedTo && !current.isArchived &&
+          !current.convertedTo &&
+          !current.isArchived &&
           ['Approved', 'Accepted', 'Awaiting Grouping'].includes(current.status),
       );
       check(!current.id || current.id === line.id);

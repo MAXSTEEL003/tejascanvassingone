@@ -1,3 +1,4 @@
+import { invoiceBalance, invoiceRows } from '../lib/invoiceBalance';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { 
@@ -42,7 +43,8 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds } from '../lib/utils';
 import { getVerifiedUserRole, performSecureLogout, getCurrentMillerName } from '../lib/auth';
-import { getCollectionDocs, setCollectionDoc, autoCreateArrivalEntryForIncomingLog } from '../lib/firebase';
+import { getCollectionDocs, setCollectionDoc, db } from '../lib/firebase';
+import { collection, getDocsFromServer } from 'firebase/firestore';
 import { OperationalPO, fetchOperationalOrders, formatQtl } from '../utils/orderOperations';
 import { generateSupplierPOA4PrintHtml, printPoDocument } from '../utils/poEmailTemplate';
 
@@ -210,6 +212,7 @@ export default function MillerPortalView() {
   // State: Operational Loadings
   const [operationalOrders, setOperationalOrders] = useState<OperationalPO[]>([]);
   // State: Arrival Entries / Payment Transactions
+  const [paymentsAvailable, setPaymentsAvailable] = useState(false);
   const [arrivalEntries, setArrivalEntries] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
@@ -301,7 +304,8 @@ export default function MillerPortalView() {
       const [cloudOrders, ops, cloudArrivals] = await Promise.all([
         getCollectionDocs('placed_orders').catch(() => []),
         fetchOperationalOrders(true).catch(() => []),
-        getCollectionDocs('arrival_entries').catch(() => [])
+        getDocsFromServer(collection(db, 'arrival_entries'))
+          .then(s => s.docs.map(d => ({ ...d.data(), id: d.id }))).catch(() => null)
       ]);
 
       if (Array.isArray(cloudOrders) && cloudOrders.length > 0) {
@@ -309,7 +313,8 @@ export default function MillerPortalView() {
         localStorage.setItem('placed_orders', JSON.stringify(cloudOrders));
       }
       setOperationalOrders(ops);
-      setArrivalEntries(cloudArrivals);
+      setPaymentsAvailable(cloudArrivals !== null);
+      setArrivalEntries(cloudArrivals ?? []);
     } catch (err) {
       console.warn('Notice loading miller data:', err);
     } finally {
@@ -345,7 +350,7 @@ export default function MillerPortalView() {
       if (deletedPlaced.has(oId)) return false;
 
       const oSup = String(o.supplier || o.supplierName || (o.originalOrders && o.originalOrders[0]?.supplier) || '').toLowerCase().trim();
-      return oSup === cleanMillName || oSup.includes(cleanMillName) || cleanMillName.includes(oSup);
+      return !!cleanMillName && oSup === cleanMillName;
     }).sort((a, b) => {
       const timeA = new Date(a.date || a.timestamp || 0).getTime();
       const timeB = new Date(b.date || b.timestamp || 0).getTime();
@@ -395,7 +400,7 @@ export default function MillerPortalView() {
     return operationalOrders.filter(po => {
       if (!po) return false;
       const s = String(po.supplier || '').toLowerCase().trim();
-      const isMyMill = s === cleanMill || s.includes(cleanMill) || cleanMill.includes(s);
+      const isMyMill = !!cleanMill && s === cleanMill;
       const isPending = (po.poQtl > po.arrivalQtl) || po.status === 'Pending Loading' || po.status === 'Partial Arrival' || po.arrivalQtl === 0;
       return isMyMill && isPending;
     });
@@ -414,21 +419,22 @@ export default function MillerPortalView() {
       qty: number;
       rate: number;
       amount: number;
+      paid: number;
+      due: number;
       isCleared: boolean;
       clearedDate?: string;
       chqNo?: string;
       daysPending?: number;
     }> = [];
 
-    arrivalEntries.forEach((r, idx) => {
+    invoiceRows(arrivalEntries).forEach((r, idx) => {
       if (!r) return;
-      const rMiller = String(r.millerName || '').toLowerCase().trim();
-      if (!rMiller.includes(cleanMill) && !cleanMill.includes(rMiller)) return;
+      const rMiller = String(r.millerName || r.supplier || '').toLowerCase().trim();
+      if (!rMiller || rMiller !== cleanMill) return;
 
       const qty = parseFloat(r.qty) || 0;
       const rate = parseFloat(r.rate) || 0;
-      const amount = parseFloat(r.amount || r.netAmt) || (qty * rate);
-      const isCleared = r.noOfDayRec === 'Cleared' || r.payment === 'Cleared';
+      const { net: amount, cleared: isCleared, paid, due } = invoiceBalance(r);
       const arrDate = r.date || '';
 
       let daysPending = 0;
@@ -444,7 +450,7 @@ export default function MillerPortalView() {
         buyer: r.partyName || r.buyer || 'Authorized Buyer',
         qty,
         rate,
-        amount,
+        amount, paid, due,
         isCleared,
         clearedDate: r.chqDt || r.date,
         chqNo: r.chqNo,
@@ -465,8 +471,8 @@ export default function MillerPortalView() {
     millPayments.forEach(p => {
       totalInvoiced += p.amount;
       totalQty += p.qty;
-      if (p.isCleared) totalCleared += p.amount;
-      else totalOutstanding += p.amount;
+      totalCleared += p.paid;
+      totalOutstanding += p.due;
     });
 
     return { totalInvoiced, totalCleared, totalOutstanding, totalQty };
@@ -1584,7 +1590,8 @@ export default function MillerPortalView() {
         )}
 
         {/* TAB 3: PAYMENTS & SETTLEMENT */}
-        {activeTab === 'payments' && (
+        {activeTab === 'payments' && !paymentsAvailable && <p role="alert">Payment data unavailable. Check access and refresh.</p>}
+        {activeTab === 'payments' && paymentsAvailable && (
           <div className="space-y-6">
             {/* Payment KPI Cards */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1669,7 +1676,7 @@ export default function MillerPortalView() {
                           ₹ {formatINR(p.rate)}
                         </td>
                         <td className="py-3 px-4 text-right font-black text-on-surface font-sans text-sm">
-                          ₹ {formatINR(p.amount)}
+                          ₹ {formatINR(p.amount)}{!p.isCleared && p.paid > 0 && <span> · ₹ {formatINR(p.due)} due</span>}
                         </td>
                         <td className="py-3 px-4 text-center">
                           {p.isCleared ? (

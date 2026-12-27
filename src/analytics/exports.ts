@@ -67,8 +67,8 @@ export function exportArrivalAnalyticsExcel(
     { Metric: 'Arrival Transactions', Value: snapshot.executive.transactionCount },
     { Metric: 'Weighted Avg Rate (INR/QTL)', Value: snapshot.executive.weightedAvgRate !== null ? Math.round(snapshot.executive.weightedAvgRate) : 'Data unavailable' },
     { Metric: 'Verified Brokerage Income (INR)', Value: snapshot.executive.hasVerifiedBrokerage ? Math.round(snapshot.executive.brokerageEarned ?? 0) : 'Not configured / No verified brokerage records' },
-    { Metric: 'Cleared Settlements (INR)', Value: Math.round(snapshot.payments.clearedAmount) },
-    { Metric: 'Outstanding Payments (INR)', Value: Math.round(snapshot.payments.outstandingAmount) },
+    { Metric: 'Cleared Settlements (INR)', Value: Number(snapshot.payments.clearedAmount.toFixed(2)) },
+    { Metric: 'Outstanding Payments (INR)', Value: Number(snapshot.payments.outstandingAmount.toFixed(2)) },
   ];
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), 'Executive Summary');
 
@@ -83,7 +83,9 @@ export function exportArrivalAnalyticsExcel(
     'Volume (QTL)': a.qty,
     'Rate (INR/QTL)': a.rate,
     'Actual Trade Value (INR)': Math.round(a.grossAmount),
-    'Net Settlement (INR)': Math.round(a.netAmount),
+    'Net Settlement (INR)': a.netAmount,
+    'Paid (INR)': a.isCleared ? a.netAmount : (a.partialPaid ?? 0),
+    'Outstanding (INR)': a.isCleared ? 0 : Number((a.netAmount - (a.partialPaid ?? 0)).toFixed(2)),
     'Verified Brokerage (INR)': a.hasVerifiedBrokerage ? a.verifiedBrokerageAmount : '',
     'Payment Status': a.paymentStatus,
     'Age / Settled Days': a.daysPendingOrSettled ?? '',
@@ -101,7 +103,7 @@ export function exportArrivalAnalyticsExcel(
     'Preferred Varieties': b.preferredVarieties.slice(0, 3).map(v => `${v.variety} (${v.qty} QTL)`).join(', '),
     'Top Supplier': b.topSuppliers[0]?.supplierName || '—',
     'Last Transaction': b.lastTransactionDate || '—',
-    'Outstanding Payment (INR)': Math.round(b.outstandingAmount),
+    'Outstanding Payment (INR)': Number(b.outstandingAmount.toFixed(2)),
   }));
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(buyerRows), 'Buyer Intelligence');
 
@@ -150,7 +152,9 @@ export function exportSingleBuyerExcel(buyer: BuyerProfileSummary, periodLabel: 
     'QTL': t.qty,
     'Rate (INR)': t.rate,
     'Trade Value (INR)': Math.round(t.grossAmount),
-    'Net Amount (INR)': Math.round(t.netAmount),
+    'Net Amount (INR)': t.netAmount,
+    'Paid (INR)': t.isCleared ? t.netAmount : (t.partialPaid ?? 0),
+    'Outstanding (INR)': t.isCleared ? 0 : Number((t.netAmount - (t.partialPaid ?? 0)).toFixed(2)),
     'Status': t.paymentStatus,
     'Days': t.daysPendingOrSettled ?? '',
     'PO Ref': t.linkedPoNumber || 'Non-PO Arrival',

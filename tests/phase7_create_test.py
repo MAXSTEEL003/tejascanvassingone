@@ -3,6 +3,7 @@ import os
 import re
 import sys
 import unittest
+from unittest.mock import patch
 from copy import deepcopy
 from pathlib import Path
 from urllib.error import HTTPError
@@ -107,6 +108,14 @@ def advance(docs, change=None):
 
 
 class Create(unittest.TestCase):
+    def test_cancelled_batch(self):
+        with patch.object(sys, 'argv', ['ledger_create.py', '--create-125']), patch.object(ledger, 'access_token') as token:
+            with self.assertRaisesRegex(SystemExit, 'Cancelled repair'):
+                ledger.main()
+            token.assert_not_called()
+            with self.assertRaisesRegex(ValueError, 'Verification only'):
+                ledger.google()('commit', {})
+
     def test_prepare(self):
         docs = fixture()
         for d in docs:

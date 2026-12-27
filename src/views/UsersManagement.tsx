@@ -1,3 +1,4 @@
+import { buyerInvoices, invoiceBalance, invoiceRows, partyKey } from '../lib/invoiceBalance';
 import { 
   ShieldCheck, 
   UserPlus, 
@@ -34,7 +35,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { cn, formatINR } from '../lib/utils';
 import { getCollectionDocs, syncCollection, auth, setCollectionDoc, deleteCollectionDoc, db, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
-import { collection, onSnapshot } from 'firebase/firestore';
+import { collection, getDocsFromServer, onSnapshot } from 'firebase/firestore';
 import { fetchAdmin, manageEmployeeServer } from '../lib/auth';
 import ExcelMerchantImportModal from '../components/ExcelMerchantImportModal';
 import merchantsDirectory from '../data/merchants_directory.json';
@@ -262,7 +263,7 @@ export default function UsersManagement() {
 
   // Lists for calculations
   const [allOrders, setAllOrders] = useState<any[]>([]);
-  const [allArrivals, setAllArrivals] = useState<any[]>([]);
+  const [allArrivals, setAllArrivals] = useState<any[] | null>(null);
 
   // Password visibility controls for employee management and buyer store profiles
   const [showEmployeePassword, setShowEmployeePassword] = useState(false);
@@ -629,46 +630,10 @@ export default function UsersManagement() {
 
       setAllOrders([...uniqueRequests, ...uniquePlaced]);
 
-      // Load physical arrivals
-      const localArrivals = JSON.parse(localStorage.getItem('arrival_entry_data_v4') || '[]');
-      const cloudArrivals = await getCollectionDocs('arrival_entries').catch(() => []);
-      
-      let finalArr = [...localArrivals];
-      if (cloudArrivals && cloudArrivals.length > 0) {
-        const grid = Array(Math.max(30, cloudArrivals.length, localArrivals.length)).fill(0).map((_, i) => {
-          return localArrivals[i] || {};
-        });
-        cloudArrivals.forEach(row => {
-          const idx = parseInt(row.id?.replace('row-', '') || '');
-          if (!isNaN(idx) && idx >= 0) {
-            const { id, ...cloudRow } = row;
-            const localRow = grid[idx];
-
-            const isCloudReal = !!(cloudRow.partyName || cloudRow.millerName || cloudRow.billNo);
-            const isLocalReal = !!(localRow && (localRow.partyName || localRow.millerName || localRow.billNo));
-
-            let shouldOverwrite = false;
-            if (!isLocalReal && isCloudReal) {
-              shouldOverwrite = true;
-            } else if (isLocalReal && isCloudReal) {
-              const localTime = localRow.lastUpdated ? new Date(localRow.lastUpdated).getTime() : 0;
-              const cloudTime = cloudRow.lastUpdated ? new Date(cloudRow.lastUpdated).getTime() : 0;
-              if (cloudTime > localTime || !localRow.lastUpdated) {
-                shouldOverwrite = true;
-              }
-            } else if (!isLocalReal && !isCloudReal) {
-              shouldOverwrite = true;
-            }
-
-            if (shouldOverwrite) {
-              grid[idx] = row;
-            }
-          }
-        });
-        finalArr = grid.filter(g => g && Object.keys(g).length > 0);
-      }
-      setAllArrivals(finalArr);
+      const snapshot = await getDocsFromServer(collection(db, 'arrival_entries'));
+      setAllArrivals(invoiceRows(snapshot.docs.map(d => ({ ...d.data(), id: d.id }))));
     } catch (e) {
+      setAllArrivals(null);
       console.error("Error loading user pipeline metrics:", e);
     }
   };
@@ -1161,21 +1126,27 @@ export default function UsersManagement() {
     // 1. Pending orders
     // We look for any order that matches buyer name or supplier name and is not completely arrived/settled
     const pendingOrders = allOrders.filter(o => {
-      const bMatch = o.buyer && o.buyer.trim().toUpperCase().includes(nameUpper);
-      const sMatch = o.supplier && o.supplier.trim().toUpperCase().includes(nameUpper);
+      const bMatch = o.buyer && partyKey(o.buyer) === partyKey(nameUpper);
+      const sMatch = o.supplier && partyKey(o.supplier) === partyKey(nameUpper);
       const isNotSettled = o.status !== 'Arrived' && o.status !== 'Settled' && o.status !== 'Cleared';
       return (bMatch || sMatch) && isNotSettled;
     });
 
-    // 2. Pending payments (from arrival_entries)
-    // We look for any unchecked/uncleared arrivals where partyName or millerName matches stakeholder name
-    const pendingPayments = allArrivals.map((row, index) => {
-      const bMatch = row.partyName && row.partyName.trim().toUpperCase().includes(nameUpper);
-      const sMatch = row.millerName && row.millerName.trim().toUpperCase().includes(nameUpper);
-      const isUncleared = row.noOfDayRec !== 'Cleared';
-      
-        if ((bMatch || sMatch) && isUncleared && row.qty) {
-          const amt = parseFloat(row.netAmt) || parseFloat(row.amount) || ((parseFloat(row.qty) || 0) * (parseFloat(row.rate) || 0)) || 0;
+    let unavailable = !allArrivals;
+    let linked: any[] = [];
+    try {
+      if (activeTab === 'buyers') {
+        linked = buyerInvoices(allArrivals ?? [], selectedUser.name, selectedUser.buyerId || selectedUser.id);
+      } else if (activeTab === 'suppliers') {
+        linked = (allArrivals ?? []).filter(row => partyKey(selectedUser.name) &&
+          partyKey(row.millerName || row.supplier) === partyKey(selectedUser.name));
+      }
+    } catch {
+      unavailable = true;
+    }
+    const pendingPayments = linked.map((row, index) => {
+        const { due: amt } = invoiceBalance(row);
+        if (amt > 0) {
           const cleanBillId = row.billNo 
             ? String(row.billNo).trim().replace(/^(bill[-.\s]*|bil[-.\s]*|tc[-.\s]*|invoice[-.\s]*)/i, '') 
             : `ARR-${index + 1001}`;
@@ -1204,11 +1175,11 @@ export default function UsersManagement() {
 
     return {
       pendingOrders,
-      pendingPayments,
+      unavailable, pendingPayments,
       orderTotal,
       paymentTotal
     };
-  }, [selectedUser, allOrders, allArrivals]);
+  }, [selectedUser, allOrders, allArrivals, activeTab]);
 
   const pendingBuyerCount = (stakeholders.buyers || []).filter(
     (b: any) => b && (b.status === 'Pending Approval' || b.status === 'pending')
@@ -2624,11 +2595,11 @@ export default function UsersManagement() {
                             Outstanding Payouts
                           </h4>
                           <span className="text-[10px] font-black text-rose-600 bg-rose-50 dark:bg-rose-950/20 px-2 py-0.5 rounded-full select-all">
-                            ₹ {formatINR(userMetrics.paymentTotal)}
+                            {userMetrics.unavailable ? 'Unavailable' : '₹ ' + formatINR(userMetrics.paymentTotal)}
                           </span>
                         </div>
 
-                        {userMetrics.pendingPayments.length === 0 ? (
+                        {userMetrics.unavailable ? <p role="alert">Verify arrival access and buyer identity before using this balance.</p> : userMetrics.pendingPayments.length === 0 ? (
                           <div className="p-4 bg-surface-container/30 border border-dashed border-outline-variant/30 rounded-2xl text-center text-[11px] text-secondary font-medium">
                             All arrival shipments settled. No outstanding invoices.
                           </div>

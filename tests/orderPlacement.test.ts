@@ -1,3 +1,4 @@
+import { recordRedirect } from '../src/lib/recordRedirect';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -97,18 +98,59 @@ async function test() {
     assert.equal((await read(req, lines[0].id))?.status, 'Pending Approval');
     assert.equal(await read(po, group.id), undefined);
     for (const l of lines) await setDoc(doc(db, req, l.id), l);
+    // Reject the final supplier write after all reads. The emulator must roll back
+    // the PO, the three previous ledger writes and both source conversions.
+    const denied = await initializeTestEnvironment({
+      projectId: 'demo-tejas-last-ledger',
+      firestore: {
+        host,
+        port: Number(port),
+        rules: `rules_version = '2';
+        service cloud.firestore { match /databases/{database}/documents {
+          match /{kind}/{id} {
+            allow read: if true;
+            allow write: if kind != 'ledgers' || request.resource.data.partyType != 'Supplier'
+              || request.resource.data.subOrderId != '${lines[1].id}';
+          }
+        }}`,
+      },
+    });
+    try {
+      const testDb = denied.unauthenticatedContext().firestore() as unknown as Firestore;
+      for (const line of lines) await setDoc(doc(testDb, req, line.id), line);
+      await assert.rejects(placeGroup(testDb, group), { code: 'permission-denied' });
+      for (const kind of [po, 'ledgers']) assert.equal((await getDocs(collection(testDb, kind))).size, 0);
+      for (const line of lines) assert.deepEqual((await getDoc(doc(testDb, req, line.id))).data(), line);
+      console.log('PASS final supplier denial rolls back the entire placement');
+    } finally {
+      await denied.cleanup();
+    }
+    await assert.rejects(placeGroup(db, { ...group, qty: 31 }), /grouped quantity/);
+    await assert.rejects(
+      placeGroup(db, {
+        ...group,
+        originalOrders: [lines[0], { ...lines[1], subOrderId: lines[0].subOrderId }],
+      }),
+    );
     const occupied = { ...group, id: 'TC-TAKEN2' };
     await setDoc(doc(db, po, occupied.id), { notes: 'preserve' });
     await assert.rejects(placeGroup(db, occupied));
     assert.deepEqual(await read(po, occupied.id), { notes: 'preserve' });
     const historical = { ...lines[0], id: 'legacy-source' };
     await setDoc(doc(db, req, historical.id), historical);
-    await env.withSecurityRulesDisabled(async ctx => {
-      await ctx.firestore().collection(po).doc(occupied.id).update({
-        originalOrders: [{ ...historical, id: '#LEGACY-SOURCE' }],
-      });
+    await env.withSecurityRulesDisabled(async (ctx) => {
+      await ctx
+        .firestore()
+        .collection(po)
+        .doc(occupied.id)
+        .update({
+          originalOrders: [{ ...historical, id: '#LEGACY-SOURCE' }],
+        });
     });
-    await assert.rejects(placeGroup(db, { ...group, originalOrders: [historical, lines[1]] }), /already on PO/);
+    await assert.rejects(
+      placeGroup(db, { ...group, originalOrders: [historical, lines[1]] }),
+      /already on PO/,
+    );
     assert.deepEqual(await read(req, historical.id), historical);
     assert.equal((await all('ledgers')).length, 0);
     assert.equal(await read(po, group.id), undefined);
@@ -193,6 +235,48 @@ async function test() {
     assert.equal(single.rows[0].amount, '40000.00');
     assert.equal(single.ledgers.length, 2);
     assert.equal(single.order.status, 'Arrived');
+    const redirectId = 'TC-REDIRECT';
+    const redirectGroup = {
+      ...group,
+      id: redirectId,
+      originalOrders: lines.map((r) => ({ ...r, id: 'X' + r.id, subOrderId: 'X' + r.id })),
+    };
+    for (const line of redirectGroup.originalOrders) await setDoc(doc(db, req, line.id), line);
+    await placeGroup(db, redirectGroup);
+    const beforeRedirect = await all('ledgers');
+    const first = redirectGroup.originalOrders[0];
+    const redirect = {
+      id: 'LFT-demo',
+      orderId: redirectId,
+      scope: 'suborders',
+      selectedSubOrderIds: [first.id],
+      timestamp: '2026-01-06',
+      shopName: 'New recipient',
+      newBillNo: 'LFT-1',
+      rate: 4000,
+      qtls: 10,
+    };
+    const priorCount = (await all('arrival_entries')).length;
+    const attemptsRedirect = await Promise.allSettled([
+      recordRedirect(db, redirectGroup, redirect),
+      recordRedirect(db, redirectGroup, { ...redirect, id: 'LFT-race' }),
+    ]);
+    assert.equal(attemptsRedirect.filter((r) => r.status === 'fulfilled').length, 1);
+    assert.equal((await all('lifting_entries')).length, 1);
+    assert.deepEqual(await all('ledgers'), beforeRedirect);
+    assert.equal((await all('arrival_entries')).length, priorCount);
+    const redirected = await read(po, redirectId);
+    assert.equal(redirected?.originalOrders[0].redirectedTo, redirect.shopName);
+    assert.deepEqual(redirected?.originalOrders[1], redirectGroup.originalOrders[1]);
+    const received = await receiveOrder(db, redirectId, {
+      ...singleOptions,
+      updates: [{ targetKey: first.id, id: first.id, arrivedQty: 10, settledRate: 4000, billNo: 'LFT-1' }],
+    });
+    assert.equal(received.rows[0].partyName, redirect.shopName);
+    assert.equal(received.rows[0].buyerId, undefined);
+    await assert.rejects(recordRedirect(db, received.order, { ...redirect, id: 'LFT-late' }));
+    assert.equal((await all('arrival_entries')).length, priorCount + 1);
+    console.log('PASS selected redirect recorded once, billed only at receipt');
     console.log(
       'PASS atomic arrivals, failed links, partial quantities, shared bills and preserved ledger totals',
     );

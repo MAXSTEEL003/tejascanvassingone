@@ -86,7 +86,16 @@ export async function receiveOrder(
         ...(subId ? { subOrderId: subId } : {}),
         lastUpdated: Date.now(),
       };
+      const redirected = target.redirectedTo || target.redirectedShop || target.currentShop;
       if (extra.existing) {
+        check(
+          !redirected ||
+            (String(current?.partyName || '')
+              .trim()
+              .toUpperCase() === String(redirected).trim().toUpperCase() &&
+              !current?.buyerId),
+          'Review the recipient before linking this redirected invoice.',
+        );
         check(
           current &&
             !current.purchaseOrderNo &&
@@ -105,7 +114,6 @@ export async function receiveOrder(
         check(!current, 'Arrival already exists. Refresh before retrying.');
         const lhPerQtl = spec.lhAccepted ? Number(spec.lhPerQtl || 0) : 0;
         const lh = Math.round(qty * lhPerQtl);
-        const redirected = target.redirectedTo || target.redirectedShop || target.currentShop;
         const millerName = target.supplier || order.supplier || target.seller || '';
         rows.push({
           ...link,

@@ -1,3 +1,5 @@
+import { invoiceBalance, invoiceRows } from '../lib/invoiceBalance';
+import { collection, getDocsFromServer } from 'firebase/firestore';
 import { confirmed, SettlementError } from '../lib/settlement';
 import React, { useState, useEffect, useCallback, useMemo, memo } from 'react';
 import {
@@ -688,7 +690,9 @@ export default function PaymentTracking() {
   }, []);
 
   const writing = React.useRef(false);
+  const loadVersion = React.useRef(0);
   const loadData = useCallback(async () => {
+    const request = ++loadVersion.current;
     setRecordsStatus('syncing');
     try {
       // 1. Fetch live and local placed orders
@@ -698,52 +702,18 @@ export default function PaymentTracking() {
       const uniquePlaced = Array.from(new Map(combinedPlaced.map(item => [item.id, item])).values());
       setPlacedOrders(uniquePlaced);
 
-      // 2. Fetch live and local arrival sheets
-      let rawLocalSheets: ArrivalSheet[] = [];
-      try {
-        const stored = localStorage.getItem('arrival_entry_sheets_v4');
-        if (stored) {
-          rawLocalSheets = JSON.parse(stored);
-        }
-      } catch { }
-
-      // Fallback: if arrival_entry_sheets_v4 is empty, check arrival_entry_data_v4
-      if (!rawLocalSheets || rawLocalSheets.length === 0) {
-        try {
-          const singleSheetData = JSON.parse(localStorage.getItem('arrival_entry_data_v4') || '[]');
-          if (Array.isArray(singleSheetData) && singleSheetData.length > 0) {
-            rawLocalSheets = [{
-              id: 'sheet-running-month',
-              name: getCurrentMonthYearSheetName(),
-              data: singleSheetData
-            }];
-          }
-        } catch { }
-      }
-
-      const [cloudArrival, cloudSheetsMeta] = await Promise.all([
-        getCollectionDocs('arrival_entries').catch(() => []),
-        getCollectionDocs('arrival_sheets').catch(() => [])
+      // Collections and reminders must use committed arrivals only. Leave unsynced sheets intact.
+      const [snapshot, cloudSheetsMeta] = await Promise.all([
+        getDocsFromServer(collection(db, 'arrival_entries')),
+        getCollectionDocs('arrival_sheets')
       ]);
-
-      // Organize all arrival records into month sheets using the official organizeArrivalSheetsByMonth
-      const organized = organizeArrivalSheetsByMonth(
-        rawLocalSheets,
-        cloudArrival,
-        40,
-        undefined,
-        cloudSheetsMeta
-      );
-      const sheetsList = organized.sheets;
-      setAllSheets(sheetsList);
-
-      // Update localStorage so arrival_entry_sheets_v4 is consistent
-      try {
-        localStorage.setItem('arrival_entry_sheets_v4', JSON.stringify(sheetsList));
-      } catch { }
-
+      const arrivals = invoiceRows(snapshot.docs.map(d => ({ ...d.data(), id: d.id })));
+      const organized = organizeArrivalSheetsByMonth([], arrivals, 40, undefined, cloudSheetsMeta);
+      if (request !== loadVersion.current) return;
+      setAllSheets(organized.sheets);
       setRecordsStatus('ready');
     } catch (err) {
+      if (request !== loadVersion.current) return;
       console.error("Failed to load pipeline records:", err);
       setRecordsStatus('error');
     }
@@ -843,13 +813,11 @@ export default function PaymentTracking() {
         if (rPo && rParty && deletedArrivalIds.has(`${rPo}_${rParty}`)) return null;
 
         const matchingOrder = linkedOrder(row, placedOrders);
-        const isCleared = confirmed(row);
-        const calculatedNet = !isCleared && row.paymentBaseline && row.outstanding != null
-          ? Number(row.outstanding)
-          : parseFloat(row.netAmt) || parseFloat(row.amount) || (Number(row.qty) * Number(row.rate)) || 0;
+        const { cleared: isCleared, net, due, paid } = invoiceBalance(row);
+        const calculatedNet = isCleared ? net : due;
         const resolvedChqDt = extractChequeDate(row);
         const resolvedChqNo = extractChequeNumber(row);
-        const resolvedChqAm = extractChequeAmount(row);
+        const resolvedChqAm = row.paymentBaseline ? paid : extractChequeAmount(row);
         const resolvedBank = extractBankName(row);
 
         const daysCount = calculatePendingDays(row, isCleared, resolvedChqDt);
@@ -890,7 +858,7 @@ export default function PaymentTracking() {
         }
 
         const rowBillStr = String(row?.billNo ?? '').trim();
-        const rowParty = String(row?.partyName || matchingOrder?.buyer || '').trim();
+        const rowParty = String(row?.partyName || row?.buyer || '').trim();
         const hasLftInBill = rowBillStr.includes('-LFT') || rowBillStr.startsWith('LFT-');
 
         // Check if there is an explicit redirection to a DIFFERENT party
@@ -901,7 +869,8 @@ export default function PaymentTracking() {
 
         // 1. Direct sub-order lifting on matchingOrder
         if (matchingOrder?.originalOrders && Array.isArray(matchingOrder.originalOrders)) {
-          const matchedSub = matchingOrder.originalOrders.find((so: any) => 
+          const matchedSub = matchingOrder.originalOrders.find((so: any) =>
+            row.subOrderId ? [so.id, so.subOrderId].includes(row.subOrderId) :
             String(so.buyer || '').trim().toLowerCase() === rowParty.toLowerCase() ||
             (so.redirectedTo && String(so.redirectedTo).trim().toLowerCase() === rowParty.toLowerCase())
           );
@@ -962,7 +931,8 @@ export default function PaymentTracking() {
         }
 
         // Primary buyer name to collect payment from
-        const resolvedBuyer = isLifted && redirectedShop ? redirectedShop : (rowParty || 'Not Assigned');
+        const resolvedBuyer = rowParty || 'Not Assigned';
+        if (redirectedShop && redirectedShop.toLowerCase() !== rowParty.toLowerCase()) originalBuyer = '';
         if (!originalBuyer || (resolvedBuyer && originalBuyer.toLowerCase().trim() === resolvedBuyer.toLowerCase().trim())) {
           isLifted = false;
           originalBuyer = '';
@@ -1246,6 +1216,8 @@ export default function PaymentTracking() {
 
   const saveTransaction = async (txn: any, kind: 'pay' | 'reverse' | 'delete') => {
     if (!txn || writing.current) return;
+    if (recordsStatus !== 'ready') return window.alert('Refresh arrivals before editing payments.');
+    ++loadVersion.current;
     writing.current = true;
     setRecordsStatus('syncing');
     let committed = false;
@@ -1305,7 +1277,7 @@ export default function PaymentTracking() {
       "BUYER NAME (PARTY)",
       "SUPPLIER NAME (MILLER)",
       "BUYER LOCATION",
-      "TOTAL AMOUNT",
+      "NET INVOICE", "PAID", "OUTSTANDING",
       "PENDING OUTSTANDING DAYS",
       "PAYMENT STATUS"
     ];
@@ -1321,7 +1293,9 @@ export default function PaymentTracking() {
           `"${t.buyer}"`,
           `"${t.supplier}"`,
           location,
-          `₹${t.amount}`,
+          invoiceBalance(t.rawRow).net,
+          invoiceBalance(t.rawRow).paid,
+          invoiceBalance(t.rawRow).due,
           outstanding,
           t.status
         ].join(",");

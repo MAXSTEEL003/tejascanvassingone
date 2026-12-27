@@ -1,3 +1,4 @@
+import { invoiceBalance, money } from '../lib/invoiceBalance';
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   X,
@@ -74,7 +75,8 @@ export default function ArrivalPaymentModal({
   const rawQty = parseFloat(row?.qty) || 0;
   const rawRate = parseFloat(row?.rate) || 0;
   const rawGross = parseFloat(String(row?.amount).replace(/,/g, '')) || (rawQty * rawRate) || 0;
-  const rawNet = parseFloat(String(row?.netAmt).replace(/,/g, '')) || rawGross;
+  const balance = invoiceBalance(row ?? {});
+  const rawNet = balance.due;
 
   // Form States
   const [paymentAmount, setPaymentAmount] = useState<string>('');
@@ -93,7 +95,7 @@ export default function ArrivalPaymentModal({
   // Sync state whenever modal opens or row changes
   useEffect(() => {
     if (row && isOpen) {
-      setPaymentAmount(String(row.paymentBaseline ? row.outstanding : rawNet));
+      setPaymentAmount(String(rawNet));
       setPaymentDate(row.chqDt ? String(row.chqDt) : new Date().toISOString().split('T')[0]);
       setRefNo(row.chqNo ? String(row.chqNo) : '');
       setBankName(row.bank ? String(row.bank) : '');
@@ -124,12 +126,14 @@ export default function ArrivalPaymentModal({
     const d = parseFloat(diffIn) || 0;
     const l = parseFloat(lh) || 0;
     const c = parseFloat(cc) || 0;
-    return Math.max(0, rawGross - l - c - t - s - d - (row?.paymentBaseline ? Number(row.chqAm) : 0));
-  }, [row, rawGross, shortage, tds, diffIn, lh, cc]);
+    const previous = [row?.lh, row?.cc, row?.tds, row?.shortage, row?.diffIn]
+      .reduce((sum, v) => sum + money(v), 0);
+    return Math.max(0, Math.round((rawNet + previous - l - c - t - s - d) * 100) / 100);
+  }, [row, rawNet, shortage, tds, diffIn, lh, cc]);
 
   if (!isOpen || !row) return null;
 
-  const isAlreadyCleared = /^(cleared|clear|paid)$/i.test(String(row.noOfDayRec || '').trim());
+  const isAlreadyCleared = balance.cleared;
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();

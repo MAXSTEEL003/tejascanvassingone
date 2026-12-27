@@ -1,3 +1,4 @@
+import { invoiceBalance, invoiceRows } from '../lib/invoiceBalance';
 import { acknowledgeDrafts, commitDrafts, type Draft } from '../lib/arrivalWrites';
 import { auth } from '../lib/firebase';
 import { SettlementError } from '../lib/settlement';
@@ -50,7 +51,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { useNavigate } from 'react-router-dom';
 import { getVerifiedUserRole } from '../lib/auth';
 import { cn, formatINR, getRegisteredSuppliers, getRegisteredBuyerNames, getRegisteredBuyers, sanitizeSupplierName, addDeletedSheetIds, getDeletedSheetIds } from '../lib/utils';
-import { getCollectionDocs, setCollectionDoc, deleteCollectionDoc, db, invalidateCollectionCache, autoCreateArrivalEntryForIncomingLog } from '../lib/firebase';
+import { getCollectionDocs, setCollectionDoc, deleteCollectionDoc, db, invalidateCollectionCache } from '../lib/firebase';
 import { doc, getDoc } from 'firebase/firestore';
 import BillPhotoModal from '../components/BillPhotoModal';
 import ArrivalPaymentModal, { PaymentEntryData } from '../components/ArrivalPaymentModal';
@@ -807,67 +808,7 @@ export default function ArrivalEntry() {
             }
           });
 
-          // Reconcile any arrived orders from placed_orders that might be missing from the sheets
-          try {
-            const deletedArrivalIds = getDeletedArrivalIds();
-            const rawPlaced = localStorage.getItem('placed_orders');
-            const placedList: any[] = rawPlaced ? JSON.parse(rawPlaced) : [];
-            if (Array.isArray(placedList) && placedList.length > 0) {
-              placedList.forEach((order: any) => {
-                if (!order) return;
-                const poId = String(order.id || '').trim().toLowerCase().replace(/^#/, '');
-                const hasSubs = Array.isArray(order.originalOrders) && order.originalOrders.length > 0;
-                if (hasSubs) {
-                  order.originalOrders.forEach((sub: any, sIdx: number) => {
-                    const isSubArrived = Boolean(sub.isArrived === true || sub.status === 'Arrived');
-                    const subBill = (sub.actualSupplierBillNo || sub.billNo || '').trim();
-                    const subId = String(sub.id || sub.supplierSubOrderNo || `sub-${sIdx}`).trim().toLowerCase();
-                    const subParty = String(sub.buyer || order.buyer || '').trim().toLowerCase();
-
-                    // CRITICAL: Skip any sub-order or bill that was deleted by the user!
-                    if (deletedArrivalIds.has(subId)) return;
-                    if (subBill && deletedArrivalIds.has(subBill.toLowerCase())) return;
-                    if (poId && subBill && deletedArrivalIds.has(`${poId}_${subBill.toLowerCase()}`)) return;
-                    if (poId && subId && deletedArrivalIds.has(`${poId}_${subId}`)) return;
-                    if (poId && subParty && deletedArrivalIds.has(`${poId}_${subParty}`)) return;
-
-                    if (isSubArrived && subBill) {
-                      const exists = organized.sheets.some(s => 
-                        Array.isArray(s.data) && s.data.some(r => 
-                          isMeaningfulRow(r) && canonical(r.mainPoNo || r.purchaseOrderNo).toLowerCase() === poId &&
-                          !!r.subOrderId && String(r.subOrderId).toLowerCase() === subId
-                        )
-                      );
-                      if (!exists) {
-                        autoCreateArrivalEntryForIncomingLog(order.id, order, undefined, undefined, { [sub.id || `sub-${sIdx}`]: subBill }, undefined, sub.id || `sub-${sIdx}`).catch(() => {});
-                      }
-                    }
-                  });
-                } else if (order.status === 'Arrived' && (order.actualSupplierBillNo || order.billNo)) {
-                  const bill = (order.actualSupplierBillNo || order.billNo).trim();
-                  const party = String(order.buyer || '').trim().toLowerCase();
-
-                  // CRITICAL: Skip any order or bill that was deleted by the user!
-                  if (poId && deletedArrivalIds.has(poId)) return;
-                  if (bill && deletedArrivalIds.has(bill.toLowerCase())) return;
-                  if (poId && bill && deletedArrivalIds.has(`${poId}_${bill.toLowerCase()}`)) return;
-                  if (poId && party && deletedArrivalIds.has(`${poId}_${party}`)) return;
-
-                  const exists = organized.sheets.some(s => 
-                    Array.isArray(s.data) && s.data.some(r => 
-                      isMeaningfulRow(r) && canonical(r.mainPoNo || r.purchaseOrderNo).toLowerCase() === poId
-                    )
-                  );
-                  if (!exists) {
-                    autoCreateArrivalEntryForIncomingLog(order.id, order, undefined, undefined, bill).catch(() => {});
-                  }
-                }
-              });
-            }
-          } catch (reconcileErr) {
-            console.warn("Error reconciling arrived orders:", reconcileErr);
-          }
-
+          // Reading a sheet must never create historical invoices or undo deletions.
           return organized.sheets;
         });
       } catch (e) {
@@ -1422,9 +1363,9 @@ export default function ArrivalEntry() {
 
     // 6. Quick Control: Status
     if (quickStatus === 'Not Cleared') {
-      result = result.filter(row => !/^(cleared|clear|paid)$/i.test(String(row?.noOfDayRec || '').trim()));
+      result = result.filter(row => !invoiceBalance(row ?? {}).cleared);
     } else if (quickStatus === 'Cleared') {
-      result = result.filter(row => /^(cleared|clear|paid)$/i.test(String(row?.noOfDayRec || '').trim()));
+      result = result.filter(row => invoiceBalance(row ?? {}).cleared);
     }
 
     // 7. Quick Control: Days Pending
@@ -2645,7 +2586,7 @@ export default function ArrivalEntry() {
           if (col.type === 'date' && val) {
             val = formatDateDisplay(val);
           } else if (col.id === 'noOfDayRec') {
-            const isCleared = /^(cleared|clear|paid)$/i.test(String(row?.noOfDayRec || '').trim());
+            const isCleared = invoiceBalance(row ?? {}).cleared;
             if (isCleared) {
               val = 'Cleared';
             } else if (row && row.date && isValidDate(row.date)) {
@@ -2654,7 +2595,7 @@ export default function ArrivalEntry() {
               val = 'Not Cleared';
             }
           } else if (col.id === 'noOfDays') {
-            const isCleared = /^(cleared|clear|paid)$/i.test(String(row?.noOfDayRec || '').trim());
+            const isCleared = invoiceBalance(row ?? {}).cleared;
             if (!isCleared && row && row.date && isValidDate(row.date)) {
               val = `${getDaysPendingNum(row)} Days`;
             }
@@ -2709,7 +2650,7 @@ export default function ArrivalEntry() {
           if (col.type === 'date' && val) {
             val = formatDateDisplay(val);
           } else if (col.id === 'noOfDayRec') {
-            const isCleared = /^(cleared|clear|paid)$/i.test(String(row?.noOfDayRec || '').trim());
+            const isCleared = invoiceBalance(row ?? {}).cleared;
             if (isCleared) {
               val = 'Cleared';
             } else if (row && row.date && isValidDate(row.date)) {
@@ -2718,7 +2659,7 @@ export default function ArrivalEntry() {
               val = 'Not Cleared';
             }
           } else if (col.id === 'noOfDays') {
-            const isCleared = /^(cleared|clear|paid)$/i.test(String(row?.noOfDayRec || '').trim());
+            const isCleared = invoiceBalance(row ?? {}).cleared;
             if (!isCleared && row && row.date && isValidDate(row.date)) {
               val = `${getDaysPendingNum(row)} Days`;
             }
@@ -2786,15 +2727,11 @@ export default function ArrivalEntry() {
     // 1. Gather candidate records from all sheets or current sheet
     let rawCandidates: any[] = [];
     if (dueListScope === 'all_sheets' || selectedDueListMonths.length > 0) {
-      const seenRowKeys = new Set<string>();
+
       sheets.forEach(sh => {
         (sh.data || []).forEach(row => {
           if (row && (row.partyName || row.millerName || row.billNo || row.qty || row.amount)) {
-            const dedupKey = row.id || `${row.date}_${row.partyName}_${row.billNo || ''}_${row.amount || ''}`;
-            if (!seenRowKeys.has(dedupKey)) {
-              seenRowKeys.add(dedupKey);
-              rawCandidates.push({ ...row, sheetName: row.sheetName || sh.name, sheetId: row.sheetId || sh.id });
-            }
+            rawCandidates.push({ ...row, sheetName: row.sheetName || sh.name, sheetId: row.sheetId || sh.id });
           }
         });
       });
@@ -2804,7 +2741,7 @@ export default function ArrivalEntry() {
       }).map(row => ({ ...row, sheetName: row.sheetName || currentSheet.name, sheetId: row.sheetId || currentSheet.id }));
     }
 
-    let candidateRows = rawCandidates;
+    let candidateRows = invoiceRows(rawCandidates);
 
     // 2. Filter by Road(s) (Multiple tick box selection: empty array means All Roads)
     if (selectedDueListRoads.length > 0) {
@@ -2844,9 +2781,9 @@ export default function ArrivalEntry() {
 
     // 4. Filter by Status (Pending, Cleared, All)
     if (dueListStatus === 'Pending') {
-      candidateRows = candidateRows.filter(row => !/^(cleared|clear|paid)$/i.test(String(row.noOfDayRec || '').trim()));
+      candidateRows = candidateRows.filter(row => !invoiceBalance(row ?? {}).cleared);
     } else if (dueListStatus === 'Cleared') {
-      candidateRows = candidateRows.filter(row => /^(cleared|clear|paid)$/i.test(String(row.noOfDayRec || '').trim()));
+      candidateRows = candidateRows.filter(row => invoiceBalance(row ?? {}).cleared);
     }
 
     // 5. Filter by Days Pending
@@ -2937,7 +2874,7 @@ export default function ArrivalEntry() {
       'B.NO',
       'qtls',
       'Rate',
-      'Amount',
+      'Due / Paid',
       'L.H.'
     ];
 
@@ -2971,7 +2908,7 @@ export default function ArrivalEntry() {
       const buyerName = String(row.partyName || '').trim().toUpperCase();
       const millerName = String(row.millerName || '').trim().toUpperCase();
 
-      const isCleared = /^(cleared|clear|paid)$/i.test(String(row.noOfDayRec || '').trim());
+      const isCleared = invoiceBalance(row ?? {}).cleared;
       const daysPending = getDaysPendingNum(row);
       const daysText = isCleared ? 'CLEARED' : `${daysPending} DAYS PENDING`;
 
@@ -2987,9 +2924,8 @@ export default function ArrivalEntry() {
       const rVal = formatTemplateNum(row.rate);
       const rateText = rVal !== '' ? rVal : (row.rate ? String(row.rate).trim() : '');
 
-      const amtClean = String(row.amount || 0).replace(/[₹,\s]/g, '');
-      const parsedAmt = parseFloat(amtClean) || (parseFloat(String(row.qty || 0)) * parseFloat(String(row.rate || 0))) || 0;
-      const amtText = formatTemplateNum(parsedAmt);
+      const balance = invoiceBalance(row);
+      const amtText = formatTemplateNum(isCleared ? balance.paid : balance.due) || '0';
 
       const lhText = formatTemplateNum(row.lh);
 
@@ -3848,7 +3784,7 @@ export default function ArrivalEntry() {
 
                     const hasDate = !!(row && row.date && isValidDate(row.date));
                     const daysNum = getDaysPendingNum(row);
-                    const isRowCleared = /^(cleared|clear|paid)$/i.test(String(row?.noOfDayRec || '').trim());
+                    const isRowCleared = invoiceBalance(row ?? {}).cleared;
 
                     if (isRowCleared && explicitVal) {
                       displayVal = explicitVal;
@@ -4029,7 +3965,7 @@ export default function ArrivalEntry() {
                           <div className="truncate flex-1 flex items-center justify-center">
                             {(() => {
                               const statusStr = String(row?.noOfDayRec || displayVal || '').trim();
-                              const isCleared = /^(cleared|clear|paid)$/i.test(statusStr);
+                              const isCleared = invoiceBalance({ ...row, noOfDayRec: statusStr }).cleared;
                               if (isCleared) {
                                 return (
                                   <button
@@ -4071,7 +4007,7 @@ export default function ArrivalEntry() {
                                     }}
                                     title={`Arrival: ${row?.date || 'N/A'} - ${daysNum} days elapsed. Click to record payment.`}
                                   >
-                                    {row.paymentBaseline ? '₹' + formatINR(row.outstanding) + ' due' : daysNum + (daysNum === 1 ? ' Day' : ' Days') + ' Pending'}
+                                    {row.paymentBaseline ? '₹' + formatINR(invoiceBalance(row).due) + ' due' : daysNum + (daysNum === 1 ? ' Day' : ' Days') + ' Pending'}
                                   </span>
                                   <button
                                     type="button"

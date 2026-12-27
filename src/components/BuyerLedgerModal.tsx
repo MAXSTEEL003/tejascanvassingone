@@ -55,6 +55,7 @@ export default function BuyerLedgerModal({
     setActiveHistoryTab(initialTab);
     setLoading(true);
 
+    let cancelled = false;
     async function loadData() {
       const cleanBuyer = (buyerName || '').trim();
       const normBuyer = cleanBuyer.toUpperCase();
@@ -167,6 +168,7 @@ export default function BuyerLedgerModal({
       console.warn("Failed to load payment history:", e);
       }
 
+      if (cancelled) return;
       setData({
         profile,
         orders: merchantOrders,
@@ -176,6 +178,7 @@ export default function BuyerLedgerModal({
     }
 
     loadData();
+    return () => { cancelled = true; };
   }, [buyerName, initialTab]);
 
   if (!buyerName) return null;
@@ -353,7 +356,7 @@ export default function BuyerLedgerModal({
                         <p className="text-xs font-bold text-on-surface">
                           {outstandingBalance > 0 
                             ? `Outstanding balance pending collection: ₹ ${formatINR(outstandingBalance)}`
-                            : "All trade ledger entries are fully cleared and reconciled"}
+                            : "No outstanding balance on recorded arrivals"}
                         </p>
                       </div>
 

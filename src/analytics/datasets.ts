@@ -1,3 +1,4 @@
+import { invoiceBalance, invoiceRows } from '../lib/invoiceBalance';
 import { organizeArrivalSheetsByMonth, isMeaningfulRow, type ArrivalSheet } from '../utils/arrivalSheetsManager';
 import { getDeletedArrivalIds, getDeletedSheetIds } from '../lib/utils';
 import { type OperationalPO } from '../utils/orderOperations';
@@ -239,6 +240,7 @@ function resolvePattiRegistryEntry(
 export interface BuildArrivalDatasetInput {
   localSheets: ArrivalSheet[];
   cloudArrivals: any[];
+  serverVerified?: boolean;
   cloudSheetsMeta?: Array<{ id: string; name: string }>;
   pattiRegistry?: Record<string, Partial<PattiRecordItem>>;
   cloudPattiEntries?: Array<Partial<PattiRecordItem>>;
@@ -288,7 +290,9 @@ export function buildArrivalDataset(input: BuildArrivalDatasetInput): ArrivalDat
     return { ...s, data: taggedData };
   });
 
-  const taggedCloudArrivals = (input.cloudArrivals || []).map(c => {
+  const cloud = invoiceRows(input.cloudArrivals || []);
+  activeInputCount += (input.cloudArrivals || []).filter(hasBusinessContent).length - cloud.filter(hasBusinessContent).length;
+  const taggedCloudArrivals = cloud.map(c => {
     if (!c || typeof c !== 'object') return c;
     if (!isRowDeleted(c, deletedIds) && hasBusinessContent(c)) activeInputCount++;
     return {
@@ -319,6 +323,8 @@ export function buildArrivalDataset(input: BuildArrivalDatasetInput): ArrivalDat
   const seenIdentityKeys = new Set<string>();
   const originOccurrenceMap = new Map<string, number>();
   const records: NormalizedArrivalRecord[] = [];
+  const buyerIds = new Map<string, Set<string>>();
+  const owners = new Map<string, string>();
   const sheetCounts = new Map<string, { id: string; name: string; count: number }>();
 
   for (const sheet of organized.sheets) {
@@ -375,7 +381,7 @@ export function buildArrivalDataset(input: BuildArrivalDatasetInput): ArrivalDat
       // with per-origin ordinal tracking so local/cloud mirrors dedupe while distinct unnumbered deals stay separate.
       const rawRowId = String(row.id ?? '').trim().replace(/^#/, '');
       const hasPersistedStableId =
-        rawRowId !== '' && !row._hasSyntheticId && !isSyntheticArrivalId(rawRowId);
+        rawRowId !== '' && ((input.serverVerified && row._analyticsOrigin === 'cloud') || (!row._hasSyntheticId && !isSyntheticArrivalId(rawRowId)));
       const stableId = hasPersistedStableId ? rawRowId : '';
 
       let dedupeKey = '';
@@ -408,10 +414,8 @@ export function buildArrivalDataset(input: BuildArrivalDatasetInput): ArrivalDat
       const chequeNo = extractArrivalChequeNumber(row);
       const chequeAmount = extractArrivalChequeAmount(row);
       const bank = extractArrivalBank(row);
-      const rawStatusText = String(row.noOfDayRec ?? '').trim();
       const rawDaysText = String(row.noOfDays ?? '').trim();
-      const rowStatusField = String(row.status ?? '').trim();
-      const isCleared = /^(cleared|clear|paid|settled)$/i.test(rawStatusText || rawDaysText || rowStatusField);
+      const { cleared: isCleared, paid, net: netAmount } = invoiceBalance(row);
 
       // Guard against legacy records where payment discount was accidentally copied into cc
       const rawCc = toFiniteNumber(row.cc ?? row.cC ?? row.commission);
@@ -431,11 +435,6 @@ export function buildArrivalDataset(input: BuildArrivalDatasetInput): ArrivalDat
         row.sellerCom ?? row.sellerCommission ?? row.seller_com ?? row.brokerageAmount ?? pattiEntry?.sellerCom
       );
 
-      // Reconciled net settlement amount aligned with ArrivalEntry formula
-      const computedNet = Math.max(0, grossAmount - lh - canvassingCommission - tds - shortage - diffIn);
-      const netAmount = explicitNet > 0 ? explicitNet : computedNet > 0 ? computedNet : grossAmount;
-
-      // Payment ageing calculation using UTC midnights (never fabricates fallback 30/32 days)
       let daysPendingOrSettled: number | null = null;
       if (isCleared) {
         if (dateMeta.hasValidDate && chequeDate) {
@@ -482,6 +481,12 @@ export function buildArrivalDataset(input: BuildArrivalDatasetInput): ArrivalDat
       sheetEntry.count++;
       sheetCounts.set(sheet.id, sheetEntry);
 
+      const owner = String(row.buyerId ?? '').trim();
+      owners.set(dedupeKey, owner);
+      if (owner) {
+        if (!buyerIds.has(buyerName)) buyerIds.set(buyerName, new Set());
+        buyerIds.get(buyerName)!.add(owner);
+      }
       records.push({
         uid: dedupeKey,
         id: stableId || `ARR-${sheet.id}-${idx}`,
@@ -508,7 +513,7 @@ export function buildArrivalDataset(input: BuildArrivalDatasetInput): ArrivalDat
         shortage,
         diffIn,
         netAmount,
-        partialPaid: !isCleared && row.paymentBaseline ? chequeAmount : 0,
+        partialPaid: isCleared ? 0 : paid,
         chequeAmount: isCleared && chequeAmount <= 0 ? netAmount : chequeAmount,
         chequeNo,
         chequeDate,
@@ -527,6 +532,19 @@ export function buildArrivalDataset(input: BuildArrivalDatasetInput): ArrivalDat
         isOverdue,
       });
     }
+  }
+
+  // Analytics groups by display label. Separate names shared by different accounts
+  // before filtering, without disclosing raw account IDs in reports.
+  const labels = new Map<string, Map<string, number>>();
+  for (const [name, ids] of buyerIds) {
+    if (ids.size > 1) labels.set(name, new Map([...ids].sort().map((id, i) => [id, i + 1])));
+  }
+  for (const row of records) {
+    const group = labels.get(row.buyerName);
+    if (!group) continue;
+    const index = group.get(owners.get(row.uid) ?? '');
+    row.buyerName += index ? ' (account ' + index + ')' : ' (unverified)';
   }
 
   const totalDeduplicated = Math.max(deduplicatedCount, Math.max(0, activeInputCount - records.length));

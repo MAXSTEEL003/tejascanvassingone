@@ -1,4 +1,4 @@
-"""One reviewed ledger batch only. Never update/delete any existing document."""
+"""Cancelled historical batch. Live access is verification-only. Writes are tested on the emulator."""
 from collections import Counter
 from copy import deepcopy
 from contextlib import suppress
@@ -282,6 +282,9 @@ def google():
     token = access_token()
     opener = build_opener(NoRedirect)
     def call(method, body):
+        require(method in {'beginTransaction', 'runQuery', 'batchGet', 'rollback'}, 'Verification only')
+        if method == 'beginTransaction':
+            body = {'options': {'readOnly': {}}}
         req = Request('https://firestore.googleapis.com/v1/' + ROOT + ':' + method,
                       json.dumps(body).encode(), {'Content-Type':'application/json',
                                                    'Authorization':'Bearer ' + token})
@@ -291,7 +294,9 @@ def google():
 
 
 def main():
-    require(len(sys.argv) == 4 and re.fullmatch('[a-f0-9]{16,64}', sys.argv[3]) and sys.argv[1] in ('--create-125', '--verify'), 'Missing mode or audit digest')
+    if '--create-125' in sys.argv:
+        sys.exit('Cancelled repair. No data accessed. Do not run an older version.')
+    require(len(sys.argv) == 4 and re.fullmatch('[a-f0-9]{16,64}', sys.argv[3]) and sys.argv[1] == '--verify', 'Missing mode or audit digest')
     dirs = list(Path.home().glob('tejas-backup-*'))
     original, = [d for d in dirs if (d/'SHARE-audit.json').is_file()
                  and sha256((d/'SHARE-audit.json').read_bytes()).hexdigest() == sys.argv[2]]
@@ -313,9 +318,7 @@ def main():
         json.dump({'snapshot':fresh['readTime'], 'creates': additions}, f)
     print('Private batch manifest saved. Checking live document versions.', flush=True)
     call = google()
-    state = transact(call, baseline, additions, sys.argv[1] == '--create-125')
-    if state == 'submitted':
-        state = transact(call, baseline, additions, False)
+    state = transact(call, baseline, additions, False)
     require(state == 'verified', 'Batch absent')
     print('VERIFIED 125 ledger entries. 227 POs and 1295 original ledgers unchanged. Total ledgers 1420.')
 
@@ -334,4 +337,4 @@ if __name__ == '__main__':
             'New ledger reference mismatch', 'Missing ledger plan changed', 'Source changed or missing', 'Additional documents found',
             'Existing batch differs', 'Batch absent', 'Backup checksum mismatch'}:
             reason = str(exc)
-        sys.exit('HOLD. Verification incomplete (' + reason + '). Check with --verify before any retry.')
+        sys.exit('HOLD. Verification incomplete (' + reason + '). Read-only verification. No repair permitted.')

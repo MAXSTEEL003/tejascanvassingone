@@ -421,7 +421,9 @@ export default function OrdersDashboard() {
     return arrivalBillByPoMap.get(String(orderId).trim()) || orderId;
   };
 
+  const merchantRequest = React.useRef(0);
   const handleOpenMerchantModal = async (buyerName: string) => {
+    const request = ++merchantRequest.current;
     setSelectedMerchant(buyerName);
     setMerchantHistoryLoading(true);
     setActiveHistoryTab('orders');
@@ -481,6 +483,7 @@ export default function OrdersDashboard() {
       console.warn("Failed to load payment history:", e);
     }
 
+    if (request !== merchantRequest.current) return;
     setMerchantHistory({
       orders: merchantOrders,
       paymentError, payments: merchantPaymentsList,

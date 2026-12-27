@@ -1,3 +1,4 @@
+import { recordRedirect } from '../lib/recordRedirect';
 import {archiveOrders} from '../lib/orderArchive';
 import { receiveOrder, publishReceipt } from '../lib/receiveOrder';
 import { fetchAdmin } from '../lib/auth';
@@ -62,7 +63,7 @@ import {
   ArrowUpDown
 } from 'lucide-react';
 import { cn, formatINR, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds, addDeletedPlacedOrderIds, removeDeletedPlacedOrderId, addDeletedProcurementIds, resolveBuyerProfile as resolveActiveBuyerProfile } from '../lib/utils';
-import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, autoCreateArrivalEntryForIncomingLog, updateLedgersForLifting, invalidateCollectionCache, db, runPlacedOrderTransaction, seedCollectionCache, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
+import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, invalidateCollectionCache, db, runPlacedOrderTransaction, seedCollectionCache, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard, applyWhatsAppFailureGuard } from '../utils/orderNotificationMerge';
 import {
@@ -3082,83 +3083,20 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         selectedSubOrders: selectedSubOrdersList
       };
 
-      const existingHistory = liftingOrder.liftingRecords || [];
-      const updatedHistory = [newRecord, ...existingHistory];
-
-      let updatedOriginalOrders = liftingOrder.originalOrders;
-      if (liftingScope === 'suborders' && updatedOriginalOrders && Array.isArray(updatedOriginalOrders)) {
-        updatedOriginalOrders = updatedOriginalOrders.map((sub: any, idx: number) => {
-          const sId = sub.id || `sub-${idx}`;
-          if (selectedSubOrderIds.includes(sId)) {
-            return {
-              ...sub,
-              redirectedTo: liftingShopName.trim(),
-              liftingBillNo: liftingBillNo.trim(),
-              isLifted: true
-            };
-          }
-          return sub;
-        });
-      }
-
-      const updatedOrder = {
-        ...liftingOrder,
-        liftingRecords: updatedHistory,
-        originalOrders: updatedOriginalOrders,
-        currentShop: liftingShopName.trim(),
-        lastLiftedAt: new Date().toISOString(),
-        redirectedShop: liftingShopName.trim(),
-        actualSupplierBillNo: liftingBillNo.trim() || liftingOrder.actualSupplierBillNo || liftingOrder.billNo
-      };
-
-      // 1. Update state
-      setCurrentPlacedOrders(prev => prev.map(o => o.id === orderId ? updatedOrder : o));
-
-      // 2. Save in placed_orders localStorage
-      const saved = JSON.parse(localStorage.getItem('placed_orders') || '[]');
-      const updatedSaved = saved.map((o: any) => o.id === orderId ? updatedOrder : o);
-      localStorage.setItem('placed_orders', JSON.stringify(updatedSaved));
-
-      // 3. Save to global lifting_entries in localStorage
-      const localLiftings = JSON.parse(localStorage.getItem('lifting_entries_v1') || '[]');
-      localStorage.setItem('lifting_entries_v1', JSON.stringify([newRecord, ...localLiftings]));
-
-      // 4. Update arrival entry ledger sheet with the new redirected shop and bill no
-      await autoCreateArrivalEntryForIncomingLog(
-        orderId, 
-        {
-          ...updatedOrder,
-          buyer: liftingShopName.trim(),
-          partyName: liftingShopName.trim(),
-          billNo: liftingBillNo.trim()
-        }, 
-        { [orderId]: qtlsVal }, 
-        { [orderId]: rateVal }, 
-        liftingBillNo.trim()
-      ).catch(err => console.error("Lifting arrival entry sync error:", err));
-
-      // 4b. Also update buyer ledger records so payment and trade history are tracked under the new shop
-      await updateLedgersForLifting(
-        orderId,
-        liftingShopName.trim(),
-        liftingBillNo.trim(),
-        newRecord,
-        selectedSubOrderIds
-      ).catch(err => console.error("Lifting ledgers update error:", err));
-
-      // 5. Fire-and-forget background cloud updates
-      (async () => {
-        try {
-          await setCollectionDoc('placed_orders', orderId, updatedOrder);
-          await setCollectionDoc('lifting_entries', newRecord.id, newRecord);
-        } catch (err) {
-          console.error("Background lifting cloud sync failed:", err);
-        }
-      })();
-
+      const { order, record } = await recordRedirect(db, liftingOrder, newRecord);
+      for (const key of ['placed_orders','lifting_entries']) invalidateCollectionCache(key);
+      setCurrentPlacedOrders(prev => prev.map(o => o.id === orderId ? order : o));
+      try {
+        const saved = JSON.parse(localStorage.getItem('placed_orders') || '[]');
+        localStorage.setItem('placed_orders', JSON.stringify(saved.map((o: any) => o.id === orderId ? order : o)));
+        const history = JSON.parse(localStorage.getItem('lifting_entries_v1') || '[]');
+        localStorage.setItem('lifting_entries_v1', JSON.stringify([record, ...history]));
+      } catch { /* Committed online. Do not retry a successful redirect. */ }
+      invalidateOperationalOrdersCache();
+      window.dispatchEvent(new Event('storage'));
       setLiftingOrder(null);
     } catch (err) {
-      console.error("Error saving lifting details:", err);
+      window.alert('Redirect unconfirmed. Refresh and check selected lines, previous deliveries and permissions before retrying.');
     } finally {
       setIsSavingLifting(false);
     }
@@ -5691,7 +5629,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                     Customer Refusal / Vehicle Redirection Log
                   </p>
                   <p className="text-[11px] text-purple-700/80 dark:text-purple-300/80 leading-relaxed font-medium">
-                    If the original customer (<strong>{liftingOrder.buyer || liftingOrder.partyName || 'Customer'}</strong>) denies taking delivery upon vehicle arrival, enter the replacement shop details below to lift and redirect the vehicle load.
+                    If the original customer (<strong>{liftingOrder.buyer || liftingOrder.partyName || 'Customer'}</strong>) denies taking delivery upon vehicle arrival, enter the replacement shop below. Confirm arrival separately after delivery to create the invoice. Already received lines require review.
                   </p>
                 </div>
 
