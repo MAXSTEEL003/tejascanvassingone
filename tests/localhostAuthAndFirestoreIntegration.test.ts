@@ -108,7 +108,7 @@ async function run() {
   } = await import("../src/lib/firebase.js");
   const apiMod = await import("../api/index.js");
   const app = apiMod.default;
-  const { mintFirebaseCustomToken, resetFirebaseAdminInitStateForTest } = await import("../api/firebaseTokenVerifier.js");
+  const { mintFirebaseCustomToken, resetFirebaseAdminInitStateForTest } = await import("../backend/firebaseTokenVerifier.js");
 
   const server = await new Promise<import("http").Server>((resolve) => {
     const s = app.listen(0, "127.0.0.1", () => resolve(s));

@@ -31,6 +31,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - name: Keep Vercel API helpers outside the function directory
+        run: test "$(find api -type f)" = "api/index.ts"
       - run: npm ci
       - run: python3 -B -m unittest discover -s tests -p "phase7*_test.py"
       - run: npm run lint

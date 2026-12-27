@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import dotenv from "dotenv";
 import { getFirestore } from "firebase-admin/firestore";
-import { getFirebaseAdminApp } from "../api/firebaseTokenVerifier.js";
+import { getFirebaseAdminApp } from "../backend/firebaseTokenVerifier.js";
 import {
   createAdminSdkOwnershipAdapter,
   rollbackHistoricalBuyerOwnershipMigration,

@@ -1,9 +1,9 @@
-import { reserveManualDispatch } from '../api/manualDispatch';
+import { reserveManualDispatch } from '../backend/manualDispatch';
 import assert from 'node:assert/strict';
 import { initializeApp, deleteApp } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import { randomUUID } from 'node:crypto';
-import { recordOfflineReceipt } from '../api/offlineReceipts';
+import { recordOfflineReceipt } from '../backend/offlineReceipts';
 import { isOfflinePlacedOrder } from '../src/utils/offlineOrderPolicy';
 
 assert.match(process.env.FIRESTORE_EMULATOR_HOST || '', /^(localhost|127\.0\.0\.1):\d+$/, 'Local Firestore emulator required');

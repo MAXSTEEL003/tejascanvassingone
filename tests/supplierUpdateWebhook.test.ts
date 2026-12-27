@@ -10,13 +10,13 @@ process.env.AUTH_SECRET = "test_auth_secret_key_tejas_2026";
 import {
   processSupplierUpdateWebhook,
   verifyIntegrationSignature,
-} from "../api/millerUpdatesService.js";
+} from "../backend/millerUpdatesService.js";
 import {
   getAllMillerUpdates,
   getUnreadUpdatesCount,
   markAllUpdatesAsRead,
   markUpdateAsRead,
-} from "../api/millerUpdatesStore.js";
+} from "../backend/millerUpdatesStore.js";
 
 function computeSignature(payload: any, secret: string, timestamp: string): string {
   const bodyString = typeof payload === "string" ? payload : JSON.stringify(payload);

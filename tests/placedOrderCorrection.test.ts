@@ -8,7 +8,7 @@ import {
   executeServerOrderCorrection,
   fetchServerOrderEditLogs,
   type ServerCorrectionFirestoreAdapter,
-} from '../api/placedOrderCorrectionHandler';
+} from '../backend/placedOrderCorrectionHandler';
 import {
   executePlacedOrderCorrection,
   planPlacedOrderCorrection,

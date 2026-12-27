@@ -8,7 +8,7 @@ import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
 import { initializeApp, deleteApp } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import { collection, doc, getDocs, setDoc, getDoc, type Firestore } from 'firebase/firestore';
-import { checkout } from '../api/storeCheckout';
+import { checkout } from '../backend/storeCheckout';
 import { createManualRequest, placeGroup } from '../src/lib/orderPlacement';
 import { commitArrivals } from '../src/lib/arrivalTransactions';
 import { receiveOrder } from '../src/lib/receiveOrder';

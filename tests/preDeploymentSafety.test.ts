@@ -5,7 +5,7 @@ import {
   DEFAULT_CONFIG,
   EXPECTED_FIREBASE_PROJECT_ID,
   validateFirebaseConfig,
-} from "../api/firebaseAppletConfig.js";
+} from "../backend/firebaseAppletConfig.js";
 import {
   KNOWN_SUPPLIER_CODES as BACKEND_CODES,
   deriveSupplierCode as backendDeriveCode,
@@ -13,7 +13,7 @@ import {
   generateRandomPoNumber as backendGenPo,
   resolveGroupedPoNumber as backendResolvePo,
   resolveSubOrderNumber as backendResolveSubNo,
-} from "../api/orderNumbering.js";
+} from "../backend/orderNumbering.js";
 import {
   KNOWN_SUPPLIER_CODES as FRONTEND_CODES,
   deriveSupplierCode as frontendDeriveCode,

@@ -5,8 +5,8 @@
 import { readFileSync } from 'node:fs';
 import { initializeApp, deleteApp } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
-import { importStaff } from '../api/staffStore';
-import { migratePartner } from '../api/partnerCredentials';
+import { importStaff } from '../backend/staffStore';
+import { migratePartner } from '../backend/partnerCredentials';
 
 const projectId = process.env.FIREBASE_PROJECT_ID || '';
 if (!/^demo-[a-z0-9-]+$/.test(projectId) || !/^(127\.0\.0\.1|localhost):\d+$/.test(process.env.FIRESTORE_EMULATOR_HOST || '')) {

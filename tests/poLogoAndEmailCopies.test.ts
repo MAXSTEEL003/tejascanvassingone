@@ -152,7 +152,7 @@ async function runTests() {
   assert(authReq.body.to === 'bhagwatirice@gmail.com', "Intended supplier email recipient bhagwatirice@gmail.com is strictly preserved");
 
   // TEST 9: Build MIME message verification for Direct HTML PO Email (No PDF Attachment)
-  const { buildMimeMessage } = await import('../api/gmailOAuthService');
+  const { buildMimeMessage } = await import('../backend/gmailOAuthService');
   const mimeHtmlOnly = buildMimeMessage({
     to: 'supplier@example.com',
     cc: 'nani@tejasc.in',
