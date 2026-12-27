@@ -56,6 +56,12 @@ function verifyRow(expected: Row, current: Row) {
   if (expected.lastUpdated && current.lastUpdated)
     requireMatch(text(expected.lastUpdated) === text(current.lastUpdated));
   requireMatch(!current.sheetId || current.sheetId === expected.sheetId);
+  // Without an explicit total, the operands are part of the reviewed invoice.
+  if (!text(current.amount)) {
+    for (const field of ['qty', 'quantity', 'rate', 'netAmt', 'lH', 'loadingCharges', 'cC', 'commission', 'difference']) {
+      requireMatch(text(expected[field]) === text(current[field]));
+    }
+  }
   for (const field of [
     'purchaseOrderNo',
     'mainPoNo',

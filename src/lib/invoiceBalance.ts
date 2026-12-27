@@ -1,4 +1,4 @@
-import { confirmed } from './settlement';
+import { confirmed, legacyGrossPaise } from './settlement';
 
 type Row = Record<string, any>;
 const text = (v: unknown) => String(v ?? '').trim();
@@ -11,9 +11,7 @@ const cents = (v: unknown) => Math.round(money(v) * 100);
 
 // This is a projection only. Never rewrite an invoice while reading it.
 export function invoiceBalance(row: Row) {
-  const gross = text(row.amount)
-    ? cents(row.amount)
-    : cents(money(row.qty ?? row.quantity) * money(row.rate));
+  const gross = text(row.amount) ? cents(row.amount) : (legacyGrossPaise(row) ?? 0);
   const deductions = [
     row.lh ?? row.lH ?? row.loadingCharges,
     row.cc ?? row.cC ?? row.commission,

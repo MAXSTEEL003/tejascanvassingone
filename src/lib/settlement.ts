@@ -12,16 +12,32 @@ export type Payment = {
 const keys = ['lh', 'cc', 'diffIn', 'tds', 'shortage'] as const;
 export class SettlementError extends Error {}
 
+const decimal = /^(?:\d+|\d{1,3}(?:,\d{2})*,\d{3})(?:\.\d+)?$/;
+
+// Legacy invoices may omit amount. Multiply decimal strings exactly and round
+// once to the nearest paise, including fractional delivery quantities.
+export function legacyGrossPaise(row: Row) {
+  const factors = [row.qty ?? row.quantity, row.rate];
+  let product = 100n;
+  let scale = 1n;
+  for (const value of factors) {
+    if (typeof value !== 'string' && typeof value !== 'number') return null;
+    const raw = String(value).trim();
+    if (raw.length > 64 || !decimal.test(raw)) return null;
+    const [whole, fraction = ''] = raw.replace(/,/g, '').split('.');
+    product *= BigInt(whole + fraction);
+    scale *= 10n ** BigInt(fraction.length);
+  }
+  const result = Number((product + scale / 2n) / scale);
+  return Number.isSafeInteger(result) ? result : null;
+}
+
 function paise(value: unknown) {
   const raw = String(value ?? '').trim();
   if (!raw) return 0;
   const amount = Number(raw.replace(/,/g, ''));
   const result = Math.round(amount * 100);
-  if (
-    !/^(?:\d+|\d{1,3}(?:,\d{2})*,\d{3})(?:\.\d+)?$/.test(raw) ||
-    !Number.isSafeInteger(result) ||
-    Math.abs(amount * 100 - result) > 0.000001
-  )
+  if (!decimal.test(raw) || !Number.isSafeInteger(result) || Math.abs(amount * 100 - result) > 0.000001)
     throw new SettlementError('Enter valid non-negative amounts with at most two decimal places.');
   return result;
 }
@@ -32,8 +48,17 @@ export function confirmed(row: Row) {
 
 // Invoice net stays independent of receipts. Each payment is an additional instalment.
 export function settle(row: Row, payment?: Payment, deductions?: Row) {
-  const gross = paise(row.amount);
+  const gross =
+    row.amount == null || (typeof row.amount === 'string' && !row.amount.trim())
+      ? legacyGrossPaise(row)
+      : paise(row.amount);
+  if (gross == null) throw new SettlementError('Review the missing invoice amount, quantity and rate.');
   const baseline = Object.fromEntries(keys.map((k) => [k, row[k] ?? '']));
+  if (!String(row.amount ?? '').trim()) {
+    baseline.lh = row.lh ?? row.lH ?? row.loadingCharges ?? '';
+    baseline.cc = row.cc ?? row.cC ?? row.commission ?? '';
+    baseline.diffIn = row.diffIn ?? row.difference ?? '';
+  }
   const previous = paise(row.chqAm);
   const active = row.paymentBaseline;
   const revision = (row.paymentRevision ?? 0) + 1;
@@ -44,7 +69,11 @@ export function settle(row: Row, payment?: Payment, deductions?: Row) {
   if (payment && confirmed(row)) throw new SettlementError('This bill is already settled.');
   if (active && active.gross !== gross)
     throw new SettlementError('Bill amount changed. Review payment history.');
-  const original = active ?? { gross, deductions: baseline, netAmt: row.netAmt ?? null };
+  const original = active ?? {
+    gross,
+    deductions: baseline,
+    netAmt: row.netAmt ?? null,
+  };
   const fields = payment ? { ...baseline } : { ...original.deductions };
   if (payment) {
     if (

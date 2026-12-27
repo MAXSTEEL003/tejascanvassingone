@@ -1,3 +1,5 @@
+import { buyerPayments } from '../src/lib/buyerPayments';
+import { buildArrivalDataset } from '../src/analytics/datasets';
 import { recordRedirect } from '../src/lib/recordRedirect';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -196,6 +198,9 @@ async function test() {
     assert.equal(full?.originalOrders[0].arrivedQty, 10);
     const external = {
       id: 'external',
+      sheetId: 'sheet-january-2026',
+      date: '2026-01-02',
+      millerName: 'Mill',
       qty: 20,
       rate: 4600,
       billNo: '17',
@@ -218,6 +223,71 @@ async function test() {
       ledgers.filter((r) => r.partyType === 'Buyer').reduce((t, r) => t + r.amount, 0),
       132000,
     );
+    const balance = async (due: number) => {
+      const rows = await all('arrival_entries');
+      const payments = buyerPayments(rows, 'Example', 'buyer1');
+      const sum = payments.reduce((s, l) => s + (l.status === 'Cleared' ? 0 : l.amount), 0);
+      const { records } = buildArrivalDataset({
+        localSheets: [],
+        cloudArrivals: rows,
+        serverVerified: true,
+        deletedArrivalIds: new Set(),
+        deletedSheetIds: new Set(),
+      });
+      const dashboard = records.reduce(
+        (s, r) => s + (r.isCleared ? 0 : r.netAmount - (r.partialPaid ?? 0)),
+        0,
+      );
+      console.log('FLOW due / analytics', sum, dashboard);
+      assert.equal(sum, due);
+      assert.equal(dashboard, due);
+      assert.equal(buyerPayments(rows, 'Other').length, 0);
+    };
+    const deliveries = await all('arrival_entries');
+    const part = deliveries.find((r) => Number(r.qty) === 4)!;
+    const rest = deliveries.find((r) => Number(r.qty) === 6)!;
+    const submit = async (key: string, amount: number, staleRate?: number) => {
+      const row = (await read('arrival_entries', key))!;
+      if (staleRate !== undefined) row.rate = staleRate;
+      const order = (await read(po, id))!;
+      const payment = {
+        amount,
+        bank: 'demo',
+        date: '2026-01-03',
+        refNo: randomUUID(),
+        method: 'RTGS',
+        shortage: 0,
+        discountPercent: 0,
+        discountAmount: 0,
+      };
+      await commitArrivals(
+        db,
+        [row],
+        amount ? { kind: 'pay', order, days: () => 1, payment } : { kind: 'reverse', order, days: () => 1 },
+      );
+    };
+    await balance(132000);
+    await submit(part.id, 6000.25);
+    await balance(125999.75);
+    await assert.rejects(submit(part.id, 10000));
+    await balance(125999.75);
+    await submit(part.id, 9999.75);
+    await balance(116000);
+    assert.notEqual((await read(po, id))!.originalOrders[0].paymentStatus, 'Received');
+    await submit(rest.id, 24000);
+    await balance(92000);
+    assert.equal((await read(po, id))!.originalOrders[0].paymentStatus, 'Received');
+    await assert.rejects(submit('external', 90000, 4500));
+    await submit('external', 92000);
+    assert.equal((await read('arrival_entries', 'external'))?.amount, undefined);
+    await balance(0);
+    await submit(rest.id, 0);
+    await balance(24000);
+    assert.equal((await read(po, id))!.originalOrders[1].paymentStatus, 'Received');
+    await submit(rest.id, 24000);
+    await balance(0);
+    assert.deepEqual(await all('ledgers'), ledgers);
+    console.log('PASS end-to-end split payments, reversal, analytics and re-settlement');
     const simple = {
       id: 'TC-SINGLE',
       buyer: 'Single',

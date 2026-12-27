@@ -1,3 +1,4 @@
+import { invoiceBalance } from '../src/lib/invoiceBalance';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { confirmed, settle, SettlementError } from '../src/lib/settlement';
@@ -74,4 +75,41 @@ test('analytics counts a partial receipt and only the remaining balance as due',
   });
   assert.equal(payments.clearedAmount, 1);
   assert.equal(payments.pendingAmount, 999);
+});
+
+test('legacy quantity and rate support partial payment, reversal and change protection', () => {
+  const row = Object.freeze({ quantity: '20', rate: '4,600', loadingCharges: '100' });
+  const first = { ...row, ...settle(row, { ...payment, amount: 90000 }) };
+  assert.equal(invoiceBalance(first).due, 1900);
+  assert.throws(() => settle(first, { ...payment, amount: 1900.01 }), SettlementError);
+  assert.throws(() => settle({ ...first, quantity: 21 }, payment), SettlementError);
+  const paid = { ...first, ...settle(first, { ...payment, amount: 1900 }) };
+  assert.equal(invoiceBalance(paid).due, 0);
+  assert.equal(invoiceBalance({ ...paid, ...settle(paid) }).due, 91900);
+  assert.equal('amount' in paid, false);
+});
+
+test('fractional quantities round once and explicit amounts take precedence', () => {
+  for (const amount of [null, undefined, '  ']) {
+    const row = { amount, qty: '0.335', rate: '3' };
+    assert.equal(invoiceBalance(row).due, 1.01);
+    assert.ok(confirmed(settle(row, { ...payment, amount: 1.01 })));
+  }
+  assert.ok(confirmed(settle({ amount: 1, qty: 20, rate: 4600 }, { ...payment, amount: 1 })));
+  for (const amount of [0, 'bad', '1.001']) {
+    assert.throws(() => settle({ amount, qty: 20, rate: 4600 }, payment), SettlementError);
+  }
+});
+
+test('missing, malformed, negative or unsafe legacy factors cannot authorize payment', () => {
+  for (const row of [
+    { qty: 2 },
+    { rate: 5 },
+    { qty: -2, rate: -5 },
+    { qty: '1,2', rate: 1 },
+    { qty: 1e15, rate: 10 },
+    { qty: 1, rate: 0 },
+  ]) {
+    assert.throws(() => settle(row, payment), SettlementError);
+  }
 });
