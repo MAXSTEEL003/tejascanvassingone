@@ -832,6 +832,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     portalParam === 'merchant'
   );
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [manualReferences, setManualReferences] = useState<any[]>([]);
   const [currentPlacedOrders, setCurrentPlacedOrders] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(isMerchant);
   const [supplierFilter, setSupplierFilter] = useState('all');
@@ -2114,6 +2115,29 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         ? buildMerchantOrders(mergedPlaced, mergedProc, finalArrivals, merchantName, merchantEmail, merchantUserId)
         : buildAdminOrders(mergedPlaced, mergedProc, finalArrivals);
 
+      // Older deployments could email before committing placement. Keep these
+      // references outside the operational list, totals, archives and dispatch.
+      if (request === buyerRequest.current && !offlineOnly && getVerifiedUserRole() === 'admin') {
+        const key = (id: unknown) => String(id ?? '').trim().replace(/^#/, '').toUpperCase();
+        const linked = new Set<string>();
+        for (const po of mergedPlaced) {
+          linked.add(key(po?.id));
+          if (Array.isArray(po?.originalOrders)) {
+            for (const line of po.originalOrders) {
+              for (const id of [line?.id, line?.orderNo, line?.buyerRequestNo]) linked.add(key(id));
+            }
+          }
+        }
+        const references = new Map<string, any>();
+        for (const row of cloudProcurementsRaw || []) {
+          const id = key(row?.id);
+          if (!/^MO-\d+$/.test(id) || linked.has(id) || row.status !== 'Approved' ||
+              row._isLocalDraft !== true || row.isArchived || row.convertedTo || row.placedAt ||
+              row.purchaseOrderNo || row.poNumber || !(row.isManual || row.orderType === 'manual')) continue;
+          references.set(id, row);
+        }
+        setManualReferences(Array.from(references.values()));
+      }
       setCurrentPlacedOrders(cloudOrders);
       perfMark('placed_orders:data_ready');
       perfEnd('placed_orders:load', loadStartedAt, { rows: cloudOrders.length });
@@ -3330,6 +3354,30 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
           </button>
         </div>
       </div>
+
+      {isVerifiedAdmin && !offlineOnly && manualReferences.length > 0 && (
+        <section aria-label="Manual order reference" className="rounded-2xl border border-amber-500/40 bg-amber-500/5 p-4 text-on-surface">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-bold">Manual order reference</h2>
+            <span className="text-xs font-bold uppercase">{manualReferences.length} requests · {manualReferences.reduce((sum, r) => sum + (Number(r.qty) || 0), 0).toFixed(2)} QTLS</span>
+          </div>
+          <p className="my-2 text-sm text-secondary">Placement unconfirmed. Check the original email before taking action. Excluded from PO totals.</p>
+          <ul className="divide-y divide-outline-variant">
+            {manualReferences.map(row => (
+              <li key={row.id} className="flex flex-wrap justify-between gap-2 py-3 text-sm">
+                <div>
+                  <strong>{String(row.buyer || '')}</strong>
+                  <p className="text-xs text-secondary">{String(row.date || '')} · {row.id} · {String(row.supplier || '')}</p>
+                </div>
+                <div className="sm:text-right">
+                  <p>{String(row.product || '')}</p>
+                  <strong>{Number(row.qty || 0).toFixed(2)} QTLS · ₹{formatINR(Number(row.rate || 0))}</strong>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       <AnimatePresence>
         {!offlineOnly && showAutoSentBanner && (
