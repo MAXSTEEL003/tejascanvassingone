@@ -2,7 +2,7 @@ name: Release checks
 
 on:
   push:
-    branches: [release/tejas-production-readiness]
+    branches: [release/tejas-production-readiness, release/tejas-business-features]
   pull_request:
     branches: [main, release/tejas-production-readiness]
 
