@@ -129,11 +129,11 @@ function evaluateClientRule(
   existingDoc?: Record<string, any>
 ): boolean {
   if (collection === 'placed_order_edit_logs') {
-    if (op === 'read') return isAdmin(req) || isStaff(req);
+    if (op === 'read') return isAdmin(req);
     return false; // create, update, delete strictly false for all clients
   }
   if (collection === 'placed_orders') {
-    if (op === 'create') return isAuthenticated(req) && (isAdmin(req) || isStaff(req));
+    if (op === 'create') return isAuthenticated(req) && (isAdmin(req));
     if (op === 'update') {
       return Boolean(
         existingDoc &&

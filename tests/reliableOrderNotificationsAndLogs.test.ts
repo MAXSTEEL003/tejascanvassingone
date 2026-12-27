@@ -891,7 +891,7 @@ async function runTests() {
       const staffLogs = await fetch(`${base}/api/orders/TC-SEC-1/notification-logs`, {
         headers: { Authorization: `Bearer ${staffToken}` },
       });
-      assert.strictEqual(staffLogs.status, 200);
+      assert.strictEqual(staffLogs.status, 401);
 
       const adminToken = createSignedToken({ sub: "admin-1", username: "nani", role: "admin", email: "nani@tejasc.in", name: "Admin" });
       const badPhoneWa = await fetch(`${base}/api/dispatch-whatsapp`, {

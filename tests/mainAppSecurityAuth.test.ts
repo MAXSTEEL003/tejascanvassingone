@@ -144,6 +144,26 @@ async function run() {
       assert.strictEqual(empJson.user.role, "employee");
       assert.strictEqual(empJson.user.sub, "EMP-01");
 
+      for (const path of ["employees","operations-orders"]) {
+        const result = await fetch(baseUrl + "/api/auth/" + path, {headers:{Authorization:"Bearer "+empJson.token}});
+        assert.equal(result.status,403);
+      }
+      const safe = apiMod.operationalOrder("PO", {supplier:"Mill",total:400,
+        originalOrders:[{buyer:"Store",qty:3,rate:400,paymentStatus:"paid",paymentHistory:[1]}]});
+      assert.deepEqual(safe,{id:"PO",status:"",lines:[{buyer:"Store",supplier:"Mill",qty:3,product:"",phone:""}]});
+      assert.equal(apiMod.verifySignedToken(adminJson.token)?.role,"admin");
+      try {
+        process.env.ADMIN_SESSION_EPOCH = crypto.randomUUID();
+        assert.equal(apiMod.verifySignedToken(adminJson.token),null);
+        assert.equal(apiMod.verifySignedToken(empJson.token)?.role,"employee");
+        delete process.env.ADMIN_SESSION_EPOCH;
+        process.env.ADMIN_LOGIN_DISABLED = "true";
+        assert.equal(apiMod.verifySignedToken(adminJson.token),null);
+      } finally {
+        delete process.env.ADMIN_SESSION_EPOCH;
+        delete process.env.ADMIN_LOGIN_DISABLED;
+      }
+
       // Wrong admin username/password without roleHint must NOT fall through to merchant
       const badAdminRes = await fetch(`${baseUrl}/api/auth/login`, {
         method: "POST",
@@ -204,7 +224,9 @@ async function run() {
       const url = `${baseUrl}/api/integration/miller-updates`;
       assert.strictEqual((await fetch(url)).status, 401);
       const token = apiMod.createSignedToken({sub: 'staff-test', username: 'staff', role: 'employee', name: 'Test Staff', email: 'staff@example.test'});
-      const res = await fetch(url, {headers: {Authorization: 'Bearer ' + token}});
+      assert.equal((await fetch(url, {headers: {Authorization: 'Bearer ' + token}})).status,401);
+      const admin = apiMod.createSignedToken({sub:'admin-test',username:'admin',role:'admin',name:'Demo',email:'admin@example.test'});
+      const res = await fetch(url, {headers: {Authorization: 'Bearer ' + admin}});
       assert.strictEqual(res.status, 200);
       const json = await res.json();
       assert.strictEqual(json.success, true);

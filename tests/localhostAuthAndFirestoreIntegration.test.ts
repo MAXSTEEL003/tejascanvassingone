@@ -311,6 +311,7 @@ async function run() {
           const tStart = Date.now();
           const beforeAuthCalls = authUrlCalls.length;
 
+          process.env.STAFF_STORE = "firestore";
           const loginRes = await loginWithServer("tejasadinarayan", testAdminPassword, "admin", undefined, {
             deferSessionCommit: true,
           });
@@ -360,9 +361,10 @@ async function run() {
           assert.ok(elapsedMs < 10000, "Admin authenticated Dashboard data load should complete rapidly");
         });
 
-        await test("8. [EMULATOR] Staff login reads placed_orders/arrivals/procurement cleanly while ledgers/patti remain blocked", async () => {
+        await test("8. [EMULATOR] Staff login cannot read raw orders, arrivals or financial collections", async () => {
           await performSecureLogout();
 
+          delete process.env.STAFF_STORE;
           const empRes = await loginWithServer("employee", testEmployeePassword, "employee", undefined, {
             deferSessionCommit: true,
           });
@@ -380,8 +382,8 @@ async function run() {
 
           const placed = await getCollectionDocs("placed_orders", true);
           const arrivals = await getCollectionDocs("arrival_entries", true);
-          assert.strictEqual(placed.length, 1);
-          assert.strictEqual(arrivals.length, 1);
+          assert.strictEqual(placed.length, 0);
+          assert.strictEqual(arrivals.length, 0);
 
           // Staff must remain isolated from corporate ledgers and patti
           const ledgersBlocked = await getCollectionDocs("ledgers", true);

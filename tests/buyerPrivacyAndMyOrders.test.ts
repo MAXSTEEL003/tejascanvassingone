@@ -448,7 +448,8 @@ async function run() {
           await assertFails(getDocs(query(collection(buyerBDb, "placed_orders"), where("buyerIds", "array-contains", "uid-emu-b"))));
 
           // Admin CAN still read directly
-          const adminDbClient = testEnv.authenticatedContext("admin-tejas-01", { role: "admin", admin: true, firebase: { sign_in_provider: "custom" } }).firestore();
+          await adminDb.doc("private_access/admin-tejas-01").set({version:"current"});
+        const adminDbClient = testEnv.authenticatedContext("admin-tejas-01", { adminVersion:"current", role: "admin", admin: true, firebase: { sign_in_provider: "custom" } }).firestore();
           await assertSucceeds(getDoc(doc(adminDbClient, "placed_orders", "TC-SHARED-EMU")));
 
           // Live server projection querying real Firestore Emulator Admin SDK serves strictly isolated projections

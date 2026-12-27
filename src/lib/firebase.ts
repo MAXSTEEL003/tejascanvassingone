@@ -302,7 +302,7 @@ export async function getSingleDoc(collectionName: string, docId: string): Promi
   }
 
   // Staff cannot query corporate financial ledgers or patti
-  if (callerRole === 'employee' && (collectionName === 'ledgers' || collectionName === 'patti')) {
+  if (callerRole === 'employee' && !PUBLIC_READ_COLLECTIONS.has(collectionName) && collectionName !== 'schedules') {
     console.warn(`[Security Guard] Staff query blocked for single doc in ${collectionName}/${docId}`);
     return null;
   }
@@ -909,8 +909,7 @@ export async function getCollectionDocs(collectionName: string, forceFresh = fal
 
   // 2. Operations Staff cannot query corporate financial ledgers or patti
   if (callerRole === 'employee') {
-    const forbiddenForEmployee = ['ledgers', 'patti', 'users'];
-    if (forbiddenForEmployee.includes(collectionName)) {
+    if (!PUBLIC_READ_COLLECTIONS.has(collectionName) && collectionName !== 'schedules') {
       console.warn(`[Security Guard] Blocked unauthorized staff query to collection: ${collectionName}`);
       return [];
     }
@@ -994,8 +993,7 @@ export async function setCollectionDoc(collectionName: string, docId: string, da
   }
 
   if (callerRole === 'employee') {
-    const forbiddenForEmployee = ['ledgers', 'patti', 'users'];
-    if (forbiddenForEmployee.includes(collectionName)) {
+    if (!['schedules','product_inventory'].includes(collectionName)) {
       console.warn(`[Security Guard] Blocked unauthorized staff write to collection: ${collectionName}`);
       return false;
     }
@@ -1122,8 +1120,7 @@ export async function addCollectionDoc(collectionName: string, data: any): Promi
     }
   }
   if (callerRole === 'employee') {
-    const forbiddenForEmployee = ['ledgers', 'patti', 'users'];
-    if (forbiddenForEmployee.includes(collectionName)) {
+    if (collectionName !== 'operation_submissions') {
       console.warn(`[Security Guard] Blocked unauthorized staff addDoc to collection: ${collectionName}`);
       return { id: `denied-${Date.now()}` };
     }
@@ -1148,11 +1145,7 @@ export async function deleteCollectionDoc(collectionName: string, docId: string)
     return;
   }
   if (callerRole === 'employee') {
-    const forbiddenForEmployee = ['ledgers', 'patti', 'users', 'placed_orders'];
-    if (forbiddenForEmployee.includes(collectionName)) {
-      console.warn(`[Security Guard] Staff blocked from deleting document in: ${collectionName}/${docId}`);
-      return;
-    }
+    return;
   }
 
   const rawId = String(docId).trim().replace(/^#/, '');

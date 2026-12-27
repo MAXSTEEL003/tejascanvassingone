@@ -66,15 +66,20 @@ async function check(browser, mobile, theme) {
     viewport: { width, height }, isMobile: mobile, hasTouch: mobile, colorScheme: theme, serviceWorkers: 'block',
   });
   try {
+    let verified = false;
     await context.route('**/*', route => {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
+      if (url.pathname === '/api/auth/verify') return route.fulfill({status:verified ? 200 : 401,json:{valid:verified,user:{role:'admin'}}});
+      if (url.pathname === '/api/dispatch-history') return route.fulfill({status:401,json:{}});
       if (url.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
       return route.continue();
     });
     await context.addInitScript(({ origin, theme }) => {
       if (location.origin !== origin) return;
       localStorage.setItem('theme', theme);
+      localStorage.setItem('tejas_auth_token_v1', [btoa(JSON.stringify({alg:'HS256'})),
+        btoa(JSON.stringify({role:'admin',sub:'review',username:'admin',exp:4102444800})),btoa('synthetic')].join('.'));
       localStorage.setItem('tejas_auth_user_v1', JSON.stringify({ role: 'admin', username: 'admin', name: 'Review Fixture', email: 'review@example.invalid' }));
       localStorage.setItem('userPhone', '7000000009');
       localStorage.setItem('stakeholders_v2', JSON.stringify({ buyers: [
@@ -94,6 +99,10 @@ async function check(browser, mobile, theme) {
     page.on('pageerror', err => errors.push(err.message));
     await page.clock.setFixedTime(new Date('2026-12-28T04:29:59Z'));
     await page.goto(origin + '/admin');
+    await page.getByText(/Access could not be verified/).waitFor();
+    assert.equal(await page.getByRole('link',{name:'Account settings'}).count(),0);
+    verified = true;
+    await page.reload();
     const account = page.getByRole('link', { name: 'Account settings', exact: true });
     await account.click();
     await page.getByRole('heading', { name: 'Weekly Firestore backup' }).waitFor();

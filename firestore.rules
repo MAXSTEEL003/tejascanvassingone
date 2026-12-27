@@ -12,7 +12,7 @@ service cloud.firestore {
     // - Transitional allowance for internal @tejasc.in password accounts until all legacy logins
     //   complete custom-token / emailVerified backfill via Firebase Admin SDK.
     function isTrustedExternalOrInternalEmail(allowedEmails) {
-      return request.auth.token.email != null &&
+      return request.auth.token.get("email", "") != "" &&
         request.auth.token.email in allowedEmails && (
           request.auth.token.email_verified == true ||
           (
@@ -23,16 +23,24 @@ service cloud.firestore {
     }
 
     // Role helper: Check if authenticated user is a verified Administrator
+    function currentAdminSession() {
+      let path = /databases/$(database)/documents/private_access/admin-tejas-01;
+      return request.auth.uid != 'admin-tejas-01' ||
+        (exists(path) && get(path).data.get('disabled',false) == false &&
+         request.auth.token.get('adminVersion','') != '' &&
+         request.auth.token.adminVersion == get(path).data.version);
+    }
+
     function isAdmin() {
-      return isAuthenticated() && (
+      return isAuthenticated() && currentAdminSession() && (
         (
           request.auth.token.firebase.sign_in_provider == 'custom' &&
-          request.auth.token.role == 'admin' &&
-          request.auth.token.admin == true
+          request.auth.token.get('role','') == 'admin' &&
+          request.auth.token.get("admin", false) == true
         ) ||
-        request.auth.token.admin == true ||
+        request.auth.token.get("admin", false) == true ||
         (
-          request.auth.token.email_verified == true &&
+          request.auth.token.get("email_verified", false) == true &&
           request.auth.token.email in [
             'tejasadinarayan@gmail.com',
             'tejascanvassing@gmail.com',
@@ -44,39 +52,14 @@ service cloud.firestore {
       );
     }
 
-    // Role helper: Check if authenticated user is Operations Staff or Administrator
-    function currentStaffSession() {
-      let path = /databases/$(database)/documents/private_staff/$(request.auth.uid);
-      return (!exists(path) && !('staffVersion' in request.auth.token)) ||
-        (exists(path) && get(path).data.disabled == false &&
-          !(get(path).data.status.lower() in ['disabled', 'suspended', 'revoked', 'inactive', 'blocked']) &&
-          request.auth.token.get('staffVersion', '') == get(path).data.sessionVersion);
-    }
-
+    // Only active, versioned employee accounts receive operational permissions.
     function isStaff() {
-      return isAuthenticated() && (
-        isAdmin() ||
-        (currentStaffSession() && (
-        request.auth.token.get('role', '') == 'employee' ||
-        request.auth.token.role == 'staff' ||
-        (
-          request.auth.token.email_verified == true &&
-          request.auth.token.email in [
-            'employee@riceaggregator.com',
-            'employee1@riceaggregator.com',
-            'sortex@riceaggregator.com',
-            'tejas@riceaggregator.com',
-            'operations@riceaggregator.com',
-            'staff@riceaggregator.com'
-          ]
-        ) ||
-        isTrustedExternalOrInternalEmail([
-          'employee@tejasc.in',
-          'employee1@tejasc.in',
-          'sortex@tejasc.in',
-          'staff@tejasc.in'
-        ])))
-      );
+      let path = /databases/$(database)/documents/private_staff/$(request.auth.uid);
+      return isAuthenticated() && request.auth.token.get('role', '') == 'employee' &&
+        request.auth.token.get('staffVersion', '') != '' &&
+        exists(path) && get(path).data.disabled == false &&
+        !(get(path).data.status.lower() in ['disabled', 'suspended', 'revoked', 'inactive', 'blocked']) &&
+        request.auth.token.staffVersion == get(path).data.sessionVersion;
     }
 
     // Ownership helper: Check if document ID matches the caller's Firebase Auth UID
@@ -92,8 +75,8 @@ service cloud.firestore {
         (data.buyerId != null && data.buyerId == request.auth.uid) ||
         (data.userId != null && data.userId == request.auth.uid) ||
         (data.buyerIds != null && request.auth.uid in data.buyerIds) ||
-        (data.buyerEmail != null && request.auth.token.email_verified == true && request.auth.token.email != null && data.buyerEmail == request.auth.token.email) ||
-        (data.email != null && request.auth.token.email_verified == true && request.auth.token.email != null && data.email == request.auth.token.email)
+        (data.buyerEmail != null && request.auth.token.get("email_verified", false) == true && request.auth.token.get("email", "") != "" && data.buyerEmail == request.auth.token.email) ||
+        (data.email != null && request.auth.token.get("email_verified", false) == true && request.auth.token.get("email", "") != "" && data.email == request.auth.token.email)
       );
     }
 
@@ -102,14 +85,14 @@ service cloud.firestore {
     function isValidBuyerOrderCreate(data) {
       let matchesBuyerEmail =
         !('buyerEmail' in data) ||
-        (request.auth.token.email != null && data.buyerEmail == request.auth.token.email);
+        (request.auth.token.get("email", "") != "" && data.buyerEmail == request.auth.token.email);
       let matchesAltEmail =
         !('email' in data) ||
-        (request.auth.token.email != null && data.email == request.auth.token.email);
+        (request.auth.token.get("email", "") != "" && data.email == request.auth.token.email);
       let validBuyerIds =
         !('buyerIds' in data) ||
         (data.buyerIds is list && data.buyerIds.size() <= 1 && (data.buyerIds.size() == 0 || request.auth.uid in data.buyerIds));
-      return isAuthenticated() &&
+      return isAuthenticated() && !(request.auth.token.get('role','') in ['employee','staff']) &&
         data.get('buyerId', request.auth.uid) == request.auth.uid &&
         data.get('userId', request.auth.uid) == request.auth.uid &&
         ('buyerId' in data || 'userId' in data) &&
@@ -181,17 +164,24 @@ service cloud.firestore {
     // Public read for storefront; modifications restricted to Admin / Staff
     match /product_inventory/{productId} {
       allow read: if true;
-      allow write: if isAdmin() || isStaff();
+      allow write: if isAdmin();
+      allow update: if isStaff() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['price','stock','status']) &&
+        request.resource.data.price is number && request.resource.data.price > 0 &&
+        request.resource.data.price <= 100000000 &&
+        request.resource.data.get('stock', 0) is number &&
+        request.resource.data.get('stock', 0) >= 0 && request.resource.data.get('stock', 0) <= 100000000 &&
+        request.resource.data.get('status','In Stock') in ['In Stock','Low Stock','Out of Stock'];
     }
 
     match /store_config/{configId} {
       allow read: if true;
-      allow write: if isAdmin() || isStaff();
+      allow write: if isAdmin();
     }
 
     match /broadcast_notifications/{noticeId} {
       allow read: if true;
-      allow write: if isAdmin() || isStaff();
+      allow write: if isAdmin();
     }
 
     // Merchant Support Requests & Inquiries
@@ -203,15 +193,14 @@ service cloud.firestore {
                        request.resource.data.message.size() > 0 &&
                        request.resource.data.message.size() <= 2000 &&
                        !request.resource.data.keys().hasAny(['role', 'admin', 'isAdmin']);
-      allow read, update, delete: if isAdmin() || isStaff();
+      allow read, update, delete: if isAdmin();
     }
 
     // Buyer Self-Registration Requests
     match /buyer_registration_requests/{requestId} {
-      allow read: if isAdmin() || isStaff() || isOwner(requestId);
+      allow read: if isAdmin() || isOwner(requestId);
       allow create: if !request.resource.data.keys().hasAny(['password', 'assignedPassword', 'passwordHash', 'salt', 'plainPassword']) && (isAuthenticated() && (
         isAdmin() ||
-        isStaff() ||
         (
           isOwner(requestId) &&
           request.resource.data.get('id', requestId) == requestId &&
@@ -220,83 +209,101 @@ service cloud.firestore {
           request.resource.data.get('status', 'Pending Approval') == 'Pending Approval'
         )
       ));
-      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(['password', 'assignedPassword', 'passwordHash', 'salt', 'plainPassword']) && (isAdmin() || isStaff());
+      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(['password', 'assignedPassword', 'passwordHash', 'salt', 'plainPassword']) && (isAdmin());
       allow delete: if isAdmin();
     }
 
     // Placed Trade Orders & Contract Batches:
-    // - Reads: Strictly Admin & Staff ONLY. Buyers NEVER read whole placed_orders docs directly
+    // - Reads: Strictly Admin ONLY. Buyers NEVER read whole placed_orders docs directly
     //   (grouped POs contain sibling buyers' private data); Buyers read through GET /api/buyer/my-orders.
-    // - Creations: Admin or Staff only (Buyers create procurement_requests, never placed_orders directly)
+    // - Creations: Admin only (Buyers create procurement_requests, never placed_orders directly)
     // - Client Updates: Admin only for operational status, arrival, lifting, payment, & dispatch flags;
     //   immutable PO metadata, buyer ownership corrections, and audit metadata are reserved for server Admin SDK
     // - Deletes: Admin only
     match /placed_orders/{orderId} {
-      allow read: if isAdmin() || isStaff();
-      allow create: if isAdmin() || isStaff();
+      allow read: if isAdmin();
+      allow create: if isAdmin();
       allow update: if isAdmin() && preservesPlacedOrderCoreFields();
       allow delete: if isAdmin();
     }
 
     // Individual Sub-Orders from Store Bag View
     match /orders/{orderId} {
-      allow read: if isAdmin() || isStaff() || isOrderOwner(resource.data);
-      allow create: if isAdmin() || isStaff() || isValidBuyerOrderCreate(request.resource.data);
-      allow update: if isAdmin() || isStaff();
+      allow read: if isAdmin() || isOrderOwner(resource.data);
+      allow create: if isAdmin() || isValidBuyerOrderCreate(request.resource.data);
+      allow update: if isAdmin();
       allow delete: if isAdmin();
     }
 
     // Procurement Requests (Indent Demands): Restricted to Admin/Staff or the requesting Buyer
     match /procurement_requests/{requestId} {
-      allow read: if isAdmin() || isStaff() || isOrderOwner(resource.data);
-      allow create: if isAdmin() || isStaff() || isValidBuyerOrderCreate(request.resource.data);
-      allow update, delete: if isAdmin() || isStaff();
+      allow read: if isAdmin() || isOrderOwner(resource.data);
+      allow create: if isAdmin() || isValidBuyerOrderCreate(request.resource.data);
+      allow update, delete: if isAdmin();
     }
 
     // Warehouse Pending Loadings, Liftings, Schedules, Arrivals & Sheet Metadata: Restricted to Admin & Staff
     match /pending_loadings/{loadingId} {
-      allow read, write: if isAdmin() || isStaff();
+      allow read, write: if isAdmin();
     }
 
     match /lifting_entries/{liftingId} {
-      allow read, write: if isAdmin() || isStaff();
+      allow read, write: if isAdmin();
+    }
+
+    // Employee submissions cannot post financial records or overwrite a PO.
+    match /operation_submissions/{submissionId} {
+      allow read, update: if isAdmin();
+      allow create: if (isAdmin() || isStaff()) &&
+        request.resource.data.keys().hasOnly(['kind','po','details','createdAt','actor']) &&
+        request.resource.data.actor == request.auth.uid &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.kind in ['Loading','Dispatch','Arrival'] &&
+        request.resource.data.details is string && request.resource.data.details.size() > 0 &&
+        request.resource.data.details.size() <= 500 &&
+        request.resource.data.po is string && request.resource.data.po.matches('[^/]{1,150}') &&
+        exists(/databases/$(database)/documents/placed_orders/$(request.resource.data.po));
     }
 
     match /schedules/{scheduleId} {
-      allow read, write: if isAdmin() || isStaff();
+      allow read: if isStaff();
+      allow update: if isStaff() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
+        request.resource.data.status in ['Pending','In Progress','Completed'];
+      allow read, write: if isAdmin();
     }
 
     match /arrival_membership/{id} {
-      allow read, create, update: if isAdmin() || isStaff();
+      allow read, create, update: if isAdmin();
     }
     match /financial_archive/{id} {
       allow read, create: if isAdmin();
     }
     match /arrival_entries/{entryId} {
-      allow read, write: if isAdmin() || isStaff();
+      allow read, write: if isAdmin();
     }
 
     match /arrival_sheets/{sheetId} {
-      allow read, write: if isAdmin() || isStaff();
+      allow read, write: if isAdmin();
     }
 
     match /app_metadata/{metaId} {
-      allow read, write: if isAdmin() || isStaff();
+      allow read, write: if isAdmin();
     }
 
     // App A <-> App B Supplier Integration & Admin Inbox (/miller-updates):
     // Restricted strictly to Admin & Staff while external Miller Portal UI is deferred.
     // No public or unauthenticated miller access is permitted.
     match /supplier_portal_sync/{syncId} {
-      allow read, write: if isAdmin() || isStaff();
+      allow read, write: if isAdmin();
     }
 
     match /miller_updates/{updateId} {
-      allow read, write: if isAdmin() || isStaff();
+      allow read, write: if isAdmin();
     }
 
     match /miller_chats/{chatId} {
-      allow read, write: if isAdmin() || isStaff();
+      allow read, write: if isAdmin();
     }
 
     // Financial Ledgers & Commission Records: Strictly restricted to verified Administrators;
@@ -325,10 +332,9 @@ service cloud.firestore {
 
     // Mandi Stakeholders & Merchant Directories: Restricted to Admin, Staff, or profile owner (without privilege escalation)
     match /stakeholders/{userId} {
-      allow read: if isAdmin() || isStaff() || isOwner(userId);
+      allow read: if isAdmin() || isOwner(userId);
       allow create: if !request.resource.data.keys().hasAny(['password', 'assignedPassword', 'passwordHash', 'salt', 'plainPassword']) && (isAuthenticated() && (
         isAdmin() ||
-        isStaff() ||
         (
           isOwner(userId) &&
           request.resource.data.get('id', userId) == userId &&
@@ -336,7 +342,7 @@ service cloud.firestore {
           request.resource.data.get('type', 'buyers') == 'buyers'
         )
       ));
-      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(['password', 'assignedPassword', 'passwordHash', 'salt', 'plainPassword']) && (isAdmin() || isStaff() || (
+      allow update: if !request.resource.data.diff(resource.data).affectedKeys().hasAny(['password', 'assignedPassword', 'passwordHash', 'salt', 'plainPassword']) && (isAdmin() || (
         isOwner(userId) &&
         request.resource.data.get('id', userId) == userId &&
         !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'admin', 'isAdmin', 'type']) &&
@@ -353,8 +359,7 @@ service cloud.firestore {
     }
 
     match /suppliers/{supplierId} {
-      allow read, write: if isAdmin() || isStaff();
-      allow delete: if isAdmin();
+      allow read, write: if isAdmin();
     }
 
     match /users/{userId} {
@@ -369,21 +374,21 @@ service cloud.firestore {
     }
 
     // Audit trail for Placed Order Corrections & Buyer Transfers:
-    // Strictly read-only to Admin/Staff clients; ONLY the trusted backend Firebase Admin SDK writes logs
+    // Strictly read-only to Admin clients; ONLY the trusted backend Firebase Admin SDK writes logs
     match /placed_order_edit_logs/{logId} {
-      allow read: if isAdmin() || isStaff();
+      allow read: if isAdmin();
       allow create, update, delete: if false;
     }
 
     // Durable backend notification jobs (Email & WhatsApp) and chronological notification logs:
     // Read-only to Admin/Staff clients; ONLY the trusted backend Firebase Admin SDK writes jobs & logs
     match /notification_jobs/{jobId} {
-      allow read: if isAdmin() || isStaff();
+      allow read: if isAdmin();
       allow create, update, delete: if false;
     }
 
     match /notification_logs/{logId} {
-      allow read: if isAdmin() || isStaff();
+      allow read: if isAdmin();
       allow create, update, delete: if false;
     }
 

@@ -1,3 +1,6 @@
+import { OperationsEntry } from '../components/OperationsInbox';
+import { doc, updateDoc, runTransaction, getDocsFromServer, collection } from 'firebase/firestore';
+import { db } from '../lib/firebase';
 import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { 
@@ -25,7 +28,6 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR } from '../lib/utils';
-import { getCollectionDocs, syncCollection, setCollectionDoc } from '../lib/firebase';
 import { performSecureLogout } from '../lib/auth';
 
 interface EmployeePortalProps {
@@ -233,69 +235,6 @@ export function getTimingInfo(dateStr: string, status?: string): TimingInfo {
   };
 }
 
-const defaultSeedSchedules: ScheduleItem[] = [
-  {
-    id: 'SCH-101',
-    title: 'Verify 1121 Sella Batch #992 Moisture & Quality',
-    category: 'Quality Check',
-    date: getRelativeDateStr(0), // Today
-    time: '09:30 AM',
-    assignee: 'Vikram Singh',
-    priority: 'High',
-    status: 'In Progress',
-    description: 'Perform moisture test (<12%) and inspect chalky grain percentage before warehouse storage.',
-    location: 'Warehouse Bay #4, Gate 2'
-  },
-  {
-    id: 'SCH-102',
-    title: 'Inspect Unloading of Sona Masoori (260 QTLS)',
-    category: 'Work Task',
-    date: getRelativeDateStr(0), // Today
-    time: '11:00 AM',
-    assignee: 'Vikram Singh',
-    priority: 'High',
-    status: 'Pending',
-    description: 'Count bags against physical weighbridge slip and verify packaging intactness.',
-    location: 'Central Grain Godown Shed #2'
-  },
-  {
-    id: 'SCH-103',
-    title: 'Match Weighbridge Slip with Mill Manifest',
-    category: 'Quality Check',
-    date: getRelativeDateStr(1), // Tomorrow
-    time: '02:30 PM',
-    assignee: 'Vikram Singh',
-    priority: 'Medium',
-    status: 'Pending',
-    description: 'Reconcile gross and tare weights on gross slip with lorry driver copy.',
-    location: 'Weighbridge Desk'
-  },
-  {
-    id: 'SCH-104',
-    title: 'Scheduled Fumigation & Monsoon Tarpaulin Audit (Next Week)',
-    category: 'Work Task',
-    date: getRelativeDateStr(7), // 1 Week Later
-    time: '10:00 AM',
-    assignee: 'Vikram Singh',
-    priority: 'High',
-    status: 'Pending',
-    description: 'Check tarpaulin covers on bay stacks 14 to 22 for water leak prevention.',
-    location: 'Central Grain Warehouse Shed #3'
-  },
-  {
-    id: 'SCH-105',
-    title: 'Quarterly Physical Lot Inventory Count',
-    category: 'Work Task',
-    date: getRelativeDateStr(10), // 10 days later
-    time: '03:00 PM',
-    assignee: 'Vikram Singh',
-    priority: 'Low',
-    status: 'Pending',
-    description: 'Periodic count of milled stock vs physical tally sheets.',
-    location: 'APMC Yard Godown #1'
-  }
-];
-
 export default function EmployeePortalView({ defaultTab = 'schedule' }: EmployeePortalProps) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -336,52 +275,12 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
     try {
       setIsLoading(true);
 
-      // Load schedules
-      let loadedSchedules: ScheduleItem[] = [];
-      const localSchedStr = localStorage.getItem('schedule_events');
-      if (localSchedStr) {
-        try {
-          const parsed = JSON.parse(localSchedStr);
-          if (Array.isArray(parsed) && parsed.length > 0) loadedSchedules = parsed;
-        } catch (e) {}
-      }
-
-      if (loadedSchedules.length === 0) {
-        const cloudSchedules = await getCollectionDocs('schedules').catch(() => []);
-        if (Array.isArray(cloudSchedules) && cloudSchedules.length > 0) {
-          loadedSchedules = cloudSchedules as ScheduleItem[];
-        }
-      }
-
-      if (loadedSchedules.length === 0) {
-        loadedSchedules = defaultSeedSchedules;
-        localStorage.setItem('schedule_events', JSON.stringify(loadedSchedules));
-      } else {
-        // Upgrade legacy seeds if they don't have future tasks or only contain past dates
-        const hasFuture = loadedSchedules.some(s => getTimingInfo(s.date, s.status).daysDiff > 0);
-        if (!hasFuture && loadedSchedules.every(s => s.id?.startsWith('SCH-10'))) {
-          loadedSchedules = defaultSeedSchedules;
-          localStorage.setItem('schedule_events', JSON.stringify(loadedSchedules));
-        }
-      }
-      setSchedules(loadedSchedules);
-
-      // Load products / brand rates
-      let loadedProducts: BrandProduct[] = [];
-      const cloudProds = await getCollectionDocs('product_inventory').catch(() => []);
-      if (Array.isArray(cloudProds) && cloudProds.length > 0) {
-        loadedProducts = cloudProds as BrandProduct[];
-      } else {
-        const localProdsStr = localStorage.getItem('product_inventory');
-        if (localProdsStr) {
-          try {
-            const parsed = JSON.parse(localProdsStr);
-            if (Array.isArray(parsed) && parsed.length > 0) loadedProducts = parsed;
-          } catch (e) {}
-        }
-      }
-
-      setProducts(loadedProducts);
+      const [tasks, inventory] = await Promise.all([
+        getDocsFromServer(collection(db,'schedules')),
+        getDocsFromServer(collection(db,'product_inventory')),
+      ]);
+      setSchedules(tasks.docs.map(d => ({...d.data(), id:d.id} as ScheduleItem)));
+      setProducts(inventory.docs.map(d => ({...d.data(), id:d.id} as BrandProduct)));
     } catch (err) {
       console.warn('Error loading employee portal data:', err);
     } finally {
@@ -396,25 +295,10 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
   // Update Task Status by Employee (Pending -> In Progress -> Completed)
   const handleUpdateTaskStatus = async (taskId: string, nextStatus: 'Pending' | 'In Progress' | 'Completed') => {
     try {
-      const updated = schedules.map(item => {
-        if (item.id === taskId) {
-          return { ...item, status: nextStatus };
-        }
-        return item;
-      });
-      setSchedules(updated);
-      localStorage.setItem('schedule_events', JSON.stringify(updated));
-
-      const target = updated.find(i => i.id === taskId);
-      if (target) {
-        await setCollectionDoc('schedules', taskId, target).catch(() => {});
-      }
-
-      showToast(`Task status: "${nextStatus}"`);
-    } catch (e) {
-      console.error('Failed to update task status:', e);
-      showToast('Status updated');
-    }
+      await updateDoc(doc(db, 'schedules', taskId), {status:nextStatus});
+      setSchedules(items => items.map(item => item.id === taskId ? {...item, status:nextStatus} : item));
+      showToast('Task status saved');
+    } catch { showToast('Task update failed. Refresh and retry.'); }
   };
 
   // Filter Tasks assigned to this employee
@@ -680,6 +564,7 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
       {/* ============================================================== */}
       {activeTab === 'schedule' && (
         <div className="space-y-2">
+          <OperationsEntry />
           {/* Ultra-compact 4-column KPI strip */}
           <div className="grid grid-cols-4 gap-1.5">
             <div className="bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-xl p-2 text-center shadow-2xs">
@@ -881,7 +766,7 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
             ) : (
               filteredProducts.map((prod) => (
                 <div
-                  key={prod.id}
+                  key={JSON.stringify([prod.id,prod.price,prod.stock])}
                   className="bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-xl p-2.5 sm:p-3 shadow-2xs hover:border-[#C22424]/40 transition-all space-y-1.5"
                 >
                   {/* Row 1: Brand Name, Category, Stock Status */}
@@ -936,6 +821,27 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
                       </span>
                       <span className="text-[10px] font-bold text-[#6B7280]">/ QTL</span>
                     </div>
+                    <form className="flex flex-wrap justify-end gap-2 text-xs mt-2" onSubmit={async e => {
+                      e.preventDefault();
+                      const data = new FormData(e.currentTarget);
+                      const price = Number(data.get('price'));
+                      const stock = Number(data.get('stock'));
+                      try {
+                        await runTransaction(db, async tx => {
+                          const ref = doc(db,'product_inventory',prod.id);
+                          const current = (await tx.get(ref)).data();
+                          if (!current || current.price !== prod.price || current.stock !== prod.stock)
+                            throw new Error('Stale inventory');
+                          tx.update(ref,{price,stock});
+                        });
+                        showToast('Inventory saved');
+                        await loadData();
+                      } catch { showToast('Could not save. Refresh and check the current values.'); }
+                    }}>
+                      <label>Rate <input className="w-20 border bg-transparent" type="number" name="price" required min="0.01" step="0.01" defaultValue={prod.price}/></label>
+                      <label>Stock <input className="w-20 border bg-transparent" type="number" name="stock" required min="0" step="any" defaultValue={prod.stock}/></label>
+                      <button className="font-bold underline">Save</button>
+                    </form>
                   </div>
                 </div>
               ))

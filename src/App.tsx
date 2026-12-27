@@ -1,7 +1,7 @@
 import React, { useEffect, useState, lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { getVerifiedUserRole } from './lib/auth';
-import { AdminRoute, StaffRoute, MerchantRoute, MillerRoute } from './components/RouteGuards';
+import { VerifiedPortal, AdminRoute, StaffRoute, MerchantRoute, MillerRoute } from './components/RouteGuards';
 import { CartProvider } from './context/CartContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import PageFallback from './components/PageFallback';
@@ -55,7 +55,7 @@ function AdminPortalRoute() {
   }, []);
 
   if (role === 'admin') {
-    return <MainLayout />;
+    return <VerifiedPortal role="admin"><MainLayout /></VerifiedPortal>;
   }
 
   if (role === 'employee') {

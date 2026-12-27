@@ -1,3 +1,4 @@
+import { OperationsInbox } from '../components/OperationsInbox';
 import { invoiceBalance, invoiceRows } from '../lib/invoiceBalance';
 import { acknowledgeDrafts, commitDrafts, type Draft } from '../lib/arrivalWrites';
 import { auth } from '../lib/firebase';
@@ -3178,6 +3179,7 @@ export default function ArrivalEntry() {
             <div className="flex items-center gap-2">
               <h1 className="text-base font-black text-on-surface tracking-tight">Arrival Entry Workspace</h1>
               
+              <OperationsInbox />
               {/* Autosave Status Badge */}
               <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold border transition-all">
                 {saveStatus === 'saved' && (

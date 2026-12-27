@@ -232,7 +232,16 @@ function seedDefaultEmployees() {
 seedDefaultEmployees();
 
 // Cryptographic JWT Implementation (No external library dependency, purely Node crypto)
+// Rotate ADMIN_SESSION_EPOCH on every instance to invalidate password sessions
+// independently of password changes. Never put the password hash in a claim.
+function adminSessionVersion() {
+  return crypto.createHmac("sha256", SERVER_AUTH_SECRET)
+    .update(JSON.stringify(["admin-session-v1", adminPasswordRecord.hash, adminSalt, process.env.ADMIN_SESSION_EPOCH ?? ""]))
+    .digest("base64url");
+}
+
 export interface AuthTokenPayload {
+  adminVersion?: string;
   sub: string;
   username: string;
   role: "admin" | "employee" | "merchant";
@@ -247,6 +256,7 @@ export function createSignedToken(payload: Omit<AuthTokenPayload, "iat" | "exp">
   const now = Math.floor(Date.now() / 1000);
   const fullPayload: AuthTokenPayload = {
     ...payload,
+    ...(payload.role === "admin" ? { adminVersion: adminSessionVersion() } : {}),
     iat: now,
     exp: now + expiresInSeconds,
   };
@@ -277,7 +287,9 @@ export function verifySignedToken(token: string): AuthTokenPayload | null {
 
     const payload: AuthTokenPayload = JSON.parse(Buffer.from(payloadStr, "base64url").toString("utf8"));
     const now = Math.floor(Date.now() / 1000);
-    if (payload.exp && payload.exp < now) {
+    if (payload.role === "admin" && (process.env.ADMIN_LOGIN_DISABLED === "true" ||
+        payload.adminVersion !== adminSessionVersion())) return null;
+    if (!Number.isSafeInteger(payload.exp) || payload.exp <= now) {
       return null; // Expired
     }
 
@@ -335,7 +347,21 @@ authRouter.post("/login", async (req, res) => {
 
     // Check Admin Authentication
     if (roleHint === "admin" || isAdminUser) {
-      if (isAdminPass) {
+      if (isAdminPass && process.env.ADMIN_LOGIN_DISABLED !== "true") {
+        // A private record also lets operators suspend the account immediately.
+        if (durableStaffEnabled()) {
+          const db = staffDb();
+          const ref = db.doc("private_access/admin-tejas-01");
+          const allowed = await db.runTransaction(async tx => {
+            const control = (await tx.get(ref)).data();
+            if (control?.disabled === true) return false;
+            if (control?.version !== adminSessionVersion()) {
+              tx.set(ref, {version: adminSessionVersion()}, {merge: true});
+            }
+            return true;
+          });
+          if (!allowed) return res.sendStatus(403);
+        }
         const token = createSignedToken({
           sub: "admin-tejas-01",
           username: cleanUser || "tejasadinarayan",
@@ -345,6 +371,7 @@ authRouter.post("/login", async (req, res) => {
         });
 
         const fbCustom = await mintFirebaseCustomToken("admin-tejas-01", {
+          adminVersion: adminSessionVersion(),
           role: "admin",
           admin: true,
           username: cleanUser || "tejasadinarayan",
@@ -690,7 +717,29 @@ authRouter.post("/login", async (req, res) => {
 });
 
 // 2. GET /api/auth/verify (Token verification)
-authRouter.get("/verify", (req, res) => {
+authRouter.get("/operations-orders", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  const session = verifySignedToken(req.headers.authorization?.replace(/^Bearer /, "") || "");
+  if (session?.role !== "employee" || !durableStaffEnabled()) return res.sendStatus(403);
+  try {
+    const snapshot = await staffDb().collection("placed_orders").select("buyer","supplier","status","buyerPhone","brand","product","qty","quantity","originalOrders").get();
+    return res.json(snapshot.docs.map(d => operationalOrder(d.id, d.data())));
+  } catch { return res.sendStatus(503); }
+});
+
+// No raw grouped PO, financial fields, recipient lists or notification metadata.
+export function operationalOrder(id: string, order: Record<string, any>) {
+  const text = (v: unknown) => typeof v === "string" ? v.slice(0, 120) : "";
+  const lines = Array.isArray(order.originalOrders) && order.originalOrders.length ? order.originalOrders : [order];
+  return { id, status: text(order.status), lines: lines.map(line => ({
+    buyer: text(line?.buyer ?? order.buyer), supplier: text(line?.supplier ?? order.supplier),
+    product: text(line?.brand ?? line?.product), qty: Number(line?.qty ?? line?.quantity) || 0,
+    phone: text(line?.buyerPhone ?? order.buyerPhone),
+  })) };
+}
+
+authRouter.get("/verify", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
   const authHeader = req.headers.authorization || req.headers["x-auth-token"];
   const token = typeof authHeader === "string"
     ? (authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : authHeader.trim())
@@ -702,6 +751,9 @@ authRouter.get("/verify", (req, res) => {
 
   const payload = verifySignedToken(token);
   if (!payload) {
+    if (await verifyAdminRequest(req, {disallowBodyPassword:true, failClosed:true})) {
+      return res.json({valid:true,user:{role:"admin"}});
+    }
     return res.status(401).json({ valid: false, error: "Invalid or expired token." });
   }
 
@@ -742,7 +794,7 @@ authRouter.post("/verify-action", (req, res) => {
   }
 
   // Option B: Password-based verification
-  if (password) {
+  if (!durableStaffEnabled() && process.env.ADMIN_LOGIN_DISABLED !== "true" && password) {
     const clean = String(password).trim();
     if (verifyPassword(clean, adminPasswordRecord.hash, adminPasswordRecord.salt)) {
       return res.json({ authorized: true, action: action || "generic" });
@@ -863,8 +915,8 @@ authRouter.get("/employees", async (req, res) => {
     : null;
 
   const payload = token ? verifySignedToken(token) : null;
-  if (!payload || (payload.role !== "admin" && payload.role !== "employee")) {
-    return res.status(403).json({ success: false, error: "Staff authorization required." });
+  if (!payload || payload.role !== "admin") {
+    return res.status(403).json({ success: false, error: "Administrator authorization required." });
   }
 
   let employees = Array.from(employeeStore.values());
@@ -1434,7 +1486,14 @@ app.use((req, _res, next) => {
 app.use(async (req, res, next) => {
   if (!durableStaffEnabled()) return next();
   const raw = req.headers.authorization || req.get("x-auth-token");
-  const payload = raw && verifySignedToken(raw.replace(/^Bearer /, ""));
+  const payload = raw && verifySignedToken(raw.replace(/^Bearer /, "").trim());
+  if (payload && payload.role === "admin") {
+    try {
+      const control = (await staffDb().doc("private_access/admin-tejas-01").get()).data();
+      if (control?.disabled === true || control?.version !== payload.adminVersion) return res.sendStatus(401);
+      return next();
+    } catch { return res.status(503).json({code:"DURABLE_STORAGE_UNAVAILABLE",valid:false}); }
+  }
   if (!payload || payload.role !== "employee") return next();
   try {
     if (await activeStaff(staffDb(), payload.sub, payload.staffVersion)) return next();
@@ -2517,8 +2576,7 @@ app.post(
 
 async function requireOperations(req: express.Request, res: express.Response, next: express.NextFunction) {
   res.setHeader("Cache-Control", "private, no-store");
-  const session = verifySignedToken(req.headers.authorization?.replace(/^Bearer /, "") || "");
-  if (session?.role === "employee" || await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true })) {
+  if (await verifyAdminRequest(req, { disallowBodyPassword: true, failClosed: true })) {
     return next();
   }
   return res.status(401).json({ success: false, error: "Operations sign-in required." });
@@ -3273,7 +3331,7 @@ export async function verifyAdminRequest(
     : null;
 
   // On dispatch endpoints (where disallowBodyPassword is true), failClosed defaults to true
-  const shouldFailClosed = options.failClosed ?? options.disallowBodyPassword ?? false;
+  const shouldFailClosed = durableStaffEnabled() || (options.failClosed ?? options.disallowBodyPassword ?? false);
 
   if (token) {
     // 1. Check server-signed token HMAC (created via /api/auth/login)
@@ -3298,7 +3356,7 @@ export async function verifyAdminRequest(
   }
 
   // Reject body password if disallowBodyPassword is set (strictly enforced on PO and WhatsApp notification dispatches)
-  if (options.disallowBodyPassword) {
+  if (options.disallowBodyPassword || durableStaffEnabled() || process.env.ADMIN_LOGIN_DISABLED === "true") {
     return false;
   }
 
@@ -4087,7 +4145,7 @@ app.get(["/api/orders/:orderId/notification-logs", "/orders/:orderId/notificatio
     let isAuthorizedReader = false;
     if (token) {
       const hmacPayload = verifySignedToken(token);
-      if (hmacPayload && (hmacPayload.role === "admin" || hmacPayload.role === "employee")) {
+      if (hmacPayload?.role === "admin") {
         isAuthorizedReader = true;
       } else {
         const fbResult = await verifyFirebaseIdToken(token, undefined, {
@@ -4106,7 +4164,7 @@ app.get(["/api/orders/:orderId/notification-logs", "/orders/:orderId/notificatio
       return res.status(401).json({
         success: false,
         code: "UNAUTHORIZED",
-        error: "Authenticated administrator or staff session required to read notification logs.",
+        error: "Authenticated administrator session required to read notification logs.",
       });
     }
 
@@ -4217,7 +4275,7 @@ app.get(["/api/orders/:orderId/edit-logs", "/orders/:orderId/edit-logs"], async 
     let isAuthorizedReader = false;
     if (token) {
       const hmacPayload = verifySignedToken(token);
-      if (hmacPayload && (hmacPayload.role === "admin" || hmacPayload.role === "employee")) {
+      if (hmacPayload?.role === "admin") {
         isAuthorizedReader = true;
       } else {
         const fbResult = await verifyFirebaseIdToken(token, undefined, {
@@ -4236,7 +4294,7 @@ app.get(["/api/orders/:orderId/edit-logs", "/orders/:orderId/edit-logs"], async 
       return res.status(401).json({
         success: false,
         code: "UNAUTHORIZED",
-        error: "Authenticated administrator or staff session required to read edit logs.",
+        error: "Authenticated administrator session required to read edit logs.",
       });
     }
 

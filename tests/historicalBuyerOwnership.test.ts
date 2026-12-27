@@ -428,11 +428,12 @@ async function run() {
           getDocs(query(collection(buyerADb, "placed_orders"), where("buyerIds", "array-contains", "uid-buyer-a")))
         );
 
-        // Verified Admin & Staff CAN still read placed_orders cleanly
-        const adminClientDb = testEnv.authenticatedContext("admin-tejas-01", { role: "admin", admin: true, firebase: { sign_in_provider: "custom" } }).firestore();
+        // Only the current admin may read raw grouped orders
+        await adminDb.doc("private_access/admin-tejas-01").set({version:"current"});
+        const adminClientDb = testEnv.authenticatedContext("admin-tejas-01", { adminVersion:"current", role: "admin", admin: true, firebase: { sign_in_provider: "custom" } }).firestore();
         const staffClientDb = testEnv.authenticatedContext("EMP-01", { role: "employee", staff: true, firebase: { sign_in_provider: "custom" } }).firestore();
         await assertSucceeds(getDoc(doc(adminClientDb, "placed_orders", "TC-EMU-GRP")));
-        await assertSucceeds(getDoc(doc(staffClientDb, "placed_orders", "TC-EMU-GRP")));
+        await assertFails(getDoc(doc(staffClientDb, "placed_orders", "TC-EMU-GRP")));
 
         // Verify Admin SDK migration correctly wrote per-sub-order buyerId + parent buyerIds[] without altering totals/supplier
         const emuMigratedSnap = await adminDb.collection("placed_orders").doc("TC-EMU-GRP").get();

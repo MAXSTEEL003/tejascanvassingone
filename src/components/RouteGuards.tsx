@@ -1,6 +1,38 @@
 import React, { useState, useEffect } from 'react';
 import { Navigate, Outlet, useLocation } from 'react-router-dom';
-import { getVerifiedUserRole, ENABLE_MILLER_PORTAL, clearAuthSession } from '../lib/auth';
+import { getAuthToken, getValidAuthToken, getVerifiedUserRole, ENABLE_MILLER_PORTAL, clearAuthSession } from '../lib/auth';
+
+// Local storage is a routing hint only. Never mount privileged views on it alone.
+export function VerifiedPortal({role, children}: {role:'admin'|'employee'; children:React.ReactNode}) {
+  const [state,setState] = useState<'checking'|'allowed'|'denied'>('checking');
+  useEffect(() => {
+    let active = true;
+    const verify = async () => {
+      try {
+        const token = role === 'admin' ? await getValidAuthToken(false) : getAuthToken();
+        if (!token) throw new Error();
+        const response = await fetch('/api/auth/verify',{cache:'no-store',headers:{Authorization:'Bearer '+token}});
+        const result = response.ok && await response.json();
+        if (active) setState(result?.valid && result.user?.role === role ? 'allowed' : 'denied');
+      } catch { if (active) setState('denied'); }
+    };
+    void verify();
+    const timer = window.setInterval(verify, 60000);
+    window.addEventListener('focus',verify);
+    window.addEventListener('role-changed',verify);
+    window.addEventListener('storage',verify);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener('focus',verify);
+      window.removeEventListener('role-changed',verify);
+      window.removeEventListener('storage',verify);
+    };
+  }, [role]);
+  if (state === 'checking') return <p>Checking access…</p>;
+  if (state === 'denied') return <p>Access could not be verified. <a href={role === 'admin' ? '/login?portal=admin' : '/employee-login'}>Sign in again</a></p>;
+  return <>{children}</>;
+}
 
 /**
  * AdminRoute: Strictly guards routes meant exclusively for Administrator.
@@ -24,7 +56,7 @@ export function AdminRoute() {
   }, []);
 
   if (role === 'admin') {
-    return <Outlet />;
+    return <VerifiedPortal key={role} role={role}><Outlet /></VerifiedPortal>;
   }
 
   if (role === 'employee') {
@@ -63,8 +95,11 @@ export function StaffRoute() {
     };
   }, []);
 
+  if (role === 'employee' && !location.pathname.startsWith('/employee/')) {
+    return <Navigate to={location.pathname === '/inventory' ? '/employee/rates' : '/employee/schedule'} replace />;
+  }
   if (role === 'employee' || role === 'admin') {
-    return <Outlet />;
+    return <VerifiedPortal key={role} role={role}><Outlet /></VerifiedPortal>;
   }
 
   if (role === 'merchant') {
