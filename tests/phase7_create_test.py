@@ -71,6 +71,41 @@ def revised(docs):
                             dict(old, documents=docs, readTime='2026-01-03T00:00:00Z'))
 
 
+def expanded(split=False):
+    docs = grouped()
+    order = deepcopy(docs[-1])
+    order['name'] += 'Next'
+    order['fields']['id']['stringValue'] = 'NewNext'
+    lines = order['fields']['originalOrders']['arrayValue']['values']
+    if split:
+        lines.pop()
+    added = []
+    for i in range(2):
+        new = not split or i == 0
+        source = 'MO-Next' + str(i) if new else 'MO-Second'
+        if new:
+            lines[i]['mapValue']['fields']['id']['stringValue'] = source
+        for entry in deepcopy(docs[-3:-1]):
+            entry['name'] += source
+            fields = entry['fields']
+            fields['id']['stringValue'] += source
+            fields['subOrderId']['stringValue'] = source
+            if new:
+                fields['purchaseOrderNo']['stringValue'] = 'NewNext'
+            added.append(entry)
+    return docs + added + [order]
+
+
+def advance(docs, change=None):
+    old = dict(database=ledger.ROOT, documents=docs[:-8], readTime='2026-01-01T00:00:00Z')
+    reviewed = dict(old, readTime='2026-01-02T00:00:00Z')
+    prior = dict(old, documents=deepcopy(docs[:-5]), readTime='2026-01-03T00:00:00Z')
+    latest = dict(old, documents=docs, readTime='2026-01-04T00:00:00Z')
+    if change:
+        change(prior['documents'])
+    return ledger.advance(old, reviewed, prior, latest)
+
+
 class Create(unittest.TestCase):
     def test_prepare(self):
         docs = fixture()
@@ -109,6 +144,31 @@ class Create(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'New PO line'):
             revised(docs)
 
+    def test_dispatch(self):
+        def change(docs):
+            fields = docs[-1]['fields']
+            fields['poEmailStatus'] = {'stringValue': 'Pending'}
+            line = fields['originalOrders']['arrayValue']['values'][0]['mapValue']['fields']
+            line['whatsappSent'] = {'booleanValue': False}
+
+        for split in (True, False):
+            docs = expanded(split)
+            for doc in docs:
+                doc['updateTime'] = '2025-01-01T00:00:00Z'
+            self.assertEqual(advance(docs, change), plan(docs[:-8]))
+
+        def financial(prior):
+            change(prior)
+            fields = prior[-1]['fields']
+            line = fields['originalOrders']['arrayValue']['values'][0]['mapValue']['fields']
+            line['rate'] = {'integerValue': '1'}
+
+        with self.assertRaisesRegex(ValueError, 'Non-dispatch'):
+            advance(docs, financial)
+        docs[-2]['fields']['amount']['stringValue'] = '99'
+        with self.assertRaisesRegex(ValueError, 'mismatch'):
+            advance(docs)
+
     @unittest.skipUnless(re.fullmatch(r'127\.0\.0\.1:\d+', HOST), 'requires loopback emulator')
     def test_atomic(self):
         root = f'projects/demo-{uuid4().hex[:12]}/databases/(default)/documents'
@@ -121,7 +181,7 @@ class Create(unittest.TestCase):
             with opener.open(req, timeout=30) as response:
                 return json.loads(response.read().decode().replace(root, ledger.ROOT))
 
-        docs = grouped()
+        docs = expanded()
         for offset in range(0, len(docs), 300):
             chunk = docs[offset:offset+300]
             results = call('commit', {'writes': [{'update': d, 'currentDocument': {'exists': False}}
@@ -129,8 +189,8 @@ class Create(unittest.TestCase):
             for doc, result in zip(chunk, results, strict=True):
                 doc['updateTime'] = result['updateTime']
         base = ledger.versions({'documents': docs})
-        additions = revised(docs)
-        self.assertEqual(len(base), 1517)
+        additions = advance(docs)
+        self.assertEqual(len(base), 1522)
         stale = dict(base)
         stale[ledger.ROOT+'/placed_orders/PO-0'] = 'old'
         with self.assertRaisesRegex(ValueError, 'Source changed'):

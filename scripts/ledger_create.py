@@ -1,5 +1,6 @@
 """One reviewed ledger batch only. Never update/delete any existing document."""
 from collections import Counter
+from copy import deepcopy
 from contextlib import suppress
 from decimal import Decimal
 from hashlib import sha256
@@ -104,8 +105,93 @@ def reconcile(old, reviewed, latest):
     entries = [k for k in delta if k.startswith(PREFIX)]
     require(len(delta) == 3 and len(orders) == 1 and len(entries) == 2,
             'Expected exactly one new PO and two ledger entries')
-    po = after[orders[0]]['fields']
-    ref = orders[0].split('/')[-1]
+    return check_plan(latest, approved, orders, entries, 226)
+
+
+DISPATCH = set("""poEmailError poEmailStatus whatsappSent whatsappSentAt whatsappStatus
+whatsappError purchaseOrderSent purchaseOrderSentAt smtpMessageId emailDispatchMethod
+lastEmailDispatchedAt""".split())
+
+
+def financial_fields(doc):
+    fields = deepcopy(doc['fields'])
+    for obj in [fields] + [v['mapValue']['fields'] for v in
+                          fields['originalOrders']['arrayValue']['values']]:
+        for key in DISPATCH:
+            if key in obj:
+                require(set(obj[key]) <= {'stringValue', 'booleanValue', 'timestampValue',
+                                          'integerValue', 'doubleValue', 'nullValue'},
+                        'Unexpected dispatch data')
+                del obj[key]
+    return fields
+
+
+def advance(old, reviewed, prior, latest):
+    require(datetime.fromisoformat(latest['readTime']) > datetime.fromisoformat(prior['readTime']),
+            'Need a newer completed backup')
+    before, after = records(prior), records(latest)
+    baseline = versions(prior)
+    delta = versions(latest).keys() - baseline.keys()
+    changed = 0
+    for key in baseline:
+        require(key in after, 'Source changed or missing')
+        if before[key] == after[key]:
+            continue
+        require(key.startswith(ROOT + '/placed_orders/'), 'Existing ledger changed')
+        a, b = financial_fields(before[key]), financial_fields(after[key])
+        if a != b:
+            def lines(obj):
+                return [v['mapValue']['fields'] for v in obj['originalOrders']['arrayValue']['values']]
+            def diff(x, y):
+                return {k for k in x.keys() | y.keys() if x.get(k) != y.get(k)}
+            keys = diff(a, b)
+            for x, y in zip(lines(a), lines(b)):
+                keys.update(diff(x, y))
+            print('Changed PO fields:', sorted(keys & {'originalOrders','qty','rate','buyer',
+                  'supplier','status','id','subOrderId','amount','brand','product','buyerId'}))
+            raise ValueError('Non-dispatch PO change')
+        changed += 1
+    approved = reconcile(old, reviewed, prior)
+    print('PO updates limited to dispatch or version metadata:', changed)
+    prefix = ROOT + '/placed_orders/'
+    new = [k for k in delta if k.startswith(prefix)]
+    extra = [k for k in delta if k.startswith(PREFIX)]
+    require(len(delta) == 5 and len(new) == 1 and len(extra) == 4, 'Unexpected new records')
+    first = [k for k in baseline.keys() - versions(reviewed).keys() if k.startswith(prefix)]
+    orders = first + new
+    entries = [k for k in versions(latest).keys() - versions(reviewed).keys() if k.startswith(PREFIX)]
+    return check_plan(latest, approved, orders, entries, 227, extra)
+
+
+def check_plan(latest, approved, orders, entries, expected, extra=()):
+    after = records(latest)
+    gaps = {}
+    refs = set()
+    for index, order in enumerate(orders):
+        ref = order.split('/')[-1]
+        refs.add(ref)
+        linked = [k for k in entries if norm(field(after[k]['fields'], 'purchaseOrderNo')) == norm(ref)]
+        if extra:
+            print('Additional ledgers on PO', 226 + index, len(set(extra) & set(linked)))
+        gaps[ref] = check_order(after[order]['fields'], ref, after, linked)
+    require(len({norm(r) for r in refs}) == len(orders) and all(
+        norm(field(after[k]['fields'], 'purchaseOrderNo')) in {norm(r) for r in refs}
+        for k in entries), 'Unexpected new records')
+    rows, flags, count = candidates(latest)
+    for ref, missing in gaps.items():
+        new_rows = [r for r in rows if r[1] == ref]
+        require(len(new_rows) == len(missing) and
+                {(norm(r[2]), r[5]) for r in new_rows} == missing,
+                'New ledger reference mismatch')
+    original_rows = [r for r in rows if r[1] not in refs]
+    require(count == expected and not any(flags.values()) and len(original_rows) == 125
+            and build_rows(latest, original_rows) == approved,
+            'Missing ledger plan changed')
+    print('Separate gaps excluded from repair:', len(rows) - len(original_rows))
+    return approved
+
+
+def check_order(po, ref, after, entries):
     lines = po['originalOrders']['arrayValue']['values']
     require(len(lines) in (1, 2) and not flagged(po)
             and field(po, "status").lower() == "awaiting settlement" and
@@ -136,7 +222,7 @@ def reconcile(old, reviewed, latest):
         side = field(entry, 'partyType').lower()
         refs = {norm(field(entry, k)) for k in ('purchaseOrderNo', 'poNumber', 'mainPoNo')} - {''}
         link = (norm(field(entry, 'subOrderId')), side)
-        require(link in missing and side not in sides, 'New ledger reference mismatch')
+        require(link in missing and side in ("buyer", "supplier"), 'New ledger reference mismatch')
         sides.add(side)
         party, qty, amount = missing.pop(link)
         require(not flagged(entry) and field(entry, 'status').lower() == 'placed'
@@ -146,18 +232,8 @@ def reconcile(old, reviewed, latest):
                 and value(entry, 'qty') == qty and value(entry, 'amount') == amount,
                 'New ledger linkage, party, status or value mismatch')
 
-    rows, flags, count = candidates(latest)
-    # Independently account for gaps on the new PO, outside the approved batch.
-    new_rows = [r for r in rows if r[1] == ref]
-    original_rows = [r for r in rows if r[1] != ref]
-    require(len(new_rows) == len(missing) and
-            {(norm(r[2]), r[5]) for r in new_rows} == set(missing),
-            'New ledger reference mismatch')
-    require(count == 226 and not any(flags.values()) and len(original_rows) == 125
-            and build_rows(latest, original_rows) == approved,
-            'Missing ledger plan changed')
-    print('Separate gaps on new PO (excluded from repair):', len(missing))
-    return approved
+    require(sides == {'buyer', 'supplier'}, 'New ledger reference mismatch')
+    return set(missing)
 
 
 def read_versions(call, tx):
@@ -215,7 +291,7 @@ def google():
 
 
 def main():
-    require(len(sys.argv) == 3 and sys.argv[1] in ('--create-125', '--verify'), 'Missing mode or audit digest')
+    require(len(sys.argv) == 4 and re.fullmatch('[a-f0-9]{16,64}', sys.argv[3]) and sys.argv[1] in ('--create-125', '--verify'), 'Missing mode or audit digest')
     dirs = list(Path.home().glob('tejas-backup-*'))
     original, = [d for d in dirs if (d/'SHARE-audit.json').is_file()
                  and sha256((d/'SHARE-audit.json').read_bytes()).hexdigest() == sys.argv[2]]
@@ -226,10 +302,12 @@ def main():
     folder = max((d for d in dirs if (d/'SHARE-audit.json').is_file()),
                  key=lambda d: (d/'SHARE-audit.json').stat().st_mtime)
     fresh = load_backup(folder)
-    additions = reconcile(old, reviewed, fresh)
-    print('Backup checked. New PO and both ledger entries match. Same 125 missing entries.')
+    prior_dir, = [d for d in dirs if (d/'PRIVATE.sha256').is_file()
+                  and (d/'PRIVATE.sha256').read_text().startswith(sys.argv[3])]
+    additions = advance(old, reviewed, load_backup(prior_dir), fresh)
+    print('Backup checked. Both additional POs and linked entries checked. Same 125 missing entries.')
     baseline = versions(fresh)
-    require(len(baseline) == 1517 and len(additions) == 125, 'Unexpected baseline')
+    require(len(baseline) == 1522 and len(additions) == 125, 'Unexpected baseline')
     with tempfile.NamedTemporaryFile(mode='w', dir=folder, prefix='PRIVATE-ledger-plan-',
                                      suffix='.json', delete=False) as f:
         json.dump({'snapshot':fresh['readTime'], 'creates': additions}, f)
@@ -239,7 +317,7 @@ def main():
     if state == 'submitted':
         state = transact(call, baseline, additions, False)
     require(state == 'verified', 'Batch absent')
-    print('VERIFIED 125 ledger entries. 226 POs and 1291 original ledgers unchanged. Total ledgers 1416.')
+    print('VERIFIED 125 ledger entries. 227 POs and 1295 original ledgers unchanged. Total ledgers 1420.')
 
 
 if __name__ == '__main__':
@@ -249,7 +327,8 @@ if __name__ == '__main__':
     except (Exception, KeyboardInterrupt) as exc:
         reason = 'HTTP ' + str(exc.code) if isinstance(exc, HTTPError) else type(exc).__name__
         if isinstance(exc, ValueError) and str(exc) in {
-            'Need a newer completed backup', 'Original PO, ledger or arrival changed',
+            'Unexpected new records', 'Non-dispatch PO change', 'Existing ledger changed',
+            'Unexpected dispatch data', 'Need a newer completed backup', 'Original PO, ledger or arrival changed',
             'Expected exactly one new PO and two ledger entries', 'New PO identity or status requires review',
             'New PO line requires review', 'New ledger linkage, party, status or value mismatch',
             'New ledger reference mismatch', 'Missing ledger plan changed', 'Source changed or missing', 'Additional documents found',
