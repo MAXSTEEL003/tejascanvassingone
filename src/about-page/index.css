@@ -1,6 +1,9 @@
 @import url('https://fonts.googleapis.com/css2?family=Bodoni+Moda:ital,opsz,wght@0,6..96,400;0,6..96,500;0,6..96,700;1,6..96,400;1,6..96,500&family=Hanken+Grotesk:wght@300;400;500;600&family=DM+Mono:wght@400;500&display=swap');
 @import 'tailwindcss';
 
+/* Lazy-loaded About utilities must follow the app theme even after navigation. */
+@custom-variant dark (&:where(.dark, .dark *));
+
 @theme {
   --font-display: 'Bodoni Moda', Georgia, serif;
   --font-serif: 'Bodoni Moda', Georgia, serif;
@@ -154,6 +157,12 @@ input, textarea, select, button, a {
 
 /* circle cursor */
 .has-cursor, .has-cursor a, .has-cursor button, .has-cursor [role='tab'], .has-cursor label, .has-cursor [role='button'] { cursor: none; }
+
+/* Native modal dialogs sit above the decorative cursor in the top layer. */
+html.has-cursor dialog[open],
+html.has-cursor dialog[open]::backdrop { cursor: auto; }
+html.has-cursor dialog[open] :is(a, button, label, [role="button"], [role="tab"]) { cursor: pointer; }
+html.has-cursor:has(dialog[open]) :is(.cursor-ring, .cursor-dot) { visibility: hidden; }
 
 /* Text editing inputs get standard text cursor */
 .has-cursor input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="file"]):not([type="color"]),
