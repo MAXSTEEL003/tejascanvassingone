@@ -1,3 +1,4 @@
+import { AdminBackupReminder } from '../components/AdminBackupReminder';
 import { 
   Search, 
   Bell, 
@@ -375,7 +376,7 @@ export default function Navbar({
           <div className="mx-1 hidden h-8 w-px bg-outline-variant sm:block" />
 
           <Link
-            to={role === 'employee' ? '/employee/profile' : role === 'merchant' ? '/profile' : '/settings'}
+            to={role === 'employee' ? '/employee/profile' : role === 'merchant' ? '/profile' : role === 'admin' ? '/settings?tab=profile' : '/settings'}
             aria-label="Account settings"
             className="flex min-h-11 min-w-11 items-center justify-center gap-3 rounded-xl p-1 hover:bg-surface-container focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 dark:focus-visible:outline-red-400"
           >
@@ -383,7 +384,10 @@ export default function Navbar({
               <p className="text-sm font-bold text-on-surface">{userName}</p>
               <p className="text-[10px] font-semibold uppercase text-secondary">{roleLabel}</p>
             </div>
-            <span aria-hidden="true" className="grid size-8 shrink-0 place-items-center rounded-full border border-outline-variant bg-surface-container text-xs font-bold text-on-surface">{initials}</span>
+            <span aria-hidden="true" className="relative grid size-8 shrink-0 place-items-center rounded-full border border-outline-variant bg-surface-container text-xs font-bold text-on-surface">
+              {initials}
+              {role === 'admin' && <AdminBackupReminder indicator />}
+            </span>
           </Link>
         </div>
         </div>

@@ -1,3 +1,5 @@
+import { useSearchParams } from 'react-router-dom';
+import { AdminBackupReminder } from '../components/AdminBackupReminder';
 import { fetchAdmin } from '../lib/auth';
 import React, { useState, useEffect, useRef } from 'react';
 import { 
@@ -98,7 +100,15 @@ const initialSettings: NotificationSetting[] = [
 ];
 
 export default function NotificationSettings() {
-  const [activeTab, setActiveTab] = useState<'profile' | 'notifications' | 'dispatch_test'>('dispatch_test');
+  const [params, setParams] = useSearchParams();
+  const tab = params.get('tab');
+  const activeTab = tab === 'profile' || tab === 'notifications' ? tab : 'dispatch_test';
+  function setActiveTab(value: 'profile' | 'notifications' | 'dispatch_test') {
+    const updated = new URLSearchParams(params);
+    if (value === 'dispatch_test') updated.delete('tab');
+    else updated.set('tab', value);
+    setParams(updated, { replace: true });
+  }
   const [settings, setSettings] = useState(initialSettings);
   const [isSaving, setIsSaving] = useState(false);
   const [showSuccess, setShowSuccess] = useState(false);
@@ -793,6 +803,7 @@ export default function NotificationSettings() {
             transition={{ duration: 0.2 }}
             className="space-y-6"
           >
+            <AdminBackupReminder />
             {showProfileSuccess && (
               <div className="p-4 bg-emerald-500/10 border border-emerald-500/20 rounded-2xl flex items-center gap-3 text-emerald-600 dark:text-emerald-400 font-bold text-sm shadow-sm">
                 <CheckCircle2 className="w-5 h-5 shrink-0" />
