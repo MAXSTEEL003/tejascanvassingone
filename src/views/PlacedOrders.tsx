@@ -3355,29 +3355,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         </div>
       </div>
 
-      {isVerifiedAdmin && !offlineOnly && manualReferences.length > 0 && (
-        <section aria-label="Manual order reference" className="rounded-2xl border border-amber-500/40 bg-amber-500/5 p-4 text-on-surface">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="font-bold">Manual order reference</h2>
-            <span className="text-xs font-bold uppercase">{manualReferences.length} requests · {manualReferences.reduce((sum, r) => sum + (Number(r.qty) || 0), 0).toFixed(2)} QTLS</span>
-          </div>
-          <p className="my-2 text-sm text-secondary">Placement unconfirmed. Check the original email before taking action. Excluded from PO totals.</p>
-          <ul className="divide-y divide-outline-variant">
-            {manualReferences.map(row => (
-              <li key={row.id} className="flex flex-wrap justify-between gap-2 py-3 text-sm">
-                <div>
-                  <strong>{String(row.buyer || '')}</strong>
-                  <p className="text-xs text-secondary">{String(row.date || '')} · {row.id} · {String(row.supplier || '')}</p>
-                </div>
-                <div className="sm:text-right">
-                  <p>{String(row.product || '')}</p>
-                  <strong>{Number(row.qty || 0).toFixed(2)} QTLS · ₹{formatINR(Number(row.rate || 0))}</strong>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
+      {isVerifiedAdmin && !offlineOnly && <ManualReferences rows={manualReferences} />}
 
       <AnimatePresence>
         {!offlineOnly && showAutoSentBanner && (
@@ -6336,5 +6314,72 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       {renderDeleteAllModal()}
       {renderToast()}
     </div>
+  );
+}
+
+
+// Group only matching supplier/day rows. Bind a label to the exact request set,
+// so new requests cannot inherit an unrelated email reference.
+function ManualReferences({ rows }: { rows: any[] }) {
+  const groups = new Map<string, any[]>();
+  for (const row of rows) {
+    const group = row.supplier && row.date ? JSON.stringify([row.supplier, row.date]) : row.id;
+    groups.set(group, [...(groups.get(group) || []), row]);
+  }
+  return <>{Array.from(groups.values(), group => {
+    const storageKey = 'tejas:manual-reference:' + group.map(row => String(row.id).toUpperCase()).sort().join(',');
+    return <ManualReferenceCard key={storageKey} storageKey={storageKey} manualReferences={group} />;
+  })}</>;
+}
+
+function ManualReferenceCard({ storageKey, manualReferences }: { storageKey: string; manualReferences: any[] }) {
+  const [saved, setSaved] = useState(() => {
+    try {
+      const label = localStorage.getItem(storageKey) || '';
+      return /^TC-[A-Z0-9]{4,10}$/.test(label) ? label : '';
+    } catch { return ''; }
+  });
+  const [value, setValue] = useState(saved);
+  const [error, setError] = useState(false);
+  function save(label: string) {
+    try {
+      if (label) localStorage.setItem(storageKey, label);
+      else localStorage.removeItem(storageKey);
+      setSaved(label);
+      setValue(label);
+      setError(false);
+    } catch { setError(true); }
+  }
+  return (
+  <section aria-label="Manual order reference" className="rounded-2xl border border-amber-500/40 bg-amber-500/5 p-4 text-on-surface">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 className="font-bold">{saved ? 'Emailed PO · ' + saved : 'Manual order reference'}</h2>
+      <span className="text-xs font-bold uppercase">{manualReferences.length} requests · {manualReferences.reduce((sum, r) => sum + (Number(r.qty) || 0), 0).toFixed(2)} QTLS · ₹{formatINR(manualReferences.reduce((sum, r) => sum + (Number(r.qty) || 0) * (Number(r.rate) || 0), 0))}</span>
+    </div>
+    <p className="my-2 text-sm text-secondary">Reference only · Excluded from PO totals. No messages sent from this card.</p>
+    <ul className="divide-y divide-outline-variant">
+      {manualReferences.map(row => (
+        <li key={row.id} className="flex flex-wrap justify-between gap-2 py-3 text-sm">
+          <div>
+            <strong>{String(row.buyer || '')}</strong>
+            <p className="text-xs text-secondary">{String(row.date || '')} · {row.id} · {String(row.supplier || '')}</p>
+          </div>
+          <div className="sm:text-right">
+            <p>{String(row.product || '')}</p>
+            <strong>{Number(row.qty || 0).toFixed(2)} QTLS · ₹{formatINR(Number(row.rate || 0))}</strong>
+          </div>
+        </li>
+      ))}
+    </ul>
+    <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+      <input aria-label="Emailed PO number" placeholder="TC-…" className="w-40 rounded-lg border bg-surface p-2 text-on-surface"
+        value={value} maxLength={14} onChange={e => setValue(e.target.value.trim().toUpperCase().replace(/^#/, ''))} />
+      <button type="button" disabled={!/^TC-[A-Z0-9]{4,10}$/.test(value) || value === saved}
+        className="rounded-lg bg-primary px-3 py-2 font-bold text-on-primary disabled:opacity-50"
+        onClick={() => save(value)}>Save reference</button>
+      {saved && <button type="button" onClick={() => save('')}>Remove label</button>}
+      <span role="status">{error ? 'Browser storage unavailable' : 'This browser only'}</span>
+    </div>
+  </section>
   );
 }
