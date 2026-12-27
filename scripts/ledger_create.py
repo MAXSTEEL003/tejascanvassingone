@@ -107,38 +107,56 @@ def reconcile(old, reviewed, latest):
     po = after[orders[0]]['fields']
     ref = orders[0].split('/')[-1]
     lines = po['originalOrders']['arrayValue']['values']
-    require(len(lines) == 1 and not flagged(po) and
+    require(len(lines) in (1, 2) and not flagged(po)
+            and field(po, "status").lower() == "awaiting settlement" and
             all(norm(field(po, k)) in ('', norm(ref)) for k in ('id', 'purchaseOrderNo')),
             'New PO identity or status requires review')
-    line = lines[0]['mapValue']['fields']
-    source = field(line, 'id')
-    supplier = field(line, 'supplier') or field(po, 'supplier')
-    parties = {'buyer': field(line, 'buyer'), 'supplier': supplier}
-    require(source and all(parties.values()) and not flagged(line)
-            and field(line, 'status').lower() == 'approved'
-            and norm(field(line, 'subOrderId')) in ('', norm(source))
-            and field(po, 'supplier').casefold() in ('', supplier.casefold()),
-            'New PO line requires review')
-
     def value(obj, key):
         return number(str(next(iter(obj[key].values()))))
 
-    qty = value(line, 'qty')
-    amount = qty * value(line, 'rate')
+    missing = {}
+    for item in lines:
+        line = item['mapValue']['fields']
+        source = norm(field(line, 'id'))
+        supplier = field(line, 'supplier') or field(po, 'supplier')
+        buyer = field(line, 'buyer')
+        require(source and buyer and supplier and not flagged(line)
+                and field(line, 'status').lower() == 'approved'
+                and norm(field(line, 'subOrderId')) in ('', source)
+                and field(po, 'supplier').casefold() in ('', supplier.casefold())
+                and (source, 'buyer') not in missing, 'New PO line requires review')
+        qty = value(line, 'qty')
+        amount = qty * value(line, 'rate')
+        for side, party in [('buyer', buyer), ('supplier', supplier)]:
+            missing[source, side] = party.casefold(), qty, amount
+
+    sides = set()
     for key in entries:
         entry = after[key]['fields']
         side = field(entry, 'partyType').lower()
         refs = {norm(field(entry, k)) for k in ('purchaseOrderNo', 'poNumber', 'mainPoNo')} - {''}
-        require(side in parties and not flagged(entry) and field(entry, 'status').lower() == 'placed'
+        link = (norm(field(entry, 'subOrderId')), side)
+        require(link in missing and side not in sides, 'New ledger reference mismatch')
+        sides.add(side)
+        party, qty, amount = missing.pop(link)
+        require(not flagged(entry) and field(entry, 'status').lower() == 'placed'
                 and field(entry, 'id') in ('', key.split('/')[-1])
-                and refs == {norm(ref)} and norm(field(entry, 'subOrderId')) == norm(source)
-                and field(entry, 'partyName').casefold() == parties[side].casefold()
+                and refs == {norm(ref)}
+                and field(entry, 'partyName').casefold() == party
                 and value(entry, 'qty') == qty and value(entry, 'amount') == amount,
                 'New ledger linkage, party, status or value mismatch')
-        del parties[side]
+
     rows, flags, count = candidates(latest)
-    require(count == 226 and not any(flags.values()) and build_rows(latest, rows) == approved,
+    # Independently account for gaps on the new PO, outside the approved batch.
+    new_rows = [r for r in rows if r[1] == ref]
+    original_rows = [r for r in rows if r[1] != ref]
+    require(len(new_rows) == len(missing) and
+            {(norm(r[2]), r[5]) for r in new_rows} == set(missing),
+            'New ledger reference mismatch')
+    require(count == 226 and not any(flags.values()) and len(original_rows) == 125
+            and build_rows(latest, original_rows) == approved,
             'Missing ledger plan changed')
+    print('Separate gaps on new PO (excluded from repair):', len(missing))
     return approved
 
 
@@ -234,7 +252,7 @@ if __name__ == '__main__':
             'Need a newer completed backup', 'Original PO, ledger or arrival changed',
             'Expected exactly one new PO and two ledger entries', 'New PO identity or status requires review',
             'New PO line requires review', 'New ledger linkage, party, status or value mismatch',
-            'Missing ledger plan changed', 'Source changed or missing', 'Additional documents found',
+            'New ledger reference mismatch', 'Missing ledger plan changed', 'Source changed or missing', 'Additional documents found',
             'Existing batch differs', 'Batch absent', 'Backup checksum mismatch'}:
             reason = str(exc)
         sys.exit('HOLD. Verification incomplete (' + reason + '). Check with --verify before any retry.')

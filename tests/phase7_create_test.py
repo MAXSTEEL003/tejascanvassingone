@@ -51,6 +51,15 @@ def fixture(extra=False):
     return docs
 
 
+def grouped():
+    docs = fixture(True)
+    lines = docs[-1]['fields']['originalOrders']['arrayValue']['values']
+    second = deepcopy(lines[0])
+    second['mapValue']['fields']['id']['stringValue'] = 'MO-Second'
+    lines.append(second)
+    return docs
+
+
 def plan(docs):
     old = dict(database=ledger.ROOT, documents=docs, readTime='2026-01-01T00:00:00Z')
     return ledger.prepare(old, dict(old, readTime='2026-01-02T00:00:00Z'))
@@ -84,6 +93,22 @@ class Create(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 revised(bad)
 
+    def test_grouped(self):
+        docs = grouped()
+        for doc in docs:
+            doc['updateTime'] = '2025-01-01T00:00:00Z'
+        expected = plan(docs[:-3])
+        self.assertEqual(revised(docs), expected)
+        docs[-2]['fields']['subOrderId']['stringValue'] = 'MO-Second'
+        self.assertEqual(revised(docs), expected)
+        docs[-2]['fields']['amount']['stringValue'] = '999'
+        with self.assertRaises(ValueError):
+            revised(docs)
+        lines = docs[-1]['fields']['originalOrders']['arrayValue']['values']
+        lines[1] = deepcopy(lines[0])
+        with self.assertRaisesRegex(ValueError, 'New PO line'):
+            revised(docs)
+
     @unittest.skipUnless(re.fullmatch(r'127\.0\.0\.1:\d+', HOST), 'requires loopback emulator')
     def test_atomic(self):
         root = f'projects/demo-{uuid4().hex[:12]}/databases/(default)/documents'
@@ -96,7 +121,7 @@ class Create(unittest.TestCase):
             with opener.open(req, timeout=30) as response:
                 return json.loads(response.read().decode().replace(root, ledger.ROOT))
 
-        docs = fixture(True)
+        docs = grouped()
         for offset in range(0, len(docs), 300):
             chunk = docs[offset:offset+300]
             results = call('commit', {'writes': [{'update': d, 'currentDocument': {'exists': False}}
