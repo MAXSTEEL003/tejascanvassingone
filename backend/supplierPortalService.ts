@@ -1,4 +1,4 @@
-import { isPreviewEnvironment } from '../src/utils/previewIsolation';
+import { isPreviewEnvironment } from '../src/utils/previewIsolation.js';
 import crypto from "crypto";
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getFirestore, doc, getDoc, setDoc, updateDoc } from "firebase/firestore";

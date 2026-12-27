@@ -1,6 +1,6 @@
 import type { Firestore } from 'firebase-admin/firestore';
-import { isOfflinePlacedOrder } from '../src/utils/offlineOrderPolicy';
-import { summarizeOfflineMessages } from '../src/utils/offlineWhatsApp';
+import { isOfflinePlacedOrder } from '../src/utils/offlineOrderPolicy.js';
+import { summarizeOfflineMessages } from '../src/utils/offlineWhatsApp.js';
 
 type Acceptance = {orderId: string; subId: string};
 const rank: Record<string, number> = { Accepted: 1, Sent: 2, Failed: 3, Delivered: 4, Read: 5 };

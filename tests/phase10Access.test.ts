@@ -17,6 +17,13 @@ try {
   await once(server, 'listening');
   const address = server.address();
   assert(address && typeof address !== 'string');
+  for (const route of ['/api/auth/login', '/api?_path=/api/auth/login']) {
+    const invalid = await fetch('http://127.0.0.1:' + address.port + route, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roleHint: 'admin', username: 'admin', password: randomUUID() }),
+    });
+    assert.equal(invalid.status, 401, route);
+  }
   const get = (token: string, path = 'verify') =>
     fetch('http://127.0.0.1:' + address.port + '/api/auth/' + path, {
       headers: { Authorization: 'Bearer ' + token },

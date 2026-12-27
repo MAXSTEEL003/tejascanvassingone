@@ -1,5 +1,5 @@
 import type { Firestore } from 'firebase-admin/firestore';
-import { isOfflinePlacedOrder } from '../src/utils/offlineOrderPolicy';
+import { isOfflinePlacedOrder } from '../src/utils/offlineOrderPolicy.js';
 
 // A manual dispatch is not a delivery job. Never pick these documents up in
 // recovery. An uncertain provider result must be reconciled before another send.

@@ -1,8 +1,8 @@
-import { reserveManualDispatch } from '../backend/manualDispatch';
-import { matchesSecret, savePartnerSecret } from '../backend/partnerCredentials';
-import { activeStaff, findStaff, changeStaff, type StaffRecord } from '../backend/staffStore';
-import { recordOfflineReceipt } from '../backend/offlineReceipts';
-import { isOfflinePlacedOrder } from '../src/utils/offlineOrderPolicy';
+import { reserveManualDispatch } from '../backend/manualDispatch.js';
+import { matchesSecret, savePartnerSecret } from '../backend/partnerCredentials.js';
+import { activeStaff, findStaff, changeStaff, type StaffRecord } from '../backend/staffStore.js';
+import { recordOfflineReceipt } from '../backend/offlineReceipts.js';
+import { isOfflinePlacedOrder } from '../src/utils/offlineOrderPolicy.js';
 import express from "express";
 import crypto from "crypto";
 import fs from "fs";
@@ -55,7 +55,7 @@ import {
   getFirebaseAdminApp,
   mintFirebaseCustomToken,
 } from "../backend/firebaseTokenVerifier.js";
-import { checkout, CheckoutConflict, InvalidCheckout } from '../backend/storeCheckout';
+import { checkout, CheckoutConflict, InvalidCheckout } from '../backend/storeCheckout.js';
 import { getFirestore as getAdminFirestore } from "firebase-admin/firestore";
 import { getAuth as getAdminAuth } from "firebase-admin/auth";
 import {
@@ -311,7 +311,7 @@ export function isMillerPortalEnabled(): boolean {
 // 1. POST /api/auth/login
 authRouter.post("/login", async (req, res) => {
   try {
-    const { username, password, roleHint, firebaseIdToken } = req.body;
+    const { username, password, roleHint, firebaseIdToken } = req.body ?? {};
     const cleanUser = String(username || "").trim();
     const cleanPass = String(password || "").trim();
     const cleanFbIdToken = typeof firebaseIdToken === "string" ? firebaseIdToken.trim() : "";
@@ -350,17 +350,22 @@ authRouter.post("/login", async (req, res) => {
       if (isAdminPass && process.env.ADMIN_LOGIN_DISABLED !== "true") {
         // A private record also lets operators suspend the account immediately.
         if (durableStaffEnabled()) {
-          const db = staffDb();
-          const ref = db.doc("private_access/admin-tejas-01");
-          const allowed = await db.runTransaction(async tx => {
-            const control = (await tx.get(ref)).data();
-            if (control?.disabled === true) return false;
-            if (control?.version !== adminSessionVersion()) {
-              tx.set(ref, {version: adminSessionVersion()}, {merge: true});
-            }
-            return true;
-          });
-          if (!allowed) return res.sendStatus(403);
+          try {
+            const db = staffDb();
+            const ref = db.doc("private_access/admin-tejas-01");
+            const allowed = await db.runTransaction(async tx => {
+              const control = (await tx.get(ref)).data();
+              if (control?.disabled === true) return false;
+              if (control?.version !== adminSessionVersion()) {
+                tx.set(ref, {version: adminSessionVersion()}, {merge: true});
+              }
+              return true;
+            });
+            if (!allowed) return res.sendStatus(403);
+          } catch {
+            console.error("Admin login failed at session control lookup");
+            return res.status(503).json({ success: false, code: "ADMIN_SESSION_UNAVAILABLE", error: "Administrator session verification unavailable." });
+          }
         }
         const token = createSignedToken({
           sub: "admin-tejas-01",
