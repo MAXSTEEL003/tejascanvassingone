@@ -1107,7 +1107,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     }
   };
 
-  const handleRetryWhatsApp = async (order: any, e?: React.MouseEvent) => {
+  const handleRetryWhatsApp = async (order: any, e?: React.MouseEvent, resend = false) => {
     if (e) e.stopPropagation();
     if (!order || !order.id) return;
     if (isOfflinePlacedOrder(order)) {
@@ -1156,7 +1156,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       }
 
       const selectedManual = subs.filter(isManualOrder);
-      if (selectedManual.length && !window.confirm(
+      if ((resend || selectedManual.length) && !window.confirm(
         `Send WhatsApp to these recipients?\n\n${whatsappRetryPayloads.map((recipient: { buyerName: string; to: string }) => `${recipient.buyerName} · +${recipient.to}`).join('\n')}`
       )) return;
       setRetryingOrderWhatsApp(order.id);
@@ -1165,6 +1165,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         orderId: order.id,
         poNumber: order.id,
         channel: 'whatsapp',
+        forceResendWhatsApp: resend,
         whatsappRequests: whatsappRetryPayloads,
       });
 
@@ -3600,8 +3601,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                         return '';
                       })();
 
-                      const canRetryEmail = ['Queued', 'Failed', 'Not attempted', 'Simulated'].includes(emailStatus);
-                      const canRetryWhatsApp = ['Queued', 'Failed', 'Not attempted', 'Simulated'].includes(waStatus);
+                      const resendWhatsApp = waStatus === 'Accepted' || waStatus === 'Delivered';
 
                       return (
                         <div className="bg-surface-container-low/70 dark:bg-neutral-900/50 p-3.5 rounded-xl border border-outline-variant/30 space-y-2.5">
@@ -3654,41 +3654,37 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                               </span>
                             </div>
 
-                            {/* Retry Buttons */}
-                            <div className="flex items-center gap-2">
-                              {canRetryEmail && (
-                                <button
-                                  type="button"
-                                  disabled={retryingOrderEmail === order.id}
-                                  onClick={(e) => handleRetryEmail(order, e)}
-                                  className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-500/10 hover:bg-blue-600 text-blue-700 dark:text-blue-300 hover:text-white text-[10px] font-black uppercase tracking-wider border border-blue-500/30 transition-all cursor-pointer shadow-2xs disabled:opacity-50"
-                                  title="Retry sending PO Email to supplier"
-                                >
-                                  {retryingOrderEmail === order.id ? (
-                                    <Loader2 className="w-3 h-3 animate-spin" />
-                                  ) : (
-                                    <RefreshCw className="w-3 h-3" />
-                                  )}
-                                  <span>Retry PO Email</span>
-                                </button>
-                              )}
+                            {/* Explicit channel actions stay available after delivery. */}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={!!retryingOrderEmail || emailStatus === 'Sending'}
+                                onClick={(e) => handleRetryEmail(order, e)}
+                                className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-500/10 hover:bg-blue-600 text-blue-700 dark:text-blue-300 hover:text-white text-[10px] font-black uppercase tracking-wider border border-blue-500/30 transition-all cursor-pointer shadow-2xs disabled:opacity-50"
+                                title="Resend PO email to supplier"
+                              >
+                                {retryingOrderEmail === order.id ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="w-3 h-3" />
+                                )}
+                                <span>Resend Email</span>
+                              </button>
 
-                              {canRetryWhatsApp && (
-                                <button
-                                  type="button"
-                                  disabled={retryingOrderWhatsApp === order.id}
-                                  onClick={(e) => handleRetryWhatsApp(order, e)}
-                                  className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-600 text-emerald-700 dark:text-emerald-300 hover:text-white text-[10px] font-black uppercase tracking-wider border border-emerald-500/30 transition-all cursor-pointer shadow-2xs disabled:opacity-50"
-                                  title="Retry sending WhatsApp notification to buyer(s)"
-                                >
-                                  {retryingOrderWhatsApp === order.id ? (
-                                    <Loader2 className="w-3 h-3 animate-spin" />
-                                  ) : (
-                                    <RefreshCw className="w-3 h-3" />
-                                  )}
-                                  <span>Retry WhatsApp</span>
-                                </button>
-                              )}
+                              <button
+                                type="button"
+                                disabled={!!retryingOrderWhatsApp || waStatus === 'Sending'}
+                                onClick={(e) => handleRetryWhatsApp(order, e, resendWhatsApp)}
+                                className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-600 text-emerald-700 dark:text-emerald-300 hover:text-white text-[10px] font-black uppercase tracking-wider border border-emerald-500/30 transition-all cursor-pointer shadow-2xs disabled:opacity-50"
+                                title="Resend WhatsApp notification to buyer(s)"
+                              >
+                                {retryingOrderWhatsApp === order.id ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="w-3 h-3" />
+                                )}
+                                <span>Resend WhatsApp</span>
+                              </button>
                             </div>
                           </div>
 

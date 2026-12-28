@@ -87,7 +87,7 @@ async function check(browser, mobile, theme) {
         { id: 'test-buyer-beta', name: 'Synthetic Beta' },
       ] }));
       localStorage.setItem('placed_orders', JSON.stringify([{
-        id: 'TC-SYNTH001', supplier: 'Synthetic Mill', buyer: 'Synthetic Beta',
+        id: 'TC-SYNTH001', whatsappStatus: 'Delivered', supplier: 'Synthetic Mill', buyer: 'Synthetic Beta',
         product: 'Synthetic rice', status: 'Approved', qty: 25, rate: 4100,
         sellerEmail: 'mill@example.invalid', poEmailStatus: 'Failed', poEmailError: 'Simulated provider error',
         placedAt: '2026-12-20T04:00:00Z',
@@ -226,6 +226,12 @@ async function check(browser, mobile, theme) {
       return window.accessFlash;
     }), false, 'Navigation from dashboard must not restart access verification');
     assert.equal(await page.getByText('PO Email: Queued', { exact: true }).count(), 0);
+    for (const name of ['Resend Email', 'Resend WhatsApp']) {
+      const button = page.getByRole('button', { name, exact: true }).first();
+      await button.waitFor();
+      assert.equal(await button.isEnabled(), true);
+    }
+    assert.equal(await page.getByText(/Open WhatsApp Web on each buyer row/).count(), 0);
     await page.getByRole('button', { name: 'Track Email', exact: true }).first().click();
     await page.getByRole('heading', { name: 'Purchase Order Email Tracking' }).waitFor();
     assert.equal(await page.getByRole('link', { name: 'Open draft in Gmail' }).count(), 0, 'Isolated preview must not open external Gmail');

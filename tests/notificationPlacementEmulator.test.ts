@@ -73,6 +73,14 @@ try {
   await service.dispatchOrderNotificationsDurable(request);
   await service.dispatchOrderNotificationsDurable({...request, orderId: 'OFF-PO-' + orderId, poNumber: 'OFF-PO-' + orderId});
   assert.equal(calls.length, 3);
+  await service.dispatchOrderNotificationsDurable({
+    ...request, isRetry: true, retryChannel: 'whatsapp', forceResendWhatsApp: true,
+  });
+  assert.deepEqual(calls.slice(3).sort(), ['919000000001', '919000000002']);
+  await service.dispatchOrderNotificationsDurable({
+    ...request, isRetry: true, retryChannel: 'email', forceResendEmail: true,
+  });
+  assert.deepEqual(calls.slice(5), ['mill@example.invalid']);
   assert.equal((await db.collection('notification_jobs').where('orderId','==',orderId).get()).size, 3);
   console.log('PASS: grouped PO, email, two buyers, duplicate suppression and offline exclusion');
 } finally {
