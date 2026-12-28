@@ -199,7 +199,8 @@ export default function LedgerManagement() {
         const brand = (po.brand || '').toLowerCase();
         const bill = (po.billNo || '').toLowerCase();
 
-        const poNoMatch = poNo.includes(q) || subId.includes(q);
+        const poNoMatch = poNo.includes(q) || subId.includes(q) ||
+          String(po.rawOrder?.subOrderId || '').toLowerCase().includes(q);
         const buyerMatch = buyer.includes(q);
         const supMatch = sup.includes(q);
         const brandMatch = brand.includes(q);

@@ -832,7 +832,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     portalParam === 'merchant'
   );
   const [expandedId, setExpandedId] = useState<string | null>(null);
-  const [manualReferences, setManualReferences] = useState<any[]>([]);
   const [currentPlacedOrders, setCurrentPlacedOrders] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(isMerchant);
   const [supplierFilter, setSupplierFilter] = useState('all');
@@ -848,7 +847,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
   const [selectedOrderForTracking, setSelectedOrderForTracking] = useState<any | null>(null);
   const [selectedOrderForPortalSync, setSelectedOrderForPortalSync] = useState<any | null>(null);
   const [trackingRecordMap, setTrackingRecordMap] = useState<Record<string, any>>({});
-  const [orderSearch, setOrderSearch] = useState('');
+  const [orderSearch, setOrderSearch] = useState<string>(() => typeof location.state?.orderSearch === 'string' ? location.state.orderSearch : '');
   const [emailFilter, setEmailFilter] = useState<'all' | 'queued' | 'sent_unconfirmed' | 'delivered' | 'bounced' | 'awaiting_ack' | 'acknowledged'>('all');
   const [retryingOrderEmail, setRetryingOrderEmail] = useState<string | null>(null);
   const [retryingOrderWhatsApp, setRetryingOrderWhatsApp] = useState<string | null>(null);
@@ -2115,29 +2114,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         ? buildMerchantOrders(mergedPlaced, mergedProc, finalArrivals, merchantName, merchantEmail, merchantUserId)
         : buildAdminOrders(mergedPlaced, mergedProc, finalArrivals);
 
-      // Older deployments could email before committing placement. Keep these
-      // references outside the operational list, totals, archives and dispatch.
-      if (request === buyerRequest.current && !offlineOnly && getVerifiedUserRole() === 'admin') {
-        const key = (id: unknown) => String(id ?? '').trim().replace(/^#/, '').toUpperCase();
-        const linked = new Set<string>();
-        for (const po of mergedPlaced) {
-          linked.add(key(po?.id));
-          if (Array.isArray(po?.originalOrders)) {
-            for (const line of po.originalOrders) {
-              for (const id of [line?.id, line?.orderNo, line?.buyerRequestNo]) linked.add(key(id));
-            }
-          }
-        }
-        const references = new Map<string, any>();
-        for (const row of cloudProcurementsRaw || []) {
-          const id = key(row?.id);
-          if (!/^MO-\d+$/.test(id) || linked.has(id) || row.status !== 'Approved' ||
-              row._isLocalDraft !== true || row.isArchived || row.convertedTo || row.placedAt ||
-              row.purchaseOrderNo || row.poNumber || !(row.isManual || row.orderType === 'manual')) continue;
-          references.set(id, row);
-        }
-        setManualReferences(Array.from(references.values()));
-      }
       setCurrentPlacedOrders(cloudOrders);
       perfMark('placed_orders:data_ready');
       perfEnd('placed_orders:load', loadStartedAt, { rows: cloudOrders.length });
@@ -3354,8 +3330,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
           </button>
         </div>
       </div>
-
-      {isVerifiedAdmin && !offlineOnly && <ManualReferences rows={manualReferences} />}
 
       <AnimatePresence>
         {!offlineOnly && showAutoSentBanner && (
@@ -6314,72 +6288,5 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       {renderDeleteAllModal()}
       {renderToast()}
     </div>
-  );
-}
-
-
-// Group only matching supplier/day rows. Bind a label to the exact request set,
-// so new requests cannot inherit an unrelated email reference.
-function ManualReferences({ rows }: { rows: any[] }) {
-  const groups = new Map<string, any[]>();
-  for (const row of rows) {
-    const group = row.supplier && row.date ? JSON.stringify([row.supplier, row.date]) : row.id;
-    groups.set(group, [...(groups.get(group) || []), row]);
-  }
-  return <>{Array.from(groups.values(), group => {
-    const storageKey = 'tejas:manual-reference:' + group.map(row => String(row.id).toUpperCase()).sort().join(',');
-    return <ManualReferenceCard key={storageKey} storageKey={storageKey} manualReferences={group} />;
-  })}</>;
-}
-
-function ManualReferenceCard({ storageKey, manualReferences }: { storageKey: string; manualReferences: any[] }) {
-  const [saved, setSaved] = useState(() => {
-    try {
-      const label = localStorage.getItem(storageKey) || '';
-      return /^TC-[A-Z0-9]{4,10}$/.test(label) ? label : '';
-    } catch { return ''; }
-  });
-  const [value, setValue] = useState(saved);
-  const [error, setError] = useState(false);
-  function save(label: string) {
-    try {
-      if (label) localStorage.setItem(storageKey, label);
-      else localStorage.removeItem(storageKey);
-      setSaved(label);
-      setValue(label);
-      setError(false);
-    } catch { setError(true); }
-  }
-  return (
-  <section aria-label="Manual order reference" className="rounded-2xl border border-amber-500/40 bg-amber-500/5 p-4 text-on-surface">
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2 className="font-bold">{saved ? 'Emailed PO · ' + saved : 'Manual order reference'}</h2>
-      <span className="text-xs font-bold uppercase">{manualReferences.length} requests · {manualReferences.reduce((sum, r) => sum + (Number(r.qty) || 0), 0).toFixed(2)} QTLS · ₹{formatINR(manualReferences.reduce((sum, r) => sum + (Number(r.qty) || 0) * (Number(r.rate) || 0), 0))}</span>
-    </div>
-    <p className="my-2 text-sm text-secondary">Reference only · Excluded from PO totals. No messages sent from this card.</p>
-    <ul className="divide-y divide-outline-variant">
-      {manualReferences.map(row => (
-        <li key={row.id} className="flex flex-wrap justify-between gap-2 py-3 text-sm">
-          <div>
-            <strong>{String(row.buyer || '')}</strong>
-            <p className="text-xs text-secondary">{String(row.date || '')} · {row.id} · {String(row.supplier || '')}</p>
-          </div>
-          <div className="sm:text-right">
-            <p>{String(row.product || '')}</p>
-            <strong>{Number(row.qty || 0).toFixed(2)} QTLS · ₹{formatINR(Number(row.rate || 0))}</strong>
-          </div>
-        </li>
-      ))}
-    </ul>
-    <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
-      <input aria-label="Emailed PO number" placeholder="TC-…" className="w-40 rounded-lg border bg-surface p-2 text-on-surface"
-        value={value} maxLength={14} onChange={e => setValue(e.target.value.trim().toUpperCase().replace(/^#/, ''))} />
-      <button type="button" disabled={!/^TC-[A-Z0-9]{4,10}$/.test(value) || value === saved}
-        className="rounded-lg bg-primary px-3 py-2 font-bold text-on-primary disabled:opacity-50"
-        onClick={() => save(value)}>Save reference</button>
-      {saved && <button type="button" onClick={() => save('')}>Remove label</button>}
-      <span role="status">{error ? 'Browser storage unavailable' : 'This browser only'}</span>
-    </div>
-  </section>
   );
 }

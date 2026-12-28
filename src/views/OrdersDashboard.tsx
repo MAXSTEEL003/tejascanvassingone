@@ -910,6 +910,7 @@ export default function OrdersDashboard() {
   const {
     totalApprovedQtls,
     totalApprovedCount,
+    orphanLedgerPoCount,
     todayApprovedOrders,
     todayPlacedOrders,
     todayApprovedQtls,
@@ -945,11 +946,31 @@ export default function OrdersDashboard() {
     [placedOrdersList],
   );
 
+  const placementSummary = orphanLedgerPoCount
+    ? `${totalApprovedCount} placed orders · ${orphanLedgerPoCount} ledger-only (included in QTLS)`
+    : `${totalApprovedCount} placed orders till date`;
+
+  const historyParents = useMemo(() => {
+    const links = new Map<string, string | null>();
+    for (const parent of placedOrdersList) {
+      if (!parent || parent.isArchived || parent.isOfflineOrder || parent.orderType === 'offline') continue;
+      const po = [parent.poNumber, parent.batchId, parent.id, parent.purchaseOrderNo]
+        .map(value => String(value || '').trim().toUpperCase())
+        .find(value => /^TC-[A-Z0-9]{4,10}$/.test(value));
+      if (!po || !Array.isArray(parent.originalOrders)) continue;
+      for (const child of parent.originalOrders) {
+        const key = String(child?.id || '').trim().replace(/^#/, '').toUpperCase();
+        if (key) links.set(key, links.has(key) && links.get(key) !== po ? null : po);
+      }
+    }
+    return links;
+  }, [placedOrdersList]);
+
   const stats = useMemo(() => [
     {
       label: 'Total Approved Orders',
       value: `${totalApprovedQtls.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} QTLS`,
-      sub: `${totalApprovedCount} placed orders till date`,
+      sub: placementSummary,
       icon: CheckCircle2,
       color: 'text-primary'
     },
@@ -974,7 +995,7 @@ export default function OrdersDashboard() {
       icon: CreditCard,
       color: 'text-blue-500'
     },
-  ], [totalApprovedQtls, totalApprovedCount, approvalPendingCount, todayPlacedQtls, todayPlacedOrders.length, pendingApprovalValue]);
+  ], [totalApprovedQtls, placementSummary, approvalPendingCount, todayPlacedQtls, todayPlacedOrders.length, pendingApprovalValue]);
 
   // Helper to extract all constituent placed order IDs from placed_orders docs
   const extractPlacedOrderIds = (placedList: any[]): Set<string> => {
@@ -3814,6 +3835,8 @@ export default function OrdersDashboard() {
                   </thead>
                   <tbody className="divide-y divide-outline-variant/10">
                     {filteredArchivedOrders.map((order, idx) => {
+                      const requestKey = String(order.id || '').trim().replace(/^#/, '').toUpperCase();
+                      const groupedPO = historyParents.get(requestKey);
                       const val = (Number(order.qty) || 0) * (Number(order.rate) || 0);
                       return (
                         <tr
@@ -3825,6 +3848,14 @@ export default function OrdersDashboard() {
                               <span className="font-mono text-xs font-bold text-on-surface">{order.id}</span>
                             </div>
                             <span className="text-[10px] text-secondary font-medium">{order.date || 'Historical'}</span>
+                            {groupedPO ? (
+                              <button type="button" className="block text-xs font-bold text-primary underline"
+                                onClick={() => navigate('/placed-orders', { state: { orderSearch: groupedPO } })}>
+                                View PO {groupedPO}
+                              </button>
+                            ) : requestKey.startsWith('MO-') && order.status === 'Approved' ? (
+                              <span className="block text-xs text-amber-700 dark:text-amber-300">No matching PO in loaded orders</span>
+                            ) : null}
                           </td>
                           <td className="px-6 py-3.5">
                             <div className="flex items-center gap-2.5">
@@ -4667,7 +4698,7 @@ export default function OrdersDashboard() {
                   <div className="p-3.5 rounded-2xl bg-primary/5 border border-primary/15 space-y-1">
                     <span className="text-[9px] font-black uppercase tracking-widest text-primary">Total Placed Volume</span>
                     <p className="text-xl font-black font-mono text-on-surface">{totalApprovedQtls.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} QTLS</p>
-                    <p className="text-[10px] text-secondary font-medium">{totalApprovedCount} placed orders till date</p>
+                    <p className="text-[10px] text-secondary font-medium">{placementSummary}</p>
                   </div>
 
                   <div className="p-3.5 rounded-2xl bg-emerald-500/5 border border-emerald-500/15 space-y-1">
