@@ -16,7 +16,7 @@ import { receiveOrder } from '../src/lib/receiveOrder';
 async function test() {
   const [host, port] = (process.env.FIRESTORE_EMULATOR_HOST || '').split(':');
   assert.equal(host, '127.0.0.1');
-  const projectId = 'demo-tejas-placement';
+  const projectId = 'demo-tejas-' + randomUUID().slice(0, 8);
   const env = await initializeTestEnvironment({
     projectId,
     firestore: { host, port: Number(port), rules: readFileSync('firestore.rules', 'utf8') },
@@ -82,9 +82,30 @@ async function test() {
     assert.equal(new Set(manual.map((m) => m.id)).size, 2);
     const draftId = 'MO-DRAFT-' + randomUUID();
     const local = { ...draft, id: draftId, manualDraftId: draftId, manualNumberHint: 153 };
-    const recovered = await createManualRequest(db, local);
+    const repeated = Array.from({length: 4}, () => createManualRequest(db, local));
+    const results = await Promise.all(repeated);
+    assert.equal(new Set(results.map(r => r.id)).size, 1);
+    const recovered = results[0];
     assert.equal((await createManualRequest(db, local)).id, recovered.id);
     assert.equal(recovered._isLocalDraft, false);
+    assert.equal(new Set(repeated).size, 1, 'A draft already syncing must share its pending allocation');
+    const secondDevice = env.authenticatedContext('other-admin', {admin:true, role:'admin'}).firestore() as unknown as Firestore;
+    const makeDraft = () => {
+      const id = 'MO-DRAFT-' + randomUUID();
+      return {...local, id, manualDraftId:id, manualNumberHint:755};
+    };
+    const reserved = {id:'#MO-0755', notes:'preserve'};
+    await admin.doc('placed_orders/#MO-0755').set(reserved);
+    const drafts = [makeDraft(), makeDraft(), makeDraft()];
+    const allocated = await Promise.all(drafts.map((item, i) => createManualRequest(i === 1 ? secondDevice : db, item)));
+    assert.deepEqual(allocated.map(r => r.id).sort(), ['MO-0756','MO-0757','MO-0758']);
+    assert.deepEqual(await read(po, reserved.id), reserved);
+    for (const [i, item] of drafts.entries()) {
+      assert.equal((await createManualRequest(secondDevice, item)).id, allocated[i].id);
+      assert.equal((await read(req, allocated[i].id))?.manualDraftId, item.id);
+    }
+    assert.equal((await read('app_metadata', 'manual_request_sequence'))?.last, 758);
+    await admin.doc('placed_orders/#MO-0755').delete();
     console.log('PASS checkout line values, counter collision, concurrent devices, replay and invalid rates');
     const lines = a.orders.map((o, i) => ({
       ...o,

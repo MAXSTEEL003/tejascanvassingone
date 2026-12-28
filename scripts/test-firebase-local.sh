@@ -28,6 +28,7 @@ npm exec --yes --package=firebase-tools@15.40.0 -- firebase emulators:exec \
     node_modules/.bin/tsx tests/firestoreRulesEmulator.test.ts
     node_modules/.bin/tsx tests/arrivalTransactions.test.ts
     node_modules/.bin/tsx tests/orderPlacement.test.ts
+    node_modules/.bin/tsx tests/supplierPortalSyncEmulator.test.ts
     node_modules/.bin/tsx tests/credentialStore.test.ts
     node_modules/.bin/tsx tests/phase10Access.test.ts
     node_modules/.bin/tsx tests/offlineReceipts.test.ts

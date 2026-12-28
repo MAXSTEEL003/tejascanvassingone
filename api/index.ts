@@ -2490,7 +2490,7 @@ app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], asy
  * Outbound synchronization route triggering server-to-server sync of a placed PO to Application B
  */
 app.post(["/api/integration/sync-po", "/integration/sync-po"], async (req, res) => {
-  if (!(await verifyAdminRequest(req))) {
+  if (!(await verifyAdminRequest(req, {disallowBodyPassword:true, failClosed:true}))) {
     return res.status(401).json({
       success: false,
       error: "Unauthorized: Admin authorization required to synchronize with Supplier Portal.",
@@ -2530,7 +2530,18 @@ app.get(["/api/integration/sync-status/:poNumber", "/integration/sync-status/:po
     return res.status(401).json({ success: false, error: "Administrator authentication required." });
   }
   const poNumber = req.params.poNumber;
-  const record = getSyncRecord(poNumber);
+  const key = poNumber.trim().toUpperCase();
+  if (!key || key.includes("/") || key === "." || key === "..") return res.sendStatus(400);
+  const record = getSyncRecord(key);
+  try {
+    const admin = getFirebaseAdminApp();
+    if (admin) {
+      const snapshot = await getAdminFirestore(admin).collection("supplier_portal_sync").doc(key).get();
+      if (snapshot.exists) return res.json({success:true, poNumber, record:snapshot.data()});
+    }
+  } catch {
+    return res.status(503).json({success:false, error:"Supplier sync status unavailable."});
+  }
   return res.json({
     success: true,
     poNumber,
