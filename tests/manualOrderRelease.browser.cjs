@@ -206,8 +206,25 @@ async function check(browser, mobile, theme) {
     assert.equal(saved[0].phone, undefined);
     if (!mobile) assert.equal(await launch.evaluate(button => button === document.activeElement), true);
 
-    await page.goto(origin + '/placed-orders');
+    // In-app navigation must preserve the verified workspace across route groups.
+    await page.evaluate(() => {
+      window.accessFlash = false;
+      window.accessObserver = new MutationObserver(records => {
+        for (const record of records) {
+          if ([...record.addedNodes].some(node => node.textContent === 'Checking access…')) {
+            window.accessFlash = true;
+          }
+        }
+      });
+      window.accessObserver.observe(document.body, { childList: true, subtree: true });
+      history.pushState({}, '', '/placed-orders');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
     await page.getByText('PO Email: Failed', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => {
+      window.accessObserver.disconnect();
+      return window.accessFlash;
+    }), false, 'Navigation from dashboard must not restart access verification');
     assert.equal(await page.getByText('PO Email: Queued', { exact: true }).count(), 0);
     await page.getByRole('button', { name: 'Track Email', exact: true }).first().click();
     await page.getByRole('heading', { name: 'Purchase Order Email Tracking' }).waitFor();

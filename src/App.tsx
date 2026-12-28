@@ -1,7 +1,7 @@
-import React, { useEffect, useState, lazy, Suspense } from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import React, { useEffect, lazy, Suspense } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, useOutletContext } from 'react-router-dom';
 import { getVerifiedUserRole } from './lib/auth';
-import { VerifiedPortal, AdminRoute, StaffRoute, MerchantRoute, MillerRoute } from './components/RouteGuards';
+import { WorkspaceRoute, AdminRoute, StaffRoute, MerchantRoute, MillerRoute } from './components/RouteGuards';
 import { CartProvider } from './context/CartContext';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import PageFallback from './components/PageFallback';
@@ -42,21 +42,9 @@ const MillerUpdatesView = lazy(() => import('./views/MillerUpdatesView'));
 // If authenticated as admin, renders MainLayout with OrdersDashboard.
 // If authenticated as employee or merchant, immediately redirects to their respective portals.
 function AdminPortalRoute() {
-  const [role, setRole] = useState<'admin' | 'employee' | 'merchant' | 'miller' | null>(() => getVerifiedUserRole());
+  const role = useOutletContext<ReturnType<typeof getVerifiedUserRole>>();
 
-  useEffect(() => {
-    const handleSync = () => setRole(getVerifiedUserRole());
-    window.addEventListener('storage', handleSync);
-    window.addEventListener('role-changed', handleSync);
-    return () => {
-      window.removeEventListener('storage', handleSync);
-      window.removeEventListener('role-changed', handleSync);
-    };
-  }, []);
-
-  if (role === 'admin') {
-    return <VerifiedPortal role="admin"><MainLayout /></VerifiedPortal>;
-  }
+  if (role === 'admin') return <MainLayout />;
 
   if (role === 'employee') {
     return <Navigate to="/employee/dashboard" replace />;
@@ -153,45 +141,47 @@ export default function App() {
             <Route path="/employee-login" element={<LoginView secretRole="employee" />} />
             <Route path="/employee" element={<LoginView secretRole="employee" />} />
             
-            {/* Dedicated Admin Portal Route (Clean Google Sign-In when logged out, Executive Console when logged in) */}
-            <Route element={<AdminPortalRoute />}>
-              <Route path="/admin" element={<OrdersDashboard />} />
-              <Route path="/dashboard" element={<OrdersDashboard />} />
-            </Route>
-
-            {/* Admin-Only Secure Routes */}
-            <Route element={<AdminRoute />}>
-              <Route path="/inventory/store-preview" element={<StoreManagement preview />} />
-              <Route element={<MainLayout />}>
-                <Route path="/placed-orders" element={<PlacedOrders />} />
-                <Route path="/offline-orders" element={<OfflineOrdersView />} />
-                <Route path="/order/:id" element={<OrderDetails />} />
-                <Route path="/users" element={<UsersManagement />} />
-                <Route path="/analytics" element={<AnalyticsDashboard />} />
-                <Route path="/payments" element={<PaymentTracking />} />
-                <Route path="/settings" element={<NotificationSettings />} />
-                <Route path="/patti" element={<PattiView />} />
-                <Route path="/patti-book" element={<PattiBookView />} />
-                <Route path="/ledger" element={<LedgerManagement />} />
-                <Route path="/pending-loadings" element={<PendingLoadings />} />
-                <Route path="/arrival-entry" element={<ArrivalEntry />} />
-                <Route path="/miller-updates" element={<MillerUpdatesView />} />
+            <Route element={<WorkspaceRoute />}>
+              {/* Dedicated Admin Portal Route (Clean Google Sign-In when logged out, Executive Console when logged in) */}
+              <Route element={<AdminPortalRoute />}>
+                <Route path="/admin" element={<OrdersDashboard />} />
+                <Route path="/dashboard" element={<OrdersDashboard />} />
               </Route>
-            </Route>
 
-            {/* Operations Staff Routes (Staff + Admin supervisor) */}
-            <Route element={<StaffRoute />}>
-              <Route element={<MainLayout />}>
-                <Route path="/employee" element={<EmployeePortalView defaultTab="schedule" />} />
-                <Route path="/employee/dashboard" element={<EmployeePortalView defaultTab="schedule" />} />
-                <Route path="/employee/schedule" element={<EmployeePortalView defaultTab="schedule" />} />
-                <Route path="/employee/rates" element={<EmployeePortalView defaultTab="rates" />} />
-                <Route path="/employee/profile" element={<Navigate to="/employee/schedule" replace />} />
-                <Route path="/employee/orders" element={<Navigate to="/employee/schedule" replace />} />
-                <Route path="/employee/dispatch" element={<Navigate to="/employee/schedule" replace />} />
-                <Route path="/inventory" element={<ProductInventory />} />
-                <Route path="/tasks" element={<TasksManagement />} />
-                <Route path="/schedule" element={<TasksManagement />} />
+              {/* Admin-Only Secure Routes */}
+              <Route element={<AdminRoute />}>
+                <Route path="/inventory/store-preview" element={<StoreManagement preview />} />
+                <Route element={<MainLayout />}>
+                  <Route path="/placed-orders" element={<PlacedOrders />} />
+                  <Route path="/offline-orders" element={<OfflineOrdersView />} />
+                  <Route path="/order/:id" element={<OrderDetails />} />
+                  <Route path="/users" element={<UsersManagement />} />
+                  <Route path="/analytics" element={<AnalyticsDashboard />} />
+                  <Route path="/payments" element={<PaymentTracking />} />
+                  <Route path="/settings" element={<NotificationSettings />} />
+                  <Route path="/patti" element={<PattiView />} />
+                  <Route path="/patti-book" element={<PattiBookView />} />
+                  <Route path="/ledger" element={<LedgerManagement />} />
+                  <Route path="/pending-loadings" element={<PendingLoadings />} />
+                  <Route path="/arrival-entry" element={<ArrivalEntry />} />
+                  <Route path="/miller-updates" element={<MillerUpdatesView />} />
+                </Route>
+              </Route>
+
+              {/* Operations Staff Routes (Staff + Admin supervisor) */}
+              <Route element={<StaffRoute />}>
+                <Route element={<MainLayout />}>
+                  <Route path="/employee" element={<EmployeePortalView defaultTab="schedule" />} />
+                  <Route path="/employee/dashboard" element={<EmployeePortalView defaultTab="schedule" />} />
+                  <Route path="/employee/schedule" element={<EmployeePortalView defaultTab="schedule" />} />
+                  <Route path="/employee/rates" element={<EmployeePortalView defaultTab="rates" />} />
+                  <Route path="/employee/profile" element={<Navigate to="/employee/schedule" replace />} />
+                  <Route path="/employee/orders" element={<Navigate to="/employee/schedule" replace />} />
+                  <Route path="/employee/dispatch" element={<Navigate to="/employee/schedule" replace />} />
+                  <Route path="/inventory" element={<ProductInventory />} />
+                  <Route path="/tasks" element={<TasksManagement />} />
+                  <Route path="/schedule" element={<TasksManagement />} />
+                </Route>
               </Route>
             </Route>
 

@@ -1873,21 +1873,35 @@ export default function OrdersDashboard() {
     setCollectionDoc('procurement_requests', order.id, contact).catch(() => {});
   };
 
+  const placementLock = React.useRef(false);
+  const [placing, setPlacing] = useState(false);
+  const [placementError, setPlacementError] = useState('');
+
   const handleGroupAndPlace = async () => {
+    if (placementLock.current) return;
+    placementLock.current = true;
+    setPlacing(true);
+    setPlacementError('');
+    try {
+      await placeSelectedOrders();
+    } catch {
+      setPlacementError('Check Placed Orders and notification status before retrying. The order may already be saved.');
+    } finally {
+      placementLock.current = false;
+      setPlacing(false);
+    }
+  };
+
+  const placeSelectedOrders = async () => {
     const selectedNormSet = new Set(selectedOrders.map(s => String(s).trim().toLowerCase().replace(/^#/, '')));
     const selected = currentOrders.filter(o => {
       const normId = String(o.id || '').trim().toLowerCase().replace(/^#/, '');
       return selectedNormSet.has(normId);
     });
-    if (selected.length === 0) return;
-
-    const manualRecipients = selected.filter(isManualOrder).flatMap(order => {
-      const phone = getManualWhatsAppRecipient(order);
-      return phone ? [`${order.buyer} · +${phone}`] : [];
-    });
-    if (manualRecipients.length > 0 && !window.confirm(
-      `Place the order and send WhatsApp to these buyers?\n\n${Array.from(new Set(manualRecipients)).join('\n')}`
-    )) return;
+    if (!selected.length || selected.length !== selectedNormSet.size) {
+      setPlacementError('Refresh and check the selected requests.');
+      return;
+    }
 
     // Create the grouped order summary with confidential random Grouped PO reference e.g. TC-K8M492
     const batchId = generateRandomPoNumber();
@@ -2006,7 +2020,6 @@ export default function OrdersDashboard() {
       dispatchedBuyers: buyerProfiles,
     };
 
-    if (selected.length !== selectedNormSet.size) return alert('Refresh and check the selected requests.');
     try {
       const ledgers = await placeGroup(db,groupedOrder);
       for (const name of ['placed_orders','procurement_requests','ledgers']) invalidateCollectionCache(name);
@@ -2016,8 +2029,8 @@ export default function OrdersDashboard() {
         localStorage.setItem('ledgers',JSON.stringify([...ledgers,...prior.filter((l:any)=>!ids.has(l.id))]));
       } catch { /* The cloud transaction is authoritative. */ }
     } catch (error) {
-      if (error instanceof AlreadyPlacedError) return alert(error.message);
-      alert('PO placement unconfirmed. Check the approved requests, supplier and connection. Refresh before retrying.');
+      setPlacementError(error instanceof AlreadyPlacedError ? error.message :
+        'PO placement unconfirmed. Check Placed Orders and your connection before retrying.');
       return;
     }
 
@@ -4036,6 +4049,12 @@ export default function OrdersDashboard() {
         </div>
       </div>
 
+      {placementError && (
+        <div role="alert" className="fixed top-20 left-1/2 -translate-x-1/2 z-[80] w-[92%] max-w-lg flex items-center gap-3 rounded-xl bg-rose-50 text-rose-900 border border-rose-200 p-4 shadow-lg text-sm">
+          <span>{placementError}</span>
+          <button type="button" className="ml-auto font-bold" onClick={() => setPlacementError('')}>Dismiss</button>
+        </div>
+      )}
       {/* Batch Action Bar */}
       <AnimatePresence>
         {selectedOrders.length > 0 && (
@@ -4088,10 +4107,12 @@ export default function OrdersDashboard() {
 
                 <button
                   onClick={handleGroupAndPlace}
+                  disabled={placing}
+                  aria-busy={placing}
                   className="bg-primary text-on-primary px-8 py-3.5 rounded-2xl font-black flex items-center gap-2 shadow-xl shadow-primary/20 hover:scale-[1.02] active:scale-[0.98] transition-all text-sm group cursor-pointer"
                 >
                   <ShoppingCart className="w-4 h-4 group-hover:rotate-12 transition-transform" />
-                  {selectedOrders.length === 1 ? 'Place Single Order' : `Group & Place Orders (${selectedOrders.length})`}
+                  {placing ? 'Placing…' : selectedOrders.length === 1 ? 'Place Single Order' : `Group & Place Orders (${selectedOrders.length})`}
                 </button>
               </div>
             </div>
