@@ -1,7 +1,8 @@
 import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
 import { readFileSync } from 'node:fs';
 import { type Firestore } from 'firebase/firestore';
-import { bindManualBuyer, getManualWhatsAppRecipient } from '../src/utils/manualOrderWhatsApp';
+import { getSubOrderStableKey } from '../src/utils/orderNotificationMerge';
+import { retryContactFields, resolveRetryBuyer, bindManualBuyer, getManualWhatsAppRecipient } from '../src/utils/manualOrderWhatsApp';
 import { getPoWhatsAppStatus } from '../src/utils/poNotificationStatus';
 import { createManualRequest, placeGroup } from '../src/lib/orderPlacement';
 import assert from 'node:assert/strict';
@@ -82,6 +83,30 @@ try {
   });
   assert.deepEqual(calls.slice(5), ['mill@example.invalid']);
   assert.equal((await db.collection('notification_jobs').where('orderId','==',orderId).get()).size, 3);
+  const legacyId = 'TC-' + randomUUID();
+  const legacy = originalOrders.map(line => ({ ...line, phone: '9000000009', whatsappRecipientBuyer: '' }));
+  const reviewed = legacy.map(line => resolveRetryBuyer(line, buyers, []));
+  assert.deepEqual(reviewed.map(getManualWhatsAppRecipient), ['919000000001', '919000000002']);
+  assert.equal(getManualWhatsAppRecipient(resolveRetryBuyer(legacy[0], [...buyers, {...buyers[0], id: 'BUY-3'}], [])), '');
+  const ref = db.doc('placed_orders/' + legacyId);
+  await ref.set({id: legacyId, originalOrders: [...legacy].reverse(), officialPlacedAt: new Date().toISOString()});
+  assert.equal(retryContactFields({originalOrders: [legacy[0], {...legacy[1], buyer: 'Changed'}]},
+    legacy, reviewed, getSubOrderStableKey), null);
+  await db.runTransaction(async tx => {
+    const fields = retryContactFields((await tx.get(ref)).data(), legacy, reviewed, getSubOrderStableKey);
+    assert.ok(fields);
+    tx.update(ref, fields);
+  });
+  assert.deepEqual((await ref.get()).data()!.originalOrders.map(getManualWhatsAppRecipient),
+    ['919000000002', '919000000001']);
+  const retry = { orderId: legacyId, poNumber: legacyId, isRetry: true, retryChannel: 'whatsapp' as const,
+    whatsappRequests: request.whatsappRequests.map((r, i) => ({
+      ...r, poNumber: legacyId, to: getManualWhatsAppRecipient(reviewed[i]),
+    })) };
+  await service.dispatchOrderNotificationsDurable(retry);
+  await service.dispatchOrderNotificationsDurable(retry);
+  assert.deepEqual(calls.slice(6).sort(), ['919000000001', '919000000002']);
+  console.log('PASS: legacy retry binds exact buyers, tolerates reordered lines and suppresses duplicates');
   console.log('PASS: grouped PO, email, two buyers, duplicate suppression and offline exclusion');
 } finally {
   await env.cleanup();

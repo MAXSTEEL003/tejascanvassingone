@@ -10,7 +10,8 @@ import {
 export { isOrderArrived, isOrderDelivered, isOrderDispatched, isOrderConfirmed } from '../utils/buyerOrderFilters';
 import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
 import { getPoEmailStatus, getPoWhatsAppStatus, recordPoDraftOpened } from '../utils/poNotificationStatus';
-import { manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
+import merchantsDirectory from '../data/merchants_directory.json';
+import { resolveRetryBuyer, retryContactFields, manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
 import React, { useState, useEffect, useMemo, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
@@ -1116,11 +1117,33 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     }
 
 
-    if (retryingOrderWhatsApp === order.id) return;
+    if (retryingOrderWhatsApp) return;
+    setRetryingOrderWhatsApp(order.id);
+    let dispatchStarted = false;
     try {
-      const subs = order.originalOrders && Array.isArray(order.originalOrders) && order.originalOrders.length > 0
-        ? order.originalOrders
-        : [order];
+      const original = Array.isArray(order.originalOrders) && order.originalOrders.length
+        ? order.originalOrders : [order];
+      const needsContact = original.some((line: any) => isManualOrder(line) && !getManualWhatsAppRecipient(line));
+      let subs = original;
+      if (needsContact) {
+        const snapshot = await getDocsFromServer(collection(db, 'stakeholders'));
+        const cloud = snapshot.docs.map(d => ({ ...d.data(), id: d.data().id || d.id }));
+        const ids = new Set(cloud.map(b => String(b.id).replace(/^#/, '')));
+        const registry = [...cloud, ...merchantsDirectory.filter(b => !ids.has(String(b.id).replace(/^#/, '')))];
+        const deleted = JSON.parse(localStorage.getItem('deleted_stakeholder_ids') || '[]');
+        subs = original.map((line: any) => resolveRetryBuyer(line, registry, deleted));
+        for (const [index, line] of subs.entries()) {
+          if (!isManualOrder(line) || getManualWhatsAppRecipient(line)) continue;
+          const entered = window.prompt(`No unique registered number found. Enter the WhatsApp number for ${line.buyer}.`);
+          if (entered === null) return;
+          const phone = normalizeManualWhatsAppPhone(entered);
+          if (!phone || !buyerRecipientKey(line.buyer)) {
+            setToastMessage(missingManualWhatsAppRecipient);
+            return;
+          }
+          subs[index] = { ...line, phone: phone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(line.buyer) };
+        }
+      }
 
       const whatsappRetryPayloads = subs.map((sub: any) => {
         const buyerName = (sub.buyer || order.buyer || '').trim();
@@ -1159,8 +1182,18 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       if ((resend || selectedManual.length) && !window.confirm(
         `Send WhatsApp to these recipients?\n\n${whatsappRetryPayloads.map((recipient: { buyerName: string; to: string }) => `${recipient.buyerName} · +${recipient.to}`).join('\n')}`
       )) return;
-      setRetryingOrderWhatsApp(order.id);
-
+      if (needsContact) {
+        const saved = await runPlacedOrderTransaction(order.id, current => {
+          const fields = retryContactFields(current, original, subs, getSubOrderStableKey);
+          return fields ? { updateFields: fields, result: fields } : { shouldAbort: true };
+        });
+        if (!saved?.result || saved.aborted) {
+          setToastMessage('Order changed or contact could not be saved. Refresh before resending.');
+          return;
+        }
+        setCurrentPlacedOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...saved.result } : o));
+      }
+      dispatchStarted = true;
       const durableRes = await retryDurableOrderNotifications({
         orderId: order.id,
         poNumber: order.id,
@@ -1287,6 +1320,10 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         alert(`Customer WhatsApp Retry issue: ${friendlyMsg}`);
       }
     } catch (err: any) {
+      if (!dispatchStarted) {
+        setToastMessage('Could not verify or save buyer contacts. Check your connection and try again.');
+        return;
+      }
       console.error('Error retrying WhatsApp:', err);
       let errorMsg = err.message || 'WhatsApp dispatch error';
       if (errorMsg.toLowerCase().includes('unauthorized') || errorMsg.toLowerCase().includes('admin privileges')) {
