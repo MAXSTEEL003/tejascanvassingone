@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../src/utils/manualOrderWhatsApp';
+import { manualDraftStatus, manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../src/utils/manualOrderWhatsApp';
 import { getPoEmailStatus } from '../src/utils/poNotificationStatus';
 import { NotificationReliabilityService, createInMemoryNotificationAdapter, createInMemoryNotificationState } from '../src/server/notificationReliabilityService';
 
@@ -57,4 +57,13 @@ test('only reviewed Web drafts use an exact buyer directory match', () => {
   assert.equal(manualWebRecipient(line, [buyer, { ...buyer, id: 'B' }]), '');
   assert.equal(manualWebRecipient({ ...line, buyerId: 'B' }, [buyer]), '');
   assert.equal(manualWebRecipient({ ...line, whatsappRecipientBuyer: 'demo mill' }, [buyer]), '919000000002');
+});
+
+test('grouped draft availability follows buyer rows without enabling dispatch', () => {
+  const lines = ['First', 'Second', 'Third'].map(buyer => ({ buyer, isManual: true }));
+  const buyers = lines.map(({buyer}, i) => ({name: buyer, phone: '900000000' + i}));
+  assert.equal(manualDraftStatus(lines, []), 'Unavailable');
+  assert.equal(manualDraftStatus(lines, buyers.slice(1)), 'Some Web drafts available');
+  assert.equal(manualDraftStatus(lines, buyers), 'Web draft available');
+  assert.ok(lines.every(line => !getManualWhatsAppRecipient(line)));
 });

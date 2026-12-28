@@ -52,3 +52,12 @@ export function manualWebRecipient(
   const phone = normalizeManualWhatsAppPhone(matches[0].phone);
   return ['919845012345', '919845000000'].includes(phone) ? '' : phone;
 }
+
+export function manualDraftStatus(
+  lines: readonly OrderRecipient[],
+  buyers: Parameters<typeof manualWebRecipient>[1],
+) {
+  const ready = lines.filter(line => manualWebRecipient(line, buyers)).length;
+  if (!ready) return 'Unavailable';
+  return ready === lines.length ? 'Web draft available' : 'Some Web drafts available';
+}

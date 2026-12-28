@@ -10,7 +10,7 @@ import {
 export { isOrderArrived, isOrderDelivered, isOrderDispatched, isOrderConfirmed } from '../utils/buyerOrderFilters';
 import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
 import { getPoEmailStatus, getPoWhatsAppStatus, recordPoDraftOpened } from '../utils/poNotificationStatus';
-import { manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
+import { manualDraftStatus, manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
 import React, { useState, useEffect, useMemo, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
@@ -3756,7 +3756,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                       const allMissingManualNumbers = recipients.every((item: any) => isManualOrder(item) && !getManualWhatsAppRecipient(item));
                       const trackedWhatsAppStatus = getPoWhatsAppStatus(order, trk, retryingOrderWhatsApp === order.id);
                       const waStatus = allMissingManualNumbers && ['Failed', 'Queued', 'Not attempted'].includes(trackedWhatsAppStatus)
-                        ? 'Unavailable' : trackedWhatsAppStatus;
+                        ? manualDraftStatus(recipients, isVerifiedAdmin ? getRegisteredBuyers() : []) : trackedWhatsAppStatus;
                       const waError = order.whatsappError || trk?.whatsappError || '';
 
                       const activeEmailError = emailStatus === 'Failed' ? (emailError || 'PO email dispatch failed') : '';
@@ -3823,7 +3823,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                   ? "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30"
                                   : "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30"
                               )}
-                              title={waStatus === 'Simulated' ? 'Preview Dry-Run: Customer WhatsApp simulated (not actually sent)' : waError ? `Customer WhatsApp: ${waStatus} - ${waError}` : `Customer WhatsApp: ${waStatus}`}
+                              title={waStatus.includes('Web draft') ? 'Open a buyer draft below and review it before sending.' : waStatus === 'Simulated' ? 'Preview Dry-Run: Customer WhatsApp simulated (not actually sent)' : waError ? `Customer WhatsApp: ${waStatus} - ${waError}` : `Customer WhatsApp: ${waStatus}`}
                               >
                                 <MessageSquare className="w-3 h-3" />
                                 <span>Customer WhatsApp: {waStatus}</span>
@@ -3833,6 +3833,9 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                               </span>
                             </div>
 
+                            {waStatus.includes('Web draft') && (
+                              <p className="text-xs text-secondary">Open WhatsApp Web on each buyer row to review and send manually.</p>
+                            )}
                             {waStatus === 'Unavailable' && (
                               <p className="text-xs text-secondary">{missingManualWhatsAppRecipient}</p>
                             )}

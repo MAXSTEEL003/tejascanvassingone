@@ -3,7 +3,7 @@ import { AlreadyPlacedError, createManualRequest, placeGroup } from '../lib/orde
 import React, { useState, useEffect, useMemo, Suspense } from 'react';
 import { ShoppingCart, TrendingUp, Activity, ChevronRight, MoreVertical, Package, Truck, AlertCircle, Search, Filter, CheckCircle2, ChevronDown, ChevronUp, Plus, PlusCircle, X, Lock, CreditCard, RefreshCw, Trash2, Loader2, Clock, History, Eye, ArrowUpRight, Archive, Copy, MessageSquare, User, Inbox, Check, Edit3, Calendar } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { cn, formatINR, getRegisteredSuppliers, getPrimaryRegisteredSupplier, sanitizeSupplierName, removeDeletedPlacedOrderId } from '../lib/utils';
+import { cn, formatINR, getRegisteredBuyers, getRegisteredSuppliers, getPrimaryRegisteredSupplier, sanitizeSupplierName, removeDeletedPlacedOrderId } from '../lib/utils';
 import { Link, useNavigate } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
 import { auth, getCollectionDocs, seedCollectionCache, setCollectionDoc, deleteCollectionDoc, invalidateCollectionCache, db, runPlacedOrderTransaction, waitForAuthenticatedFirebaseUser, classifyFirestoreError } from '../lib/firebase';
@@ -13,7 +13,8 @@ import { ensureOrderHasPermanentSubOrderIds } from '../utils/poLedgerLinkage';
 import { doc, deleteDoc, collection, onSnapshot, query, where } from 'firebase/firestore';
 import ManualOrderForm from '../components/ManualOrderForm';
 import { isIsolatedFirebaseProject } from '../lib/firebaseAppletConfig';
-import { buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
+import { getVerifiedUserRole } from '../lib/auth';
+import { manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
 import {
   invalidateOperationalOrdersCache,
   generateRandomPoNumber,
@@ -58,6 +59,9 @@ const BUYER_PROFILES_LOOKUP: Record<string, { email: string; phone: string }> = 
   'VISION STORES': { email: 'visionstores@gmail.com', phone: '9945351166' },
 };
 
+
+const dashboardDraftPhone = (order: Parameters<typeof manualWebRecipient>[0]) =>
+  manualWebRecipient(order, getVerifiedUserRole() === 'admin' ? getRegisteredBuyers() : []);
 
 const resolveBuyerProfile = (buyerName: string) => {
   const norm = (buyerName || '').trim().toUpperCase()
@@ -3529,14 +3533,14 @@ export default function OrdersDashboard() {
                                       {getManualWhatsAppRecipient(order) ? 'Edit WhatsApp number' : 'Add WhatsApp number'}
                                     </button>
                                   )}
-                                  {(!isManualOrder(order) || getManualWhatsAppRecipient(order)) ? (
+                                  {(!isManualOrder(order) || dashboardDraftPhone(order)) ? (
                                   <button
                                     type="button"
                                     onClick={() => {
                                       const buyerProf = resolveBuyerProfile(order.buyer);
                                       const phone = buyerProf?.phone || localStorage.getItem('userPhone') || '9945351166';
                                       const cleanPhone = phone.replace(/[^0-9]/g, '');
-                                      const finalPhone = isManualOrder(order) ? getManualWhatsAppRecipient(order) : (cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone);
+                                      const finalPhone = isManualOrder(order) ? dashboardDraftPhone(order) : (cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone);
                                       if (!finalPhone || (isManualOrder(order) && !window.confirm(`Open WhatsApp for ${order.buyer} at +${finalPhone}?`))) return;
                                       const brand = ((order as any).product || 'keshar kali').replace(/\(\d+.*$/, '').trim();
                                       const qty = order.qty || 40;
@@ -3544,7 +3548,7 @@ export default function OrdersDashboard() {
                                       const msg = encodeURIComponent(
                                         `Hello ${order.buyer},\n\nOrder placed successfully.\n\nBrand: ${brand}\nQuantity: ${qty} QTL\nRate: ₹${rate}/QTL\n\nThank you,\nTejas Canvassing`
                                       );
-                                      window.open(`https://wa.me/${finalPhone}?text=${msg}`, '_blank');
+                                      window.open(isManualOrder(order) ? `https://web.whatsapp.com/send?phone=${finalPhone}&text=${msg}` : `https://wa.me/${finalPhone}?text=${msg}`, '_blank', 'noopener,noreferrer');
                                     }}
                                     className="btn-tactile px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 border border-emerald-500/20 cursor-pointer"
                                   >
