@@ -44,13 +44,8 @@ import {
   Printer,
   Download,
   FileText,
-  Eye,
-  EyeOff,
   Trash2,
-  ShieldAlert,
-  AlertTriangle,
   AlertCircle,
-  Lock,
   ArrowLeft,
   ArrowRight,
   RefreshCw,
@@ -76,7 +71,7 @@ import {
 } from '../utils/arrivalOrderMerge';
 import { cacheCommitted, canonical, commitArrivals } from '../lib/arrivalTransactions';
 import { collection, getDocsFromServer, onSnapshot, query, where } from 'firebase/firestore';
-import { verifyActionWithServer, getVerifiedUserRole, getValidAuthToken } from '../lib/auth';
+import { getVerifiedUserRole, getValidAuthToken } from '../lib/auth';
 import { generateSupplierPOEmailHtml, generateSupplierPOA4PrintHtml, printPoDocument, resolveBuyerProfile, formatPoDate, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
 import EmailTrackingModal from '../components/EmailTrackingModal';
 import { dispatchPurchaseOrderEmail } from '../services/poEmailClient';
@@ -1308,12 +1303,14 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     }
   };
 
-  // Delete whole placed orders modal states
-  const [isDeleteAllModalOpen, setIsDeleteAllModalOpen] = useState(false);
-  const [deletePassword, setDeletePassword] = useState('');
-  const [passwordError, setPasswordError] = useState<string | null>(null);
-  const [showPassword, setShowPassword] = useState(false);
-  const [isDeletingAll, setIsDeletingAll] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  const deleteDialog = React.useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = deleteDialog.current;
+    if (deleteTarget && dialog && !dialog.open) dialog.showModal();
+  }, [deleteTarget]);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -1841,52 +1838,35 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     return sortNewestFirst(mappedUnique);
   };
 
-  async function archiveSelected(selected:any[]) {
-    const ids=selected.map(o=>String(o.id||'').trim().replace(/^#/,''));
-    const ledgerIds=await archiveOrders(db,ids);
-    invalidateCollectionCache();
-    setCurrentPlacedOrders(prev=>prev.filter(o=>!ids.includes(String(o.id).replace(/^#/,''))));
+  const confirmDelete = async () => {
+    if (!isVerifiedAdmin || !deleteTarget || deleting) return;
+    const id = deleteTarget;
+    setDeleting(true);
+    setDeleteError('');
     try {
-      addDeletedPlacedOrderIds(ids);
-      for(const [key,removed] of [['placed_orders',ids],['ledgers',ledgerIds]] as const) {
-        const raw=localStorage.getItem(key);
-        if(raw) localStorage.setItem(key,JSON.stringify(JSON.parse(raw).filter((r:any)=>!removed.includes(r.id))));
+      const ledgerIds = await archiveOrders(db, [id]);
+      invalidateCollectionCache();
+      addDeletedPlacedOrderIds([id]);
+      setCurrentPlacedOrders(prev => prev.filter(o => String(o.id).replace(/^#/, '') !== id));
+      setDeleteTarget(null);
+      try {
+        for (const [key, removed] of [['placed_orders', [id]], ['ledgers', ledgerIds]] as const) {
+          const raw = localStorage.getItem(key);
+          if (raw) localStorage.setItem(key, JSON.stringify(JSON.parse(raw).filter(
+            (r: any) => !removed.includes(String(r.id).replace(/^#/, ''))
+          )));
+        }
+        setToastMessage('Order ' + id + ' removed. A copy was archived.');
+      } catch {
+        setToastMessage('Order removed. Reload to refresh local records.');
       }
-      setToastMessage('Archived '+ids.length+' order(s).');
-    } catch {setToastMessage('Archived in cloud. Reload to refresh local records.')}
-    setTimeout(()=>setToastMessage(null),4000);
-  }
-  const handleDeleteSinglePlacedOrder = async (order:any,e?:React.MouseEvent)=>{
-    e?.preventDefault();
-    e?.stopPropagation();
-    if(!order?.id || !window.confirm('Archive order '+order.id+' and its unfulfilled ledger entries?')) return;
-    setIsLoading(true);
-    try {await archiveSelected([order])}
-    catch(err){setToastMessage(err instanceof Error?err.message:'Archive failed.')}
-    finally{setIsLoading(false)}
-  };
-
-  const handleDeleteWholePlacedOrders = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setIsDeletingAll(true);
-    setPasswordError(null);
-
-    const check = await verifyActionWithServer('delete_whole_placed_orders', deletePassword.trim());
-    if (!check.success) {
-      setPasswordError(check.error || 'Incorrect authorization password. Deletion cancelled.');
-      setIsDeletingAll(false);
-      return;
-    }
-
-    try {
-      await archiveSelected(ordersInView);
-      setIsDeleteAllModalOpen(false);
-      setDeletePassword('');
-      setShowPassword(false);
+      window.dispatchEvent(new Event('placed-orders-updated'));
+      window.dispatchEvent(new Event('ledgers-updated'));
+      setTimeout(() => setToastMessage(null), 4000);
     } catch (err) {
-      setPasswordError(err instanceof Error?err.message:'Archive failed.');
+      setDeleteError(err instanceof Error ? err.message : 'Could not remove this order. Refresh and try again.');
     } finally {
-      setIsDeletingAll(false);
+      setDeleting(false);
     }
   };
 
@@ -3102,147 +3082,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     }
   };
 
-  const renderDeleteAllModal = () => (
-    typeof document !== 'undefined' ? createPortal(
-      <AnimatePresence>
-        {isDeleteAllModalOpen && (
-          <div className="fixed inset-0 bg-neutral-950/75 backdrop-blur-md z-[100] flex items-center justify-center p-4">
-          <motion.div 
-            initial={{ opacity: 0, scale: 0.95, y: 20 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.95, y: 20 }}
-            className="bg-surface border border-outline-variant/60 w-full max-w-lg rounded-3xl overflow-hidden shadow-2xl flex flex-col"
-          >
-            {/* Modal Header */}
-            <div className="p-6 border-b border-outline-variant/30 bg-surface-container/50 flex items-start gap-4">
-              <div className="w-12 h-12 rounded-2xl bg-red-500/20 border border-red-500/40 flex items-center justify-center text-red-600 dark:text-red-400 shrink-0">
-                <ShieldAlert className="w-6 h-6" />
-              </div>
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-lg font-black text-on-surface tracking-tight">Archive Orders in View</h3>
-                  <button
-                    onClick={() => {
-                      setIsDeleteAllModalOpen(false);
-                      setDeletePassword('');
-                      setPasswordError(null);
-                      setShowPassword(false);
-                    }}
-                    className="p-1.5 hover:bg-surface-container rounded-xl text-secondary hover:text-on-surface transition-colors cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-                <p className="text-xs text-secondary mt-1">
-                  Enter the authorization password to archive eligible orders.
-                </p>
-              </div>
-            </div>
-
-            {/* Scope Summary */}
-            <form onSubmit={handleDeleteWholePlacedOrders} className="p-6 space-y-5">
-              <div className="p-4 rounded-2xl bg-red-500/5 border border-red-500/20 space-y-3">
-                <div className="flex items-center gap-2 text-xs font-bold text-red-600 dark:text-red-400">
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                  <span>Archive the orders in this view?</span>
-                </div>
-                <div className="grid grid-cols-3 gap-3 pt-1">
-                  <div className="p-3 bg-surface rounded-xl border border-red-500/20 text-center">
-                    <span className="text-[10px] font-bold text-secondary uppercase block">Orders</span>
-                    <span className="text-sm font-black text-on-surface font-mono mt-0.5 block">{ordersInView.length}</span>
-                  </div>
-                  <div className="p-3 bg-surface rounded-xl border border-red-500/20 text-center">
-                    <span className="text-[10px] font-bold text-secondary uppercase block">Volume</span>
-                    <span className="text-sm font-black text-on-surface font-mono mt-0.5 block">{totalVolumeAll.toFixed(1)} Q</span>
-                  </div>
-                  <div className="p-3 bg-surface rounded-xl border border-red-500/20 text-center">
-                    <span className="text-[10px] font-bold text-secondary uppercase block">Value</span>
-                    <span className="text-xs font-black text-on-surface font-mono mt-0.5 block">₹ {formatINR(totalValueAll)}</span>
-                  </div>
-                </div>
-                <p className="text-[11px] text-secondary leading-relaxed font-medium">
-                  Linked activity or settlement history will block the entire archive.
-                </p>
-              </div>
-
-              {/* Password Input */}
-              <div className="space-y-2">
-                <label className="text-xs font-bold text-on-surface flex items-center justify-between">
-                  <span className="flex items-center gap-1.5">
-                    <Lock className="w-3.5 h-3.5 text-primary" />
-                    Enter Master Password to Confirm
-                  </span>
-                  <span className="text-[10px] text-secondary font-mono">Master Authorization Required</span>
-                </label>
-                <div className="relative">
-                  <input
-                    type={showPassword ? "text" : "password"}
-                    value={deletePassword}
-                    onChange={(e) => {
-                      setDeletePassword(e.target.value);
-                      if (passwordError) setPasswordError(null);
-                    }}
-                    placeholder="Enter password..."
-                    autoFocus
-                    className="w-full bg-surface-container border border-outline-variant/50 rounded-xl px-4 py-2.5 text-xs text-on-surface placeholder:text-secondary focus:outline-none focus:border-red-500 transition-colors pr-10 font-mono font-bold"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-secondary hover:text-on-surface p-1 transition-colors cursor-pointer"
-                  >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-                {passwordError && (
-                  <p className="text-[11px] text-red-500 font-bold flex items-center gap-1.5 mt-1">
-                    <AlertTriangle className="w-3 h-3" />
-                    {passwordError}
-                  </p>
-                )}
-              </div>
-
-              {/* Action Buttons */}
-              <div className="flex items-center justify-end gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsDeleteAllModalOpen(false);
-                    setDeletePassword('');
-                    setPasswordError(null);
-                    setShowPassword(false);
-                  }}
-                  disabled={isDeletingAll}
-                  className="px-5 py-2.5 rounded-xl border border-outline-variant/30 text-xs font-bold text-secondary hover:text-on-surface hover:bg-surface-container transition-all cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={isDeletingAll || !deletePassword}
-                  className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 active:scale-95 text-white text-xs font-black uppercase tracking-wider transition-all flex items-center justify-center gap-2 shadow-lg shadow-red-600/25 cursor-pointer disabled:opacity-50"
-                >
-                  {isDeletingAll ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      <span>Archiving orders...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Archive Orders</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            </form>
-          </motion.div>
-        </div>
-      )}
-    </AnimatePresence>,
-    document.body
-  ) : null);
-
   const renderToast = () => (
     <AnimatePresence>
       {toastMessage && (
@@ -3303,20 +3142,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
               <PlusCircle className="size-4" /> Create Offline Order
             </button>
           )}
-          {!offlineOnly && <button
-            type="button"
-            onClick={() => {
-              setIsDeleteAllModalOpen(true);
-              setDeletePassword('');
-              setPasswordError(null);
-              setShowPassword(false);
-            }}
-            className="flex items-center gap-2 px-4 py-2 bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 rounded-xl text-xs font-black transition-all border border-red-500/25 shadow-sm hover:border-red-500/40 cursor-pointer"
-            title="Archive Orders in View"
-          >
-            <Trash2 className="w-3.5 h-3.5 text-red-500" />
-            <span>Archive Orders in View</span>
-          </button>}
           <button 
             onClick={() => loadOrders(true)}
             className={cn(
@@ -4115,12 +3940,16 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                       )}
 
                       {/* Delete single placed order button (Admin only) */}
-                      {!isMerchant && (
+                      {isVerifiedAdmin && (
                         <button 
                           type="button"
-                          onClick={(e) => handleDeleteSinglePlacedOrder(order, e)}
+                          onClick={e => {
+                            e.stopPropagation();
+                            setDeleteError('');
+                            setDeleteTarget(String(order.id).trim().replace(/^#/, ''));
+                          }}
                           className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-500/10 hover:bg-red-600 text-red-600 dark:text-red-400 hover:text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all border border-red-500/20 shadow-2xs cursor-pointer"
-                          title={`Archive placed order #${String(order.id).replace(/^#/, '')}`}
+                          title={`Delete placed order #${String(order.id).replace(/^#/, '')}`}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                           Delete
@@ -6288,7 +6117,21 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         </Suspense>
       )}
 
-      {renderDeleteAllModal()}
+      {isVerifiedAdmin && deleteTarget && (
+        <dialog ref={deleteDialog} aria-labelledby="delete-po-title" aria-describedby="delete-po-details"
+          onCancel={event => { event.preventDefault(); if (!deleting) setDeleteTarget(null); }}
+          className="m-auto w-[min(92vw,28rem)] rounded-2xl bg-surface p-6 text-on-surface shadow-xl backdrop:bg-black/55">
+          <h2 id="delete-po-title" className="text-lg font-bold">Delete order #{deleteTarget}?</h2>
+          <p id="delete-po-details" className="mt-3 text-sm">This removes only this order and its unfulfilled ledger entries from active records. A copy stays in the financial archive. Messages already sent cannot be recalled.</p>
+          {deleteError && <p role="alert" className="mt-3 text-sm font-semibold text-red-600 dark:text-red-400">{deleteError}</p>}
+          <div className="mt-5 flex justify-end gap-3">
+            <button type="button" autoFocus disabled={deleting} onClick={() => setDeleteTarget(null)} className="rounded-xl border px-4 py-2">Cancel</button>
+            <button type="button" disabled={deleting} onClick={confirmDelete} className="rounded-xl bg-red-600 px-4 py-2 text-white disabled:opacity-60">
+              {deleting ? 'Checking records…' : 'Delete order'}
+            </button>
+          </div>
+        </dialog>
+      )}
       {renderToast()}
     </div>
   );

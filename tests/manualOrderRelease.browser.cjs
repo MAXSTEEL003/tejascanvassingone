@@ -230,6 +230,15 @@ async function check(browser, mobile, theme) {
     await page.getByRole('heading', { name: 'Purchase Order Email Tracking' }).waitFor();
     assert.equal(await page.getByRole('link', { name: 'Open draft in Gmail' }).count(), 0, 'Isolated preview must not open external Gmail');
     await page.goto(origin + '/placed-orders');
+    const remove = page.getByTitle('Delete placed order #TC-SYNTH001', { exact: true });
+    await remove.waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Archive Orders in View' }).count(), 0);
+    await remove.click();
+    const confirmation = page.getByRole('dialog', { name: 'Delete order #TC-SYNTH001?' });
+    await confirmation.waitFor();
+    await confirmation.getByRole('button', { name: 'Cancel' }).click();
+    await confirmation.waitFor({state:'hidden'});
+    assert.ok(await remove.isVisible());
     await page.getByRole('button', { name: 'View / Edit PO' }).first().click();
     const send = page.getByRole('button', { name: 'Send PO email', exact: true });
     await expectInViewport(send, width, height);
