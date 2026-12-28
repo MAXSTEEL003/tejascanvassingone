@@ -1536,7 +1536,7 @@ export default function NotificationSettings() {
                       <li>Go to <strong>Google Cloud Console</strong> &gt; APIs &amp; Services &gt; Enable <strong>Gmail API</strong>.</li>
                       <li>Under <strong>OAuth consent screen</strong>, configure Internal or External app with user <code className="font-mono text-on-surface">nani@tejasc.in</code>.</li>
                       <li>Under <strong>Credentials</strong>, create an <strong>OAuth client ID (Web Application)</strong>.</li>
-                      <li>Add Authorized redirect URI: <code className="font-mono font-bold text-on-surface">{typeof window !== 'undefined' ? `${window.location.origin}/api/auth/gmail/callback` : 'https://app.tejasc.in/api/auth/gmail/callback'}</code></li>
+                      <li>Add Authorized redirect URI: <code className="font-mono font-bold text-on-surface">{typeof window !== 'undefined' ? `${window.location.origin}/api/auth/gmail/callback` : 'https://tejascanvassing.com/api/auth/gmail/callback'}</code></li>
                       <li>Click the <strong>Authorize with Google</strong> button above for 1-click token generation, or paste your tokens below.</li>
                     </ol>
                   </div>

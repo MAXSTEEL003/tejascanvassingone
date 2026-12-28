@@ -1773,8 +1773,8 @@ app.post(["/api/dispatch-po", "/api/send-po-email", "/dispatch-po", "/send-po-em
     }
 
     // 1C. CRYPTOGRAPHIC ACKNOWLEDGEMENT TOKEN & URL (Section 8)
-    const host = req.get("host") || "app.tejasc.in";
-    const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" || host.includes("tejasc.in") ? "https" : "http";
+    const host = req.get("host") || "tejascanvassing.com";
+    const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" || /^([a-z0-9-]+\.)*tejascanvassing\.com(:[0-9]+)?$/i.test(host) ? "https" : "http";
     const baseUrl = `${protocol}://${host}`;
 
     const { token, dateStr } = generateAcknowledgementToken(orderId, recipientEmail);
@@ -2007,8 +2007,8 @@ app.get(["/api/auth/gmail/authorize", "/auth/gmail/authorize"], async (req, res)
     return res.status(401).json({ success: false, error: "Administrator authentication required." });
   }
   try {
-    const host = req.get("host") || "app.tejasc.in";
-    const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" || host.includes("tejasc.in") ? "https" : "http";
+    const host = req.get("host") || "tejascanvassing.com";
+    const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" || /^([a-z0-9-]+\.)*tejascanvassing\.com(:[0-9]+)?$/i.test(host) ? "https" : "http";
     const redirectUri = `${protocol}://${host}/api/auth/gmail/callback`;
 
     const nonce = crypto.randomBytes(32).toString("hex");
@@ -2041,8 +2041,8 @@ app.get(["/api/auth/gmail/callback", "/auth/gmail/callback"], async (req, res) =
   }
 
   try {
-    const host = req.get("host") || "app.tejasc.in";
-    const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" || host.includes("tejasc.in") ? "https" : "http";
+    const host = req.get("host") || "tejascanvassing.com";
+    const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" || /^([a-z0-9-]+\.)*tejascanvassing\.com(:[0-9]+)?$/i.test(host) ? "https" : "http";
     const redirectUri = `${protocol}://${host}/api/auth/gmail/callback`;
 
     const result = await exchangeCodeForTokens(String(code), redirectUri);
@@ -2343,8 +2343,8 @@ app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], asy
     });
 
     // Delegate to dispatch-po handler with isManualRetry = true
-    const host = req.get("host") || "app.tejasc.in";
-    const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" || host.includes("tejasc.in") ? "https" : "http";
+    const host = req.get("host") || "tejascanvassing.com";
+    const protocol = req.protocol === "https" || req.headers["x-forwarded-proto"] === "https" || /^([a-z0-9-]+\.)*tejascanvassing\.com(:[0-9]+)?$/i.test(host) ? "https" : "http";
     const baseUrl = `${protocol}://${host}`;
 
     const { token, dateStr } = generateAcknowledgementToken(orderId, record.recipientEmail);
@@ -2736,7 +2736,7 @@ app.post(["/api/dispatch-quote", "/dispatch-quote"], async (req, res) => {
             <span class="badge">Direct Website Quote Inquiry</span>
             <h2 style="margin: 0 0 16px; font-size: 17px; color: #0f172a;">New Quote Details Submitted</h2>
             <p style="font-size: 13px; color: #475569; margin: 0 0 20px; line-height: 1.5;">
-              A merchant has submitted a pricing & delivery quotation request on <strong>app.tejasc.in</strong>. Below are the complete specifications:
+              A merchant has submitted a pricing & delivery quotation request on <strong>tejascanvassing.com</strong>. Below are the complete specifications:
             </p>
 
             <table class="table">
