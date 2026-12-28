@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { initializeTestEnvironment, assertFails, assertSucceeds } from "@firebase/rules-unit-testing";
-import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, getDocs, serverTimestamp } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, deleteDoc, collection, getDocs, query, where, serverTimestamp } from "firebase/firestore";
 
 async function runEmulatorRulesTests() {
   console.log("=== TEJAS CANVASSING: LIVE FIRESTORE EMULATOR SECURITY RULES TESTS ===");
@@ -48,7 +48,8 @@ async function runEmulatorRulesTests() {
       const db = ctx.firestore();
       await setDoc(doc(db,"private_staff","uid-staff-1"),{disabled:false,status:"Active",sessionVersion:"v1"});
       await setDoc(doc(db,"private_access","admin-tejas-01"),{version:"v2"});
-      await setDoc(doc(db,"schedules","task"),{status:"Pending"});
+      await setDoc(doc(db,"schedules","other"),{status:"Pending",assigneeUid:"other"});
+      await setDoc(doc(db,"schedules","task"),{status:"Pending",assigneeUid:"uid-staff-1"});
       await setDoc(doc(db,"product_inventory","rice"),{price:100,stock:10});
       await setDoc(doc(db,"suppliers","mill"),{name:"Mill"});
       await setDoc(doc(db, "placed_orders", "TC-EMU-100"), {
@@ -158,6 +159,38 @@ async function runEmulatorRulesTests() {
       })
       .firestore();
 
+    await test("Merchant catalog requires explicit publication and keeps stock private", async () => {
+      const stock = doc(adminDb, 'product_inventory', 'TEST-CATALOG');
+      const listing = doc(adminDb, 'store_catalog', stock.id);
+      await assertSucceeds(setDoc(stock, { name: 'Test rice', status: 'Active', price: 100 }));
+      await assertSucceeds(getDoc(listing));
+      await assertFails(getDoc(doc(staffDb, 'product_inventory', stock.id)));
+      for (const client of [unauthDb, buyerADb]) {
+        await assertFails(getDoc(doc(client, 'product_inventory', stock.id)));
+        await assertFails(getDocs(collection(client, 'product_inventory')));
+      }
+      const data = { id: stock.id, name: 'Test rice', status: 'Active', price: 150 };
+      for (const client of [unauthDb, buyerADb, staffDb]) {
+        await assertFails(setDoc(doc(client, 'store_catalog', stock.id), data));
+      }
+      await assertFails(setDoc(listing, { ...data, cost: 100 }));
+      await assertFails(setDoc(listing, { ...data, price: 0 }));
+      await assertFails(setDoc(doc(adminDb, 'store_catalog', 'MISSING'), { ...data, id: 'MISSING' }));
+      for (const status of ['Active', 'Restocking', 'Hidden']) {
+        await assertSucceeds(setDoc(listing, { ...data, status }));
+        for (const client of [unauthDb, buyerADb]) {
+          const rows = await assertSucceeds(getDocs(query(collection(client, 'store_catalog'),
+            where('status', 'in', ['Active', 'Restocking']))));
+          assert.equal(rows.docs.some(row => row.id === stock.id), status !== 'Hidden');
+          if (status === 'Hidden') await assertFails(getDoc(doc(client, 'store_catalog', stock.id)));
+          await assertFails(getDocs(collection(client, 'store_catalog')));
+        }
+      }
+      assert.equal((await getDoc(stock)).get('price'), 100);
+      await deleteDoc(listing);
+      await deleteDoc(stock);
+    });
+
     await test("1. Admin can read notification_jobs, notification_logs, and placed_order_edit_logs", async () => {
       await assertSucceeds(getDoc(doc(adminDb, "notification_jobs", "TC-EMU-100__email__supplier")));
       await assertSucceeds(getDoc(doc(adminDb, "notification_logs", "log_emu_1")));
@@ -170,9 +203,13 @@ async function runEmulatorRulesTests() {
       await assertFails(getDoc(doc(staffDb, "placed_orders", "TC-EMU-100")));
     });
 
-    await test("Employee duties allow scoped updates and append-only operational reports", async () => {
+    await test("Employees can only update their own schedule status", async () => {
+      await assertFails(getDocs(collection(staffDb, 'schedules')));
+      await assertFails(getDoc(doc(staffDb, 'schedules', 'other')));
+      await assertFails(updateDoc(doc(staffDb, 'schedules', 'other'), {status:'Completed'}));
+      await assertSucceeds(getDocs(query(collection(staffDb,'schedules'),where('assigneeUid','==','uid-staff-1'))));
       const product = doc(staffDb,"product_inventory","rice");
-      await assertSucceeds(updateDoc(product,{price:105,stock:9}));
+      await assertFails(updateDoc(product,{price:105,stock:9}));
       await assertFails(updateDoc(product,{name:"wrong"}));
       await assertFails(deleteDoc(product));
       await assertSucceeds(updateDoc(doc(staffDb,"schedules","task"),{status:"Completed"}));
@@ -182,7 +219,7 @@ async function runEmulatorRulesTests() {
         const event = {kind,po:"TC-EMU-100",actor:"uid-staff-1",details:"Demo",createdAt:serverTimestamp()};
         await assertFails(setDoc(ref,{...event,actor:"other"}));
         await assertFails(setDoc(ref,{...event,paid:true}));
-        await assertSucceeds(setDoc(ref,event));
+        await assertFails(setDoc(ref,event));
         await assertFails(updateDoc(ref,{details:"changed"}));
         await assertFails(deleteDoc(ref));
       }
@@ -277,13 +314,14 @@ async function runEmulatorRulesTests() {
     });
     await test("8. Credential documents stay private and revoked staff cannot read orders", async () => {
       await testEnv.withSecurityRulesDisabled(async ctx => {
+        await ctx.firestore().doc("schedules/assigned").set({assigneeUid:"versioned",status:"Pending"});
         await ctx.firestore().doc("private_staff/versioned").set({sessionVersion:"new",disabled:false,status:"Active"});
       });
       const access = (version:string) => testEnv.authenticatedContext("versioned", {
         role:"employee", staffVersion:version, admin:false, email_verified:false, email:"staff@example.test"
       }).firestore();
-      await assertSucceeds(getDoc(doc(access("new"), "schedules", "task")));
-      await assertFails(getDoc(doc(access("old"), "schedules", "task")));
+      await assertSucceeds(getDoc(doc(access("new"), "schedules", "assigned")));
+      await assertFails(getDoc(doc(access("old"), "schedules", "assigned")));
       await assertFails(getDoc(doc(access("old"), "placed_orders", "TC-EMU-100")));
       await assertFails(getDoc(doc(adminDb, "private_staff", "versioned")));
       await assertFails(getDoc(doc(adminDb, "private_partners", "example")));

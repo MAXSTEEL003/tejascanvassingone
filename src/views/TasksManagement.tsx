@@ -20,7 +20,10 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
 import SearchableSelect from '../components/SearchableSelect';
-import { getCollectionDocs, syncCollection } from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
+import { fetchAdmin } from '../lib/auth';
+import { collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc } from 'firebase/firestore';
+import { onAuthStateChanged } from 'firebase/auth';
 
 export interface ScheduleItem {
   id: string;
@@ -29,6 +32,7 @@ export interface ScheduleItem {
   date: string; // YYYY-MM-DD
   time: string; // e.g. "09:30 AM"
   assignee: string;
+  assigneeUid?: string;
   priority: 'High' | 'Medium' | 'Low';
   status: 'Pending' | 'In Progress' | 'Completed';
   description?: string;
@@ -37,15 +41,6 @@ export interface ScheduleItem {
   colorText?: string;
   colorBorder?: string;
 }
-
-const employeeList = [
-  'Vikram Singh',
-  'Ananya Sharma',
-  'Sarah Joseph',
-  'Robert Chen',
-  'Amit Patel',
-  'Priya Nair'
-];
 
 const categoryList = [
   'Work Task',
@@ -65,170 +60,23 @@ const CATEGORY_STYLES: Record<string, { bg: string; text: string; border: string
   'Quality Check': { bg: 'bg-indigo-500/10 dark:bg-indigo-500/20', text: 'text-indigo-700 dark:text-indigo-300', border: 'border-indigo-500/30', dot: 'bg-indigo-500' },
 };
 
-const defaultSeedSchedules: ScheduleItem[] = [
-  {
-    id: 'SCH-101',
-    title: 'Verify 1121 Sella Batch #992 (Lorry KA-04-E-8821)',
-    category: 'Quality Check',
-    date: '2026-07-28',
-    time: '09:30 AM',
-    assignee: 'Vikram Singh',
-    priority: 'High',
-    status: 'In Progress',
-    description: 'Perform moisture test (under 12%) and check chalky grain percentage before warehouse unload.',
-    location: 'Warehouse Bay #4, Gate 2'
-  },
-  {
-    id: 'SCH-102',
-    title: 'Collect Payment ₹4,50,000 from Trade Buyer',
-    category: 'Payment Followup',
-    date: '2026-07-28',
-    time: '11:00 AM',
-    assignee: 'Vikram Singh',
-    priority: 'High',
-    status: 'Pending',
-    description: 'Follow up on cleared cheque against Bill #BIL-8821. Contact accounts manager.',
-    location: 'Commercial Market Office, Bangalore'
-  },
-  {
-    id: 'SCH-103',
-    title: 'Inspect Warehouse Bay #4 Grain Moisture & Fumigation',
-    category: 'Work Task',
-    date: '2026-07-28',
-    time: '03:00 PM',
-    assignee: 'Vikram Singh',
-    priority: 'Medium',
-    status: 'Completed',
-    description: 'Ensure tarpaulin cover is sealed tightly for monsoon protection.',
-    location: 'Central Grain Warehouse'
-  },
-  {
-    id: 'SCH-104',
-    title: 'Draft Export Contract for Dubai Shipment (500 M/T)',
-    category: 'Work Task',
-    date: '2026-07-29',
-    time: '10:00 AM',
-    assignee: 'Ananya Sharma',
-    priority: 'Medium',
-    status: 'Pending',
-    description: 'Prepare CIF Dubai terms for 1121 Raw Basmati Rice export documentation.',
-    location: 'Head Office, Trade Desk'
-  },
-  {
-    id: 'SCH-105',
-    title: 'Dispatch 350 Qtl IR-64 Parboiled to Port Mundra',
-    category: 'Dispatch',
-    date: '2026-07-29',
-    time: '02:00 PM',
-    assignee: 'Robert Chen',
-    priority: 'High',
-    status: 'Pending',
-    description: 'Coordinate with transport driver for GPS tracking & container loading.',
-    location: 'Port Mundra Yard'
-  },
-  {
-    id: 'SCH-106',
-    title: 'Stakeholder Meeting - Global Grain Traders',
-    category: 'Meeting',
-    date: '2026-07-30',
-    time: '11:30 AM',
-    assignee: 'Robert Chen',
-    priority: 'Medium',
-    status: 'Pending',
-    description: 'Review Q3 procurement volume & pricing contracts.',
-    location: 'Executive Conference Room / Zoom'
-  },
-  {
-    id: 'SCH-107',
-    title: 'Reminder: GST Tax Return & E-Way Bill Reconciliation',
-    category: 'Reminder',
-    date: '2026-07-30',
-    time: '04:00 PM',
-    assignee: 'Sarah Joseph',
-    priority: 'High',
-    status: 'Pending',
-    description: 'Reconcile all e-way bills generated during the second fortnight of July.',
-    location: 'Finance Portal'
-  },
-  {
-    id: 'SCH-108',
-    title: 'Update Q4 Rice Procurement Base Rates',
-    category: 'Work Task',
-    date: '2026-07-31',
-    time: '09:00 AM',
-    assignee: 'Sarah Joseph',
-    priority: 'Low',
-    status: 'Completed',
-    description: 'Adjust benchmark rates according to government MSP announcements.',
-    location: 'Pricing Portal'
-  },
-  {
-    id: 'SCH-109',
-    title: 'Customs Clearance Audit - Port Mundra Lorry Entry',
-    category: 'Quality Check',
-    date: '2026-08-01',
-    time: '10:00 AM',
-    assignee: 'Vikram Singh',
-    priority: 'High',
-    status: 'Pending',
-    description: 'Submit phytosanitary certificate and bill of lading for customs entry.',
-    location: 'Customs Office'
-  },
-  {
-    id: 'SCH-110',
-    title: 'Weekly Operations Review & Lorry Allocations',
-    category: 'Meeting',
-    date: '2026-08-03',
-    time: '10:00 AM',
-    assignee: 'Ananya Sharma',
-    priority: 'Medium',
-    status: 'Pending',
-    description: 'Review logistics driver assignments and vehicle availability for August.',
-    location: 'Operations Room'
-  }
-];
+type StaffAccount = { id: string; name: string; username: string };
 
 export default function TasksManagement() {
-  const role = typeof window !== 'undefined' ? (localStorage.getItem('userRole') || 'admin') : 'admin';
-  const isEmployee = role === 'employee';
 
-  const currentUserName = typeof window !== 'undefined' ? (localStorage.getItem('userName') || '') : '';
-  const currentUserId = typeof window !== 'undefined' ? (localStorage.getItem('userId') || '') : '';
-
-  // Resolve active employee name (e.g. Vikram Singh, Ananya Sharma, etc.)
-  const activeEmployeeName = (() => {
-    if (!currentUserName && !currentUserId) return 'Vikram Singh';
-    const found = employeeList.find(e => 
-      e.toLowerCase() === currentUserName.toLowerCase() || 
-      currentUserName.toLowerCase().includes(e.toLowerCase())
-    );
-    if (found) return found;
-    if (currentUserId === 'EMP-01' || currentUserId === 'emp-01') return 'Vikram Singh';
-    if (currentUserId === 'EMP-02' || currentUserId === 'emp-02') return 'Ananya Sharma';
-    if (currentUserId === 'EMP-03' || currentUserId === 'emp-03') return 'Sarah Joseph';
-    if (currentUserName && currentUserName !== 'Operations Staff') return currentUserName;
-    return 'Vikram Singh';
-  })();
-
-  const [schedules, setSchedules] = useState<ScheduleItem[]>(() => {
-    const local = typeof window !== 'undefined' ? localStorage.getItem('schedule_events') : null;
-    if (local) {
-      try {
-        const parsed = JSON.parse(local);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      } catch (e) {
-        console.error("Error parsing schedule_events:", e);
-      }
-    }
-    return defaultSeedSchedules;
-  });
+  const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
+  const [accounts, setAccounts] = useState<StaffAccount[]>([]);
+  const [notice, setNotice] = useState('');
+  const [directoryError, setDirectoryError] = useState(false);
+  const employeeList = [...new Set(['Admin only', ...schedules.map(task => task.assignee).filter(Boolean)])];
+  const accountLabel = (account: StaffAccount) => (account.name || account.username) + ' (' + account.username + ')';
 
   // Date Navigation State
   const [currentDate, setCurrentDate] = useState<Date>(() => new Date());
   const [viewMode, setViewMode] = useState<'month' | 'week' | 'day' | 'agenda'>('month');
   
   // Filters
-  const [selectedAssignee, setSelectedAssignee] = useState<string>(isEmployee ? activeEmployeeName : 'all');
+  const [selectedAssignee, setSelectedAssignee] = useState<string>('all');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
@@ -244,26 +92,39 @@ export default function TasksManagement() {
     category: 'Work Task',
     date: new Date().toISOString().slice(0, 10),
     time: '10:00 AM',
-    assignee: isEmployee ? activeEmployeeName : employeeList[0],
+    assignee: employeeList[0],
     priority: 'Medium',
     status: 'Pending',
     description: '',
     location: ''
   });
 
-  // Sync state to local storage & cloud
+  // Observe individual assignments. Never replay the whole local calendar on mount.
   useEffect(() => {
-    localStorage.setItem('schedule_events', JSON.stringify(schedules));
-    syncCollection('schedules', schedules).catch(() => {});
-  }, [schedules]);
-
-  // Load cloud schedules on mount
-  useEffect(() => {
-    getCollectionDocs('schedules').then(docs => {
-      if (Array.isArray(docs) && docs.length > 0) {
-        setSchedules(docs as ScheduleItem[]);
+    let stop: (() => void) | undefined;
+    const unsubscribe = onAuthStateChanged(auth, user => {
+      stop?.();
+      setSchedules([]);
+      setAccounts([]);
+      setSelectedEvent(null);
+      if (!user) {
+        setNotice('Sign in as administrator to access the calendar.');
+        return;
       }
-    }).catch(() => {});
+      setNotice('');
+      fetchAdmin('/api/auth/employees').then(async response => {
+        if (!response.ok) throw new Error();
+        const result = await response.json();
+        if (!Array.isArray(result.employees)) throw new Error();
+        setAccounts(result.employees);
+        setDirectoryError(false);
+      }).catch(() => setDirectoryError(true));
+      stop = onSnapshot(collection(db, 'schedules'), { includeMetadataChanges: true }, snapshot => {
+        if (snapshot.metadata.fromCache) return;
+        setSchedules(snapshot.docs.map(row => ({ ...row.data(), id: row.id } as ScheduleItem)));
+      }, () => setNotice('Calendar unavailable. Check your administrator session.'));
+    });
+    return () => { unsubscribe(); stop?.(); };
   }, []);
 
   // Format YYYY-MM-DD
@@ -276,30 +137,9 @@ export default function TasksManagement() {
 
   const todayStr = formatYMD(new Date());
 
-  // Helper to check if a schedule item is assigned to current employee
-  const isAssignedToMe = (itemAssignee: string) => {
-    if (!isEmployee) return true;
-    const myName = activeEmployeeName.toLowerCase().trim();
-    const target = (itemAssignee || '').toLowerCase().trim();
-    if (!target) return false;
-    return target === myName || 
-           target.includes(myName) || 
-           myName.includes(target) ||
-           target === 'operations staff' || 
-           target === 'all staff' || 
-           target === 'all' ||
-           target === 'everyone';
-  };
-
   // Filter schedules
   const filteredSchedules = schedules.filter(item => {
-    // For employee: strictly ONLY show what they are assigned
-    if (isEmployee) {
-      if (!isAssignedToMe(item.assignee)) return false;
-    } else {
-      // Admin: respect selectedAssignee filter (all or specific staff)
-      if (selectedAssignee !== 'all' && item.assignee !== selectedAssignee) return false;
-    }
+    if (selectedAssignee !== 'all' && item.assignee !== selectedAssignee) return false;
     // Category filter
     if (selectedCategory !== 'all' && item.category !== selectedCategory) return false;
     // Search query
@@ -354,31 +194,42 @@ export default function TasksManagement() {
     setCurrentDate(new Date());
   };
 
-  const handleSaveNewEvent = (e: React.FormEvent) => {
+  const handleSaveNewEvent = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newEvent.title?.trim()) return;
 
+    const account = accounts.find(row => row.id === newEvent.assigneeUid);
+    if (newEvent.assigneeUid && !account) {
+      setNotice('Choose a current employee before saving.');
+      return;
+    }
     const created: ScheduleItem = {
-      id: `SCH-${Math.floor(100 + Math.random() * 900)}`,
+      id: doc(collection(db, 'schedules')).id,
       title: newEvent.title.trim(),
       category: (newEvent.category as any) || 'Work Task',
       date: newEvent.date || todayStr,
       time: newEvent.time || '10:00 AM',
-      assignee: isEmployee ? activeEmployeeName : (newEvent.assignee || employeeList[0]),
+      assignee: account ? accountLabel(account) : 'Admin only',
+      assigneeUid: account?.id || '',
       priority: (newEvent.priority as any) || 'Medium',
       status: (newEvent.status as any) || 'Pending',
       description: newEvent.description || '',
       location: newEvent.location || ''
     };
 
-    setSchedules([created, ...schedules]);
+    try {
+      await setDoc(doc(db, 'schedules', created.id), created);
+    } catch {
+      setNotice('Could not save the new task.');
+      return;
+    }
     setIsAddModalOpen(false);
     setNewEvent({
       title: '',
       category: 'Work Task',
       date: todayStr,
       time: '10:00 AM',
-      assignee: isEmployee ? activeEmployeeName : employeeList[0],
+      assignee: employeeList[0],
       priority: 'Medium',
       status: 'Pending',
       description: '',
@@ -386,20 +237,32 @@ export default function TasksManagement() {
     });
   };
 
-  const handleToggleStatus = (id: string) => {
-    setSchedules(prev => prev.map(item => {
-      if (item.id === id) {
-        const nextStatus = item.status === 'Completed' ? 'Pending' : item.status === 'Pending' ? 'In Progress' : 'Completed';
-        return { ...item, status: nextStatus };
-      }
-      return item;
-    }));
+  const handleToggleStatus = async (id: string) => {
+    const task = schedules.find(row => row.id === id);
+    if (!task) return;
+    const status = task.status === 'Completed' ? 'Pending' : task.status === 'Pending' ? 'In Progress' : 'Completed';
+    try {
+      await updateDoc(doc(db, 'schedules', id), { status });
+    } catch { setNotice('Could not save task status.'); }
   };
 
-  const handleDeleteEvent = (id: string) => {
-    setSchedules(prev => prev.filter(item => item.id !== id));
-    setIsDetailModalOpen(false);
-    setSelectedEvent(null);
+  const handleDeleteEvent = async (id: string) => {
+    try {
+      if (!window.confirm("Delete this schedule entry for everyone?")) return;
+      await deleteDoc(doc(db, 'schedules', id));
+      setIsDetailModalOpen(false);
+      setSelectedEvent(null);
+    } catch { setNotice('Could not delete task.'); }
+  };
+
+  const assign = async (task: ScheduleItem, uid: string) => {
+    const account = accounts.find(row => row.id === uid);
+    if (uid && !account) return;
+    const assignment = { assigneeUid: uid, assignee: account ? accountLabel(account) : 'Admin only' };
+    try {
+      await updateDoc(doc(db, 'schedules', task.id), assignment);
+      setSelectedEvent(current => current?.id === task.id ? { ...current, ...assignment } : current);
+    } catch { setNotice('Could not change assignment.'); }
   };
 
   // Calendar Month Matrix Calculation
@@ -474,6 +337,8 @@ export default function TasksManagement() {
 
   return (
     <div className="p-3 sm:p-6 md:p-8 space-y-4 sm:space-y-6 max-w-7xl mx-auto">
+      {directoryError && <p role="alert">Employee list unavailable. Sign in again before assigning work.</p>}
+      {notice && <p role="alert">{notice}</p>}
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-outline-variant/30 pb-4 sm:pb-6">
         <div className="space-y-1 text-left">
@@ -483,34 +348,30 @@ export default function TasksManagement() {
             </span>
             <div>
               <h1 className="text-xl sm:text-2xl md:text-3xl font-black tracking-tight flex items-center gap-2 flex-wrap">
-                <span>{isEmployee ? "Your Work Schedule & Reminders" : "Work Schedule & Calendar"}</span>
+                <span>Work Schedule & Calendar</span>
                 <span className="text-[9px] sm:text-xs px-2 py-0.5 rounded-full bg-primary/10 text-primary uppercase font-bold tracking-widest font-mono shrink-0">
                   Mobile Optimized
                 </span>
               </h1>
               <p className="text-secondary text-xs sm:text-sm font-medium">
-                {isEmployee 
-                  ? "Track your assigned daily tasks, reminders, dispatches, and meetings." 
-                  : "Google Calendar style view for managing staff tasks, reminders, dispatches, and meetings."}
+                Assign work to employees and track their progress.
               </p>
             </div>
           </div>
         </div>
 
-        {!isEmployee && (
-          <div className="flex items-center gap-2 self-start sm:self-auto w-full sm:w-auto">
-            <button 
-              onClick={() => {
-                setNewEvent(prev => ({ ...prev, date: todayStr }));
-                setIsAddModalOpen(true);
-              }}
-              className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 bg-primary text-white rounded-2xl shadow-lg shadow-primary/20 hover:opacity-90 active:scale-95 transition-all text-xs sm:text-sm font-black uppercase tracking-wider cursor-pointer btn-tactile"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Add Schedule / Reminder</span>
-            </button>
-          </div>
-        )}
+        <div className="flex items-center gap-2 self-start sm:self-auto w-full sm:w-auto">
+          <button
+            onClick={() => {
+              setNewEvent(prev => ({ ...prev, date: todayStr }));
+              setIsAddModalOpen(true);
+            }}
+            className="w-full sm:w-auto flex items-center justify-center gap-2 px-4 py-2.5 bg-primary text-white rounded-2xl shadow-lg shadow-primary/20 hover:opacity-90 active:scale-95 transition-all text-xs sm:text-sm font-black uppercase tracking-wider cursor-pointer btn-tactile"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Schedule / Reminder</span>
+          </button>
+        </div>
       </div>
 
       {/* 4 Floating Hero Metric Cards */}
@@ -599,37 +460,33 @@ export default function TasksManagement() {
                 </span>
               </h3>
               <p className="text-[11px] sm:text-xs text-neutral-600 dark:text-neutral-400">
-                {isEmployee 
-                  ? `Hi ${activeEmployeeName}, here are your assigned tasks and messages queued for today.` 
-                  : `Showing active tasks and reminders queued for today across team members.`}
+                Today’s team tasks and reminders.
               </p>
             </div>
           </div>
 
-          {!isEmployee && (
-            <button
-              onClick={() => {
-                setNewEvent({ 
-                  title: '', 
-                  category: 'Reminder', 
-                  date: todayStr, 
-                  assignee: isEmployee ? activeEmployeeName : (selectedAssignee !== 'all' ? selectedAssignee : employeeList[0]), 
-                  priority: 'High', 
-                  status: 'Pending' 
-                });
-                setIsAddModalOpen(true);
-              }}
-              className="self-start sm:self-auto text-xs font-black text-primary hover:underline flex items-center gap-1 bg-white dark:bg-neutral-900 px-3 py-1.5 rounded-xl border border-primary/20 shadow-sm shrink-0 btn-tactile cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              + Quick Reminder
-            </button>
-          )}
+          <button
+            onClick={() => {
+              setNewEvent({
+                title: '',
+                category: 'Reminder',
+                date: todayStr,
+                assignee: employeeList[0],
+                priority: 'High',
+                status: 'Pending'
+              });
+              setIsAddModalOpen(true);
+            }}
+            className="self-start sm:self-auto text-xs font-black text-primary hover:underline flex items-center gap-1 bg-white dark:bg-neutral-900 px-3 py-1.5 rounded-xl border border-primary/20 shadow-sm shrink-0 btn-tactile cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            + Quick Reminder
+          </button>
         </div>
 
         {todaysSchedule.length === 0 ? (
           <div className="text-xs text-neutral-500 dark:text-neutral-400 italic py-2 text-left">
-            {isEmployee ? "No work or tasks assigned for today yet. Your supervisor's assignments will appear here." : 'No work or reminders scheduled for today. Click "+ Quick Reminder" above to add one.'}
+            No work or reminders scheduled for today.
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-1">
@@ -757,7 +614,6 @@ export default function TasksManagement() {
         {/* Filters */}
         <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2.5 w-full lg:w-auto">
           {/* Employee Filter */}
-          {!isEmployee ? (
             <div className="w-full sm:w-44">
               <SearchableSelect
                 options={[
@@ -769,12 +625,6 @@ export default function TasksManagement() {
                 placeholder="Filter Employee"
               />
             </div>
-          ) : (
-            <div className="w-full sm:w-auto px-3.5 py-2 rounded-2xl bg-primary/10 border border-primary/20 text-xs font-bold text-primary flex items-center gap-2">
-              <User className="w-3.5 h-3.5 shrink-0" />
-              <span>Assigned to: <strong className="font-black">{activeEmployeeName}</strong></span>
-            </div>
-          )}
 
           {/* Category Filter */}
           <div className="w-full sm:w-40">
@@ -990,18 +840,16 @@ export default function TasksManagement() {
                 {filteredSchedules.filter(item => item.date === formatYMD(currentDate)).length} events scheduled
               </p>
             </div>
-            {!isEmployee && (
-              <button 
-                onClick={() => {
-                  setNewEvent(prev => ({ ...prev, date: formatYMD(currentDate) }));
-                  setIsAddModalOpen(true);
-                }}
-                className="flex items-center gap-1.5 px-4 py-2 bg-primary text-white rounded-xl text-xs font-bold uppercase tracking-wider"
-              >
-                <Plus className="w-4 h-4" />
-                Add Entry
-              </button>
-            )}
+            <button
+              onClick={() => {
+                setNewEvent(prev => ({ ...prev, date: formatYMD(currentDate) }));
+                setIsAddModalOpen(true);
+              }}
+              className="flex items-center gap-1.5 px-4 py-2 bg-primary text-white rounded-xl text-xs font-bold uppercase tracking-wider"
+            >
+              <Plus className="w-4 h-4" />
+              Add Entry
+            </button>
           </div>
 
           <div className="space-y-3">
@@ -1241,24 +1089,13 @@ export default function TasksManagement() {
                     />
                   </div>
 
-                  {!isEmployee ? (
-                    <div className="space-y-1.5">
-                      <label className="text-[10px] font-black uppercase tracking-widest text-secondary">Assignee (Employee)</label>
-                      <SearchableSelect
-                        options={employeeList}
-                        value={newEvent.assignee || employeeList[0]}
-                        onChange={(val) => setNewEvent({...newEvent, assignee: val})}
-                      />
-                    </div>
-                  ) : (
-                    <div className="space-y-1.5">
-                      <label className="text-[10px] font-black uppercase tracking-widest text-secondary">Assignee</label>
-                      <div className="w-full bg-surface-container-low border border-outline-variant/60 rounded-2xl px-4 py-2.5 text-xs font-bold text-on-surface flex items-center gap-2">
-                        <User className="w-3.5 h-3.5 text-primary" />
-                        <span>{activeEmployeeName} (Assigned to You)</span>
-                      </div>
-                    </div>
-                  )}
+                  <label className="block text-xs font-bold">Assign to
+                    <select className="mt-2 w-full rounded-xl bg-surface-container p-3" value={newEvent.assigneeUid || ''}
+                      onChange={e => setNewEvent({...newEvent, assigneeUid: e.target.value})}>
+                      <option value="">Admin only</option>
+                      {accounts.map(row => <option key={row.id} value={row.id}>{accountLabel(row)}</option>)}
+                    </select>
+                  </label>
                 </div>
 
                 <div className="grid grid-cols-2 gap-4">
@@ -1380,11 +1217,12 @@ export default function TasksManagement() {
                     <span className="font-black text-on-surface flex items-center gap-1.5">
                       <User className="w-3.5 h-3.5 text-primary" />
                       {selectedEvent.assignee}
-                      {isEmployee && (
-                        <span className="text-[9px] bg-primary/10 text-primary px-2 py-0.5 rounded-full font-bold">
-                          Assigned to You
-                        </span>
-                      )}
+                      <select aria-label="Change assignment" className="max-w-44 rounded-lg bg-surface-container p-2"
+                        value={selectedEvent.assigneeUid || ''} onChange={e => assign(selectedEvent, e.target.value)}>
+                        <option value="">Admin only</option>
+                        {accounts.map(row => <option key={row.id} value={row.id}>{accountLabel(row)}</option>)}
+                      </select>
+
                     </span>
                   </div>
 
@@ -1438,15 +1276,13 @@ export default function TasksManagement() {
                     {selectedEvent.status === 'Completed' ? 'Mark As Pending' : '✓ Mark As Completed'}
                   </button>
 
-                  {!isEmployee && (
-                    <button 
-                      onClick={() => handleDeleteEvent(selectedEvent.id)}
-                      className="p-3 rounded-2xl bg-rose-500/10 text-rose-600 hover:bg-rose-600 hover:text-white transition-all text-xs font-bold"
-                      title="Delete event"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  )}
+                  <button
+                    onClick={() => handleDeleteEvent(selectedEvent.id)}
+                    className="p-3 rounded-2xl bg-rose-500/10 text-rose-600 hover:bg-rose-600 hover:text-white transition-all text-xs font-bold"
+                    title="Delete event"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
                 </div>
               </div>
             </motion.div>

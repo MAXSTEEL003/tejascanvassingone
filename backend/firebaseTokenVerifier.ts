@@ -603,6 +603,10 @@ export async function verifyFirebaseIdToken(
     if (adminApp) {
       try {
         const decoded = await getAuth(adminApp).verifyIdToken(token, true /* checkRevoked */);
+        if (decoded.role === "employee" || decoded.role === "staff" || decoded.staff === true) {
+          return { valid: false, error: "Administrator access required." };
+        }
+
 
         // Strictly require email_verified === true; missing or false must be rejected
         if (decoded.email_verified !== true) {
@@ -728,6 +732,10 @@ export async function verifyFirebaseIdToken(
       return { valid: false, error: "Subject ('sub') must be a non-empty string." };
     }
 
+
+    if (payload.role === "employee" || payload.role === "staff" || payload.staff === true) {
+      return { valid: false, error: "Administrator access required." };
+    }
     const isCustomAdminClaimToken =
       payload?.firebase?.sign_in_provider === "custom" &&
       payload?.role === "admin" &&

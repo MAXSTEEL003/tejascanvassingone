@@ -53,6 +53,10 @@ async function test() {
         .doc(item.productId)
         .set({ name: item.product, price: item.rate });
     const user = { uid: 'buyer1' };
+    await assert.rejects(checkout(admin, user, body));
+    for (const item of body.lines)
+      await admin.collection('store_catalog').doc(item.productId)
+        .set({ name: item.product, price: item.rate, status: 'Active' });
     await assert.rejects(checkout(admin, user, { ...body, lines: [{ ...line, rate: 4500 }] }));
     assert.equal((await all(req)).length, 1);
     const [a, b, c] = await Promise.all([

@@ -1,6 +1,6 @@
 import { reserveManualDispatch } from '../backend/manualDispatch.js';
 import { matchesSecret, savePartnerSecret } from '../backend/partnerCredentials.js';
-import { activeStaff, findStaff, changeStaff, type StaffRecord } from '../backend/staffStore.js';
+import { activeStaff, staffBlocked, findStaff, changeStaff, type StaffRecord } from '../backend/staffStore.js';
 import { recordOfflineReceipt } from '../backend/offlineReceipts.js';
 import { isOfflinePlacedOrder } from '../src/utils/offlineOrderPolicy.js';
 import express from "express";
@@ -532,6 +532,7 @@ authRouter.post("/login", async (req, res) => {
     if (cleanFbIdToken) {
       try {
         const decoded = await getAdminAuth(adminApp).verifyIdToken(cleanFbIdToken, true);
+        if (decoded?.role === 'employee' || decoded?.role === 'staff' || decoded?.staff === true) return res.sendStatus(403);
         if (!decoded?.uid) {
           return res.status(401).json({
             success: false,
@@ -722,26 +723,17 @@ authRouter.post("/login", async (req, res) => {
 });
 
 // 2. GET /api/auth/verify (Token verification)
-authRouter.get("/operations-orders", async (req, res) => {
+authRouter.get("/operations-orders", (_req, res) => res.sendStatus(403));
+
+authRouter.get("/daily-rates", async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
   const session = verifySignedToken(req.headers.authorization?.replace(/^Bearer /, "") || "");
   if (session?.role !== "employee" || !durableStaffEnabled()) return res.sendStatus(403);
   try {
-    const snapshot = await staffDb().collection("placed_orders").select("buyer","supplier","status","buyerPhone","brand","product","qty","quantity","originalOrders").get();
-    return res.json(snapshot.docs.map(d => operationalOrder(d.id, d.data())));
+    const snapshot = await staffDb().collection("product_inventory").select("name","category","price","grade","bagSize").get();
+    return res.json(snapshot.docs.map(d => ({ id: d.id, ...d.data() })));
   } catch { return res.sendStatus(503); }
 });
-
-// No raw grouped PO, financial fields, recipient lists or notification metadata.
-export function operationalOrder(id: string, order: Record<string, any>) {
-  const text = (v: unknown) => typeof v === "string" ? v.slice(0, 120) : "";
-  const lines = Array.isArray(order.originalOrders) && order.originalOrders.length ? order.originalOrders : [order];
-  return { id, status: text(order.status), lines: lines.map(line => ({
-    buyer: text(line?.buyer ?? order.buyer), supplier: text(line?.supplier ?? order.supplier),
-    product: text(line?.brand ?? line?.product), qty: Number(line?.qty ?? line?.quantity) || 0,
-    phone: text(line?.buyerPhone ?? order.buyerPhone),
-  })) };
-}
 
 authRouter.get("/verify", async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
@@ -932,7 +924,7 @@ authRouter.get("/employees", async (req, res) => {
       return res.status(503).json({success:false,error:"Employee storage unavailable."});
     }
   }
-  const sanitized = employees.map(e => ({
+  const sanitized = employees.filter(e => !staffBlocked(e)).map(e => ({
     id: e.id,
     name: e.name,
     username: e.username,
@@ -1501,7 +1493,10 @@ app.use(async (req, res, next) => {
   }
   if (!payload || payload.role !== "employee") return next();
   try {
-    if (await activeStaff(staffDb(), payload.sub, payload.staffVersion)) return next();
+    if (await activeStaff(staffDb(), payload.sub, payload.staffVersion)) {
+      if (req.method === 'GET' && /^\/(api\/)?auth\/(verify|daily-rates)\/?$/.test(req.path)) return next();
+      return res.sendStatus(403);
+    }
     return res.status(401).json({valid:false,error:"Staff session expired. Sign in again."});
   } catch {
     return res.status(503).json({valid:false,error:"Cannot verify staff session."});
@@ -3592,6 +3587,7 @@ app.post(['/api/buyer/checkout','/buyer/checkout'],async (req,res)=>{
   if(!token) return res.status(401).json({success:false});
   const user=await getAdminAuth(admin).verifyIdToken(token,true).catch(()=>null);
   if(!user) return res.status(401).json({success:false});
+  if (user.role === 'employee' || user.role === 'staff' || user.staff === true) return res.sendStatus(403);
   try {
     const result=await checkout(getAdminFirestore(admin),user,req.body);
     return res.json({success:true,...result});

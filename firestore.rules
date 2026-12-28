@@ -4,7 +4,7 @@ service cloud.firestore {
 
     // Core helper: Check if client is authenticated via Firebase Auth
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null && !(request.auth.token.get('role','') in ['employee','staff']);
     }
 
     // Identity verification helper:
@@ -55,7 +55,7 @@ service cloud.firestore {
     // Only active, versioned employee accounts receive operational permissions.
     function isStaff() {
       let path = /databases/$(database)/documents/private_staff/$(request.auth.uid);
-      return isAuthenticated() && request.auth.token.get('role', '') == 'employee' &&
+      return request.auth != null && request.auth.token.get('role', '') == 'employee' &&
         request.auth.token.get('staffVersion', '') != '' &&
         exists(path) && get(path).data.disabled == false &&
         !(get(path).data.status.lower() in ['disabled', 'suspended', 'revoked', 'inactive', 'blocked']) &&
@@ -160,18 +160,22 @@ service cloud.firestore {
       allow read, write: if isAdmin();
     }
 
-    // Merchant Store Public Catalog, Config & Broadcast Notices:
-    // Public read for storefront; modifications restricted to Admin / Staff
+    // Inventory is internal. Only explicit merchant listings are public.
     match /product_inventory/{productId} {
-      allow read: if true;
-      allow write: if isAdmin();
-      allow update: if isStaff() &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['price','stock','status']) &&
-        request.resource.data.price is number && request.resource.data.price > 0 &&
-        request.resource.data.price <= 100000000 &&
-        request.resource.data.get('stock', 0) is number &&
-        request.resource.data.get('stock', 0) >= 0 && request.resource.data.get('stock', 0) <= 100000000 &&
-        request.resource.data.get('status','In Stock') in ['In Stock','Low Stock','Out of Stock'];
+      allow read, write: if isAdmin();
+    }
+
+    match /store_catalog/{productId} {
+      allow read: if isAdmin() || resource.data.status in ['Active', 'Restocking'];
+      allow delete: if isAdmin();
+      allow create, update: if isAdmin() &&
+        request.resource.data.keys().hasOnly(['id','name','supplier','price','previousPrice','category','image','promoBadge','isBestSeller','status']) &&
+        request.resource.data.id == productId &&
+        request.resource.data.name is string &&
+        request.resource.data.price is number &&
+        (request.resource.data.status == 'Hidden' ||
+          (request.resource.data.status in ['Active','Restocking'] && request.resource.data.price > 0 &&
+           existsAfter(/databases/$(database)/documents/product_inventory/$(productId))));
     }
 
     match /store_config/{configId} {
@@ -186,7 +190,7 @@ service cloud.firestore {
 
     // Merchant Support Requests & Inquiries
     match /complaints/{complaintId} {
-      allow create: if request.resource.data.merchantName is string &&
+      allow create: if (request.auth == null || isAuthenticated()) && request.resource.data.merchantName is string &&
                        request.resource.data.merchantName.size() > 0 &&
                        request.resource.data.merchantName.size() <= 200 &&
                        request.resource.data.message is string &&
@@ -254,7 +258,7 @@ service cloud.firestore {
     // Employee submissions cannot post financial records or overwrite a PO.
     match /operation_submissions/{submissionId} {
       allow read, update: if isAdmin();
-      allow create: if (isAdmin() || isStaff()) &&
+      allow create: if (isAdmin()) &&
         request.resource.data.keys().hasOnly(['kind','po','details','createdAt','actor']) &&
         request.resource.data.actor == request.auth.uid &&
         request.resource.data.createdAt == request.time &&
@@ -266,8 +270,8 @@ service cloud.firestore {
     }
 
     match /schedules/{scheduleId} {
-      allow read: if isStaff();
-      allow update: if isStaff() &&
+      allow read: if isStaff() && resource.data.get('assigneeUid','') == request.auth.uid;
+      allow update: if isStaff() && resource.data.get("assigneeUid","") == request.auth.uid &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
         request.resource.data.status in ['Pending','In Progress','Completed'];
       allow read, write: if isAdmin();

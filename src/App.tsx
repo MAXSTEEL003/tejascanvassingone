@@ -136,8 +136,8 @@ export default function App() {
 
   return (
     <ErrorBoundary>
-      <CartProvider>
-        <BrowserRouter>
+      <BrowserRouter>
+        <CartProvider>
           <Suspense fallback={<PageFallback />}>
             <Routes>
               <Route path="/" element={<AboutView />} />
@@ -161,6 +161,7 @@ export default function App() {
 
             {/* Admin-Only Secure Routes */}
             <Route element={<AdminRoute />}>
+              <Route path="/inventory/store-preview" element={<StoreManagement preview />} />
               <Route element={<MainLayout />}>
                 <Route path="/placed-orders" element={<PlacedOrders />} />
                 <Route path="/offline-orders" element={<OfflineOrdersView />} />
@@ -185,7 +186,7 @@ export default function App() {
                 <Route path="/employee/dashboard" element={<EmployeePortalView defaultTab="schedule" />} />
                 <Route path="/employee/schedule" element={<EmployeePortalView defaultTab="schedule" />} />
                 <Route path="/employee/rates" element={<EmployeePortalView defaultTab="rates" />} />
-                <Route path="/employee/profile" element={<EmployeePortalView defaultTab="profile" />} />
+                <Route path="/employee/profile" element={<Navigate to="/employee/schedule" replace />} />
                 <Route path="/employee/orders" element={<Navigate to="/employee/schedule" replace />} />
                 <Route path="/employee/dispatch" element={<Navigate to="/employee/schedule" replace />} />
                 <Route path="/inventory" element={<ProductInventory />} />
@@ -226,8 +227,8 @@ export default function App() {
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </Suspense>
+        </CartProvider>
       </BrowserRouter>
-      </CartProvider>
     </ErrorBoundary>
   );
 }

@@ -1,3 +1,4 @@
+import { confirmCartListings } from '../lib/merchantCatalog';
 import React, { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
@@ -120,6 +121,7 @@ export default function CheckoutView() {
   };
 
   // Cart total is derived from useCart, with wholesale ex-mill taxes
+  const [catalogError, setCatalogError] = useState('');
   const [confirmed,setConfirmed] = useState<{qty:number;total:number}|null>(null);
   const submitting = React.useRef(false);
   const activeTotal = items.reduce((sum,item)=>sum+Math.round(item.qty*item.price*100),0)/100;
@@ -140,6 +142,11 @@ export default function CheckoutView() {
     setIsProcessing(true);
     let saved=false;
     try{
+      setCatalogError('');
+      if (!await confirmCartListings(items).catch(() => false)) {
+        setCatalogError('Unable to confirm prices and availability. Review your bag and try again.');
+        return;
+      }
       const phone=(recipientPhone||activeLocation.phone||localStorage.getItem('userPhone')||'').replace(/\D/g,'').slice(-10);
       const payload={buyerId: activeUid,buyer:localStorage.getItem('userName')||activeLocation.name,
         phone,gstin:localStorage.getItem('userGstin')||'',loadingDays:preferredLoadingDays,
@@ -582,7 +589,7 @@ export default function CheckoutView() {
               </span>
             </div>
 
-            {/* Place Order CTA matching Screen 5 */}
+            {catalogError && <p role="alert" className="text-sm text-red-600">{catalogError}</p>}
             <button 
               type="button"
               onClick={handlePlaceOrder}

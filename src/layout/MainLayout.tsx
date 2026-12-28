@@ -484,11 +484,6 @@ function EmployeeHeader() {
               path: '/employee/rates',
               active: location.pathname === '/employee/rates' || location.pathname === '/inventory'
             },
-            { 
-              label: 'Profile', 
-              path: '/employee/profile',
-              active: location.pathname === '/employee/profile'
-            },
           ].map(tab => {
             return (
               <button
@@ -559,13 +554,10 @@ function EmployeeBottomBar() {
     location.pathname === '/employee/rates' || 
     location.pathname === '/inventory';
 
-  const isProfileActive = 
-    location.pathname === '/employee/profile';
-
   const tabs = [
     { label: 'Schedule', path: '/employee/schedule', icon: Calendar, active: isScheduleActive },
     { label: 'Rates', path: '/employee/rates', icon: TrendingUp, active: isRatesActive },
-    { label: 'Profile', path: '/employee/profile', icon: User, active: isProfileActive },
+
   ];
 
   return (
@@ -647,17 +639,13 @@ function MainLayoutContent({ onSearchClick }: { onSearchClick: () => void }) {
     } catch {}
   };
 
-  // 1. Employee role: strictly renders Employee portal (Schedule, Rates, Profile)
+  // 1. Employee role: strictly renders Employee portal (Schedule and Rates)
   if (role === 'employee') {
     const employeeAllowedPaths = [
       '/employee',
       '/employee/dashboard',
       '/employee/schedule',
-      '/employee/rates',
-      '/employee/profile',
-      '/inventory',
-      '/schedule',
-      '/tasks'
+      '/employee/rates'
     ];
     if (!employeeAllowedPaths.includes(location.pathname)) {
       return <Navigate to="/employee/schedule" replace />;

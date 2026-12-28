@@ -1,6 +1,3 @@
-import { OperationsEntry } from '../components/OperationsInbox';
-import { doc, updateDoc, runTransaction, getDocsFromServer, collection } from 'firebase/firestore';
-import { db } from '../lib/firebase';
 import React, { useState, useEffect, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { 
@@ -28,7 +25,10 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR } from '../lib/utils';
-import { performSecureLogout } from '../lib/auth';
+import { auth, db } from '../lib/firebase';
+import { getAuthToken, getAuthUser, performSecureLogout } from '../lib/auth';
+import { onAuthStateChanged } from 'firebase/auth';
+import { collection, doc, onSnapshot, query, updateDoc, where } from 'firebase/firestore';
 
 interface EmployeePortalProps {
   defaultTab?: 'schedule' | 'rates' | 'profile';
@@ -250,7 +250,7 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
   // Operational State
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
   const [products, setProducts] = useState<BrandProduct[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  const [warning, setWarning] = useState('');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // Search & Filters for Schedule
@@ -259,10 +259,10 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
   const [taskCategoryFilter, setTaskCategoryFilter] = useState<string>('ALL');
   const [timeframeFilter, setTimeframeFilter] = useState<'ALL' | 'CURRENT' | 'FUTURE'>('ALL');
 
-  // Employee Identity
-  const employeeName = localStorage.getItem('userName') || 'Vikram Singh';
-  const employeeEmail = localStorage.getItem('userEmail') || 'operations@tejascanvassing.com';
-  const employeeId = localStorage.getItem('userId') || 'TC-EMP-01';
+  const employee = getAuthUser();
+  const employeeName = employee?.name || employee?.username || 'Employee';
+  const employeeEmail = employee?.email || '';
+  const employeeId = employee?.sub || '';
 
   // Helper toast notification
   const showToast = (msg: string) => {
@@ -270,46 +270,78 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
     setTimeout(() => setToastMessage(null), 2500);
   };
 
-  // 1. Load operational data: schedules and brand rates
-  const loadData = async () => {
-    try {
-      setIsLoading(true);
+  // Never hydrate staff screens from shared administrator caches or sample tasks.
+  useEffect(() => {
+    setWarning('');
+    setSchedules([]);
+    setProducts([]);
+    if (activeTab === 'profile') return;
+    let unsubscribe: (() => void) | undefined;
+    const stopAuth = onAuthStateChanged(auth, user => {
+      unsubscribe?.();
+      setSchedules([]);
+      setProducts([]);
+      if (!user || user.uid !== employeeId) {
+        setWarning('Sign in again to see your current assignments and rates.');
+        return;
+      }
+      if (activeTab === 'rates') {
+        const controller = new AbortController();
+        const refresh = async () => {
+          try {
+            const response = await fetch('/api/auth/daily-rates', {
+              headers: { Authorization: 'Bearer ' + getAuthToken() },
+              cache: 'no-store', signal: controller.signal, redirect: 'error',
+            });
+            if (!response.ok) throw new Error();
+            const rows = await response.json();
+            if (!Array.isArray(rows)) throw new Error();
+            if (!controller.signal.aborted) {
+              setProducts(rows);
+              setWarning('');
+            }
+          } catch {
+            if (!controller.signal.aborted) {
+              setProducts([]);
+              setWarning('Daily rates unavailable. Please sign in again.');
+            }
+          }
+        };
+        void refresh();
+        const timer = window.setInterval(refresh, 60000);
+        unsubscribe = () => { controller.abort(); window.clearInterval(timer); };
+        return;
+      }
+      const source = query(collection(db, 'schedules'), where('assigneeUid', '==', user.uid));
+      unsubscribe = onSnapshot(source, { includeMetadataChanges: true }, snapshot => {
+        if (snapshot.metadata.fromCache) {
+          setSchedules([]);
+          setProducts([]);
+          setWarning('Waiting for a secure connection to refresh this page.');
+          return;
+        }
+        setWarning('');
+        setSchedules(snapshot.docs.map(row => ({ ...row.data(), id: row.id } as ScheduleItem)));
+      }, () => {
+        setSchedules([]);
+        setProducts([]);
+        setWarning('Unable to load current data. Please sign in again.');
+      });
+    });
+    return () => { stopAuth(); unsubscribe?.(); };
+  }, [activeTab, employeeId]);
 
-      const [tasks, inventory] = await Promise.all([
-        getDocsFromServer(collection(db,'schedules')),
-        getDocsFromServer(collection(db,'product_inventory')),
-      ]);
-      setSchedules(tasks.docs.map(d => ({...d.data(), id:d.id} as ScheduleItem)));
-      setProducts(inventory.docs.map(d => ({...d.data(), id:d.id} as BrandProduct)));
-    } catch (err) {
-      console.warn('Error loading employee portal data:', err);
-    } finally {
-      setIsLoading(false);
+  const handleUpdateTaskStatus = async (taskId: string, status: ScheduleItem['status']) => {
+    try {
+      if (auth.currentUser?.uid !== employeeId) throw new Error();
+      await updateDoc(doc(db, 'schedules', taskId), { status });
+      showToast('Task status saved');
+    } catch {
+      setWarning('Task status could not be saved. Check your connection and assignment.');
     }
   };
 
-  useEffect(() => {
-    loadData();
-  }, []);
-
-  // Update Task Status by Employee (Pending -> In Progress -> Completed)
-  const handleUpdateTaskStatus = async (taskId: string, nextStatus: 'Pending' | 'In Progress' | 'Completed') => {
-    try {
-      await updateDoc(doc(db, 'schedules', taskId), {status:nextStatus});
-      setSchedules(items => items.map(item => item.id === taskId ? {...item, status:nextStatus} : item));
-      showToast('Task status saved');
-    } catch { showToast('Task update failed. Refresh and retry.'); }
-  };
-
-  // Filter Tasks assigned to this employee
-  const myAssignedTasks = useMemo(() => {
-    const myName = employeeName.toLowerCase().trim();
-    return schedules.filter(task => {
-      const assignee = (task.assignee || '').toLowerCase().trim();
-      const isAssigned = !assignee || assignee.includes(myName) || myName.includes(assignee) || assignee === 'all';
-      return isAssigned;
-    });
-  }, [schedules, employeeName]);
+  const myAssignedTasks = schedules;
 
   // Filtered Tasks for Schedule Tab
   const filteredTasks = useMemo(() => {
@@ -542,6 +574,7 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
 
   return (
     <div className="w-full max-w-2xl mx-auto px-2.5 sm:px-4 py-2 font-sans text-[#111827] dark:text-[#FAFBFA] pb-24 space-y-2.5">
+      {warning && <p role="alert" className="rounded-xl bg-surface-container p-3 text-sm">{warning}</p>}
       {/* Toast Notification */}
       <AnimatePresence>
         {toastMessage && (
@@ -564,7 +597,6 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
       {/* ============================================================== */}
       {activeTab === 'schedule' && (
         <div className="space-y-2">
-          <OperationsEntry />
           {/* Ultra-compact 4-column KPI strip */}
           <div className="grid grid-cols-4 gap-1.5">
             <div className="bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-xl p-2 text-center shadow-2xs">
@@ -760,16 +792,16 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
               <div className="bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-xl p-6 text-center space-y-1">
                 <Inbox className="w-6 h-6 text-[#9CA3AF] mx-auto" />
                 <h4 className="text-xs font-bold text-[#111827] dark:text-white">
-                  No rice varieties match filter
+                  No current rates available
                 </h4>
               </div>
             ) : (
               filteredProducts.map((prod) => (
                 <div
-                  key={JSON.stringify([prod.id,prod.price,prod.stock])}
+                  key={prod.id}
                   className="bg-white dark:bg-[#141414] border border-[#E5E7EB] dark:border-[#262626] rounded-xl p-2.5 sm:p-3 shadow-2xs hover:border-[#C22424]/40 transition-all space-y-1.5"
                 >
-                  {/* Row 1: Brand Name, Category, Stock Status */}
+                  {/* Row 1: Brand Name and Category */}
                   <div className="flex items-center justify-between gap-1.5">
                     <div className="flex items-center gap-1.5 min-w-0">
                       {prod.category && (
@@ -782,14 +814,6 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
                       </h3>
                     </div>
 
-                    <span className={cn(
-                      "text-[9px] font-bold px-1.5 py-0.2 rounded-full shrink-0 border",
-                      prod.status === 'Low Stock'
-                        ? "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/60 dark:text-amber-400"
-                        : "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-400"
-                    )}>
-                      {prod.status || 'In Stock'}
-                    </span>
                   </div>
 
                   {/* Row 2: Specs Inline */}
@@ -804,12 +828,6 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
                       <Package className="w-2.5 h-2.5 text-[#C22424]" />
                       <span>{prod.bagSize || '50 KG Bag'}</span>
                     </span>
-                    {prod.supplier && (
-                      <span className="flex items-center gap-0.5 truncate">
-                        <Building2 className="w-2.5 h-2.5 text-[#C22424]" />
-                        <span className="truncate">{prod.supplier}</span>
-                      </span>
-                    )}
                   </div>
 
                   {/* Row 3: Live Price */}
@@ -821,27 +839,6 @@ export default function EmployeePortalView({ defaultTab = 'schedule' }: Employee
                       </span>
                       <span className="text-[10px] font-bold text-[#6B7280]">/ QTL</span>
                     </div>
-                    <form className="flex flex-wrap justify-end gap-2 text-xs mt-2" onSubmit={async e => {
-                      e.preventDefault();
-                      const data = new FormData(e.currentTarget);
-                      const price = Number(data.get('price'));
-                      const stock = Number(data.get('stock'));
-                      try {
-                        await runTransaction(db, async tx => {
-                          const ref = doc(db,'product_inventory',prod.id);
-                          const current = (await tx.get(ref)).data();
-                          if (!current || current.price !== prod.price || current.stock !== prod.stock)
-                            throw new Error('Stale inventory');
-                          tx.update(ref,{price,stock});
-                        });
-                        showToast('Inventory saved');
-                        await loadData();
-                      } catch { showToast('Could not save. Refresh and check the current values.'); }
-                    }}>
-                      <label>Rate <input className="w-20 border bg-transparent" type="number" name="price" required min="0.01" step="0.01" defaultValue={prod.price}/></label>
-                      <label>Stock <input className="w-20 border bg-transparent" type="number" name="stock" required min="0" step="any" defaultValue={prod.stock}/></label>
-                      <button className="font-bold underline">Save</button>
-                    </form>
                   </div>
                 </div>
               ))

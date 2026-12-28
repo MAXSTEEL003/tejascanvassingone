@@ -42,15 +42,15 @@ try {
   assert.equal((await get(admin)).status, 401);
   await control.update({ disabled: false, version: 'rotated' });
   assert.equal((await get(admin)).status, 401);
-  const orders = await get(employee, 'operations-orders');
-  assert.equal(orders.status, 200);
-  assert.deepEqual(await orders.json(), [
-    { id: 'demo', status: '', lines: [{ buyer: 'Store', supplier: '', phone: '', qty: 2, product: '' }] },
-  ]);
+  await db.doc('product_inventory/demo').set({name:'Demo',price:50,stock:10,cost:20});
+  assert.equal((await get(employee, 'operations-orders')).status, 403);
+  const rates = await get(employee, 'daily-rates');
+  assert.equal(rates.status, 200);
+  assert.deepEqual(await rates.json(), [{id:'demo',name:'Demo',price:50}]);
   assert.equal((await get(employee, 'employees')).status, 403);
   await db.doc('private_staff/ops').update({ disabled: true });
-  assert.equal((await get(employee, 'operations-orders')).status, 401);
-  console.log('PASS: suspended admin, rotated sessions, employee PO projection and revocation');
+  assert.equal((await get(employee, 'daily-rates')).status, 401);
+  console.log('PASS: suspended admin, rotated sessions, employee rate projection and revocation');
 } finally {
   server.closeAllConnections();
   server.close();

@@ -144,13 +144,10 @@ async function run() {
       assert.strictEqual(empJson.user.role, "employee");
       assert.strictEqual(empJson.user.sub, "EMP-01");
 
-      for (const path of ["employees","operations-orders"]) {
+      for (const path of ["employees","operations-orders","daily-rates"]) {
         const result = await fetch(baseUrl + "/api/auth/" + path, {headers:{Authorization:"Bearer "+empJson.token}});
         assert.equal(result.status,403);
       }
-      const safe = apiMod.operationalOrder("PO", {supplier:"Mill",total:400,
-        originalOrders:[{buyer:"Store",qty:3,rate:400,paymentStatus:"paid",paymentHistory:[1]}]});
-      assert.deepEqual(safe,{id:"PO",status:"",lines:[{buyer:"Store",supplier:"Mill",qty:3,product:"",phone:""}]});
       assert.equal(apiMod.verifySignedToken(adminJson.token)?.role,"admin");
       try {
         process.env.ADMIN_SESSION_EPOCH = crypto.randomUUID();

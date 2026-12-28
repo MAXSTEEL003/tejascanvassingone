@@ -87,6 +87,9 @@ export async function checkout(db: Firestore, user: { uid: string; email?: strin
     // original confirmation even if the catalog price has since changed.
     for (const line of lines) {
       if (line.productId.includes('/') || line.productId.startsWith('prod-')) throw new InvalidCheckout();
+      const listing = (await tx.get(db.collection('store_catalog').doc(line.productId))).data();
+      if (!listing || listing.status !== 'Active' || listing.price !== line.rate ||
+          listing.name !== line.product) throw new InvalidCheckout();
       const products = db.collection('product_inventory');
       const current = await tx.get(products.doc(line.productId));
       const product = current.exists
@@ -96,7 +99,7 @@ export async function checkout(db: Firestore, user: { uid: string; email?: strin
         !product ||
         product.isDeleted ||
         product.deleted ||
-        Number(product.price) !== line.rate ||
+        ['Discontinued', 'Restocking'].includes(product.status) ||
         String(product.name).trim() !== line.product
       )
         throw new InvalidCheckout();
