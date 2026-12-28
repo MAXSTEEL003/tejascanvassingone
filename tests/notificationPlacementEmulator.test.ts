@@ -1,3 +1,9 @@
+import { initializeTestEnvironment } from '@firebase/rules-unit-testing';
+import { readFileSync } from 'node:fs';
+import { type Firestore } from 'firebase/firestore';
+import { bindManualBuyer, getManualWhatsAppRecipient } from '../src/utils/manualOrderWhatsApp';
+import { getPoWhatsAppStatus } from '../src/utils/poNotificationStatus';
+import { createManualRequest, placeGroup } from '../src/lib/orderPlacement';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { initializeApp, deleteApp } from 'firebase-admin/app';
@@ -5,7 +11,13 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { createFirebaseAdminNotificationAdapter, NotificationReliabilityService } from '../src/server/notificationReliabilityService';
 
 assert.match(process.env.FIRESTORE_EMULATOR_HOST || '', /^127\.0\.0\.1:\d+$/);
-const app = initializeApp({ projectId: 'demo-tejas-development' }, 'notification-test');
+const projectId = 'demo-tejas-' + randomUUID().slice(0, 8);
+const env = await initializeTestEnvironment({ projectId, firestore: {
+  host: '127.0.0.1', port: Number(process.env.FIRESTORE_EMULATOR_HOST!.split(':')[1]),
+  rules: readFileSync('firestore.rules', 'utf8'),
+}});
+const client = env.authenticatedContext('admin', { admin: true, role: 'admin' }).firestore() as unknown as Firestore;
+const app = initializeApp({ projectId }, 'notification-test');
 const db = getFirestore(app);
 try {
   const calls: string[] = [];
@@ -20,17 +32,42 @@ try {
     },
   }, createFirebaseAdminNotificationAdapter(db)!);
   const orderId = 'TC-' + randomUUID();
-  const originalOrders = ['9000000001', '9000000002'].map((phone, i) => ({
-    id: 'MO-' + i, isManual: true, buyer: 'Buyer ' + i, whatsappRecipientBuyer: 'buyer ' + i, phone,
+  const buyers = ['9000000001', '9000000002'].map((phone, i) => ({
+    id: 'BUY-' + i, name: 'Buyer ' + i, phone, type: 'buyers', status: 'Active',
   }));
+  const sources = [];
+  for (const buyer of buyers) {
+    const draft = await createManualRequest(client, {
+      id: 'MO-0001', isManual: true, buyer: buyer.name, supplier: 'Mill', product: 'Rice',
+      qty: 10, rate: 100, status: 'Pending Approval',
+    });
+    await db.doc('procurement_requests/' + draft.id).update({status: 'Approved'});
+    sources.push({ ...draft, status: 'Approved' });
+  }
+  for (const invalid of [
+    [buyers[0], { ...buyers[1], phone: buyers[0].phone }],
+    [...buyers, { ...buyers[0], id: 'BUY-9' }], [{ ...buyers[0], status: 'Inactive' }],
+    [{ ...buyers[0], phone: '9845012345' }], [{ ...buyers[0], type: 'suppliers' }],
+  ]) assert.equal(getManualWhatsAppRecipient(bindManualBuyer(sources[0], invalid)), '');
+  assert.equal(getManualWhatsAppRecipient(bindManualBuyer({ ...sources[0], buyerId: 'BUY-1' }, buyers)), '');
+  assert.equal(getManualWhatsAppRecipient(bindManualBuyer(sources[0], buyers, ['BUY-0'])), '');
+  const originalOrders = sources.map((line, i) => ({
+    ...line, ...bindManualBuyer(line, buyers), subOrderId: line.id, supplierSubOrderNo: 'MIL-000' + (i + 1),
+  }));
+  const group = { id: orderId, supplier: 'Mill', originalOrders, qty: 20,
+    placedAt: new Date().toISOString(), officialPlacedAt: new Date().toISOString() };
+  await placeGroup(client, group, sources);
+  const saved = (await db.doc('placed_orders/' + orderId).get()).data()!;
+  assert.deepEqual(saved.originalOrders.map(getManualWhatsAppRecipient), ['919000000001', '919000000002']);
   const request = {
     orderId, poNumber: orderId,
     emailRequest: {to: 'mill@example.invalid', subject: 'Test', html: 'Test', supplierName: 'Mill', poNumber: orderId},
     whatsappRequests: originalOrders.map(sub => ({
-      to: '91' + sub.phone, subOrderId: sub.id, buyerName: sub.buyer, brand: 'Rice', qty: '10', rate: '100', poNumber: orderId,
+      to: getManualWhatsAppRecipient(sub), subOrderId: sub.id, buyerName: sub.buyer, brand: 'Rice', qty: '10', rate: '100', poNumber: orderId,
     })),
   };
-  await db.doc('placed_orders/' + orderId).set({id: orderId, originalOrders, officialPlacedAt: new Date().toISOString()});
+  for (const whatsappStatus of ['Failed', 'Queued', 'Accepted', 'Delivered'])
+    assert.equal(getPoWhatsAppStatus({whatsappStatus}), whatsappStatus);
   await service.dispatchOrderNotificationsDurable(request);
   assert.deepEqual(calls.sort(), ['919000000001', '919000000002', 'mill@example.invalid']);
   await service.dispatchOrderNotificationsDurable(request);
@@ -39,5 +76,6 @@ try {
   assert.equal((await db.collection('notification_jobs').where('orderId','==',orderId).get()).size, 3);
   console.log('PASS: grouped PO, email, two buyers, duplicate suppression and offline exclusion');
 } finally {
+  await env.cleanup();
   await deleteApp(app);
 }

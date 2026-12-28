@@ -10,11 +10,11 @@ import { auth, getCollectionDocs, seedCollectionCache, setCollectionDoc, deleteC
 import { onAuthStateChanged } from 'firebase/auth';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard } from '../utils/orderNotificationMerge';
 import { ensureOrderHasPermanentSubOrderIds } from '../utils/poLedgerLinkage';
-import { doc, deleteDoc, collection, onSnapshot, query, where } from 'firebase/firestore';
+import { getDocsFromServer, doc, deleteDoc, collection, onSnapshot, query, where } from 'firebase/firestore';
 import ManualOrderForm from '../components/ManualOrderForm';
 import { isIsolatedFirebaseProject } from '../lib/firebaseAppletConfig';
 import { getVerifiedUserRole } from '../lib/auth';
-import { manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
+import { bindManualBuyer, manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
 import {
   invalidateOperationalOrdersCache,
   generateRandomPoNumber,
@@ -619,9 +619,9 @@ export default function OrdersDashboard() {
         if (Array.isArray(merchantsDirectory) && merchantsDirectory.length > 0) {
           merchantsDirectory.forEach((b: any) => {
             if (b && b.name && !deletedSet.has(String(b.id || '').toLowerCase())) {
-              const normName = b.name.trim().toUpperCase();
-              if (!buyMap.has(normName)) {
-                buyMap.set(normName, { id: b.id || `BUY-${normName}`, name: b.name.trim() });
+              if (!buyMap.has(b.name.trim().toUpperCase())) {
+                const contact = bindManualBuyer({ isManual: true, buyer: b.name }, merchantsDirectory);
+                addRegisteredBuyer({ id: b.id, name: b.name, phone: String(contact.phone || '') });
               }
             }
           });
@@ -1866,7 +1866,7 @@ export default function OrdersDashboard() {
       alert('Enter a valid Indian mobile number.');
       return;
     }
-    const contact = { phone: phone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(order.buyer) };
+    const contact = { phone: phone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(order.buyer), whatsappDirectorySuggested: false };
     setCurrentOrders(prev => prev.map(item => item.id === order.id ? { ...item, ...contact } : item));
     const saved = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
     localStorage.setItem('procurement_requests', JSON.stringify(saved.map((item: any) => item.id === order.id ? { ...item, ...contact } : item)));
@@ -1894,13 +1894,29 @@ export default function OrdersDashboard() {
 
   const placeSelectedOrders = async () => {
     const selectedNormSet = new Set(selectedOrders.map(s => String(s).trim().toLowerCase().replace(/^#/, '')));
-    const selected = currentOrders.filter(o => {
+    const sourceOrders = currentOrders.filter(o => {
       const normId = String(o.id || '').trim().toLowerCase().replace(/^#/, '');
       return selectedNormSet.has(normId);
     });
-    if (!selected.length || selected.length !== selectedNormSet.size) {
+    if (!sourceOrders.length || sourceOrders.length !== selectedNormSet.size) {
       setPlacementError('Refresh and check the selected requests.');
       return;
+    }
+
+    // A suggested number is a snapshot. Recheck it before enabling automatic dispatch.
+    let selected = sourceOrders.map(o => o.whatsappDirectorySuggested
+      ? { ...o, phone: '', whatsappRecipientBuyer: '' } : o);
+    if (selected.some(o => isManualOrder(o) && !o.whatsappRecipientBuyer)) {
+      try {
+        const snapshot = await getDocsFromServer(collection(db, 'stakeholders'));
+        const cloud = snapshot.docs.map(d => ({ ...d.data(), id: d.data().id || d.id }));
+        const ids = new Set(cloud.map(b => String(b.id).replace(/^#/, '')));
+        const registry = [...cloud, ...merchantsDirectory.filter(b => !ids.has(String(b.id).replace(/^#/, '')))];
+        const deleted = JSON.parse(localStorage.getItem('deleted_stakeholder_ids') || '[]');
+        selected = selected.map(o => ({ ...o, ...bindManualBuyer(o, registry, deleted) }));
+      } catch {
+        // Never auto-send to a cached profile when the registry cannot be checked.
+      }
     }
 
     // Create the grouped order summary with confidential random Grouped PO reference e.g. TC-K8M492
@@ -2021,7 +2037,7 @@ export default function OrdersDashboard() {
     };
 
     try {
-      const ledgers = await placeGroup(db,groupedOrder);
+      const ledgers = await placeGroup(db, groupedOrder, sourceOrders);
       for (const name of ['placed_orders','procurement_requests','ledgers']) invalidateCollectionCache(name);
       try {
         const prior = JSON.parse(localStorage.getItem('ledgers') || '[]');
@@ -2344,6 +2360,8 @@ export default function OrdersDashboard() {
     const supplierVal = newOrder.supplier ? sanitizeSupplierName(newOrder.supplier, 'DIRECT MILL') : 'DIRECT MILL';
 
     const buyerPhone = normalizeManualWhatsAppPhone(newOrder.phone);
+    const suggestedPhone = availableBuyers.find(b =>
+      buyerRecipientKey(b.name) === buyerRecipientKey(newOrder.buyer))?.phone;
 
     const loadingDaysNum = parseInt(String(newOrder.loadingDays), 10);
     const orderId='MO-DRAFT-'+crypto.randomUUID();
@@ -2364,7 +2382,10 @@ export default function OrdersDashboard() {
       urgency: newOrder.urgency || 'Standard',
       status: 'Pending Approval',
       color: newOrder.urgency === 'Critical' ? 'red' : newOrder.urgency === 'High' ? 'orange' : 'zinc',
-      ...(buyerPhone ? { phone: buyerPhone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(newOrder.buyer) } : {}),
+      ...(buyerPhone ? {
+        phone: buyerPhone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(newOrder.buyer),
+        whatsappDirectorySuggested: buyerPhone === normalizeManualWhatsAppPhone(suggestedPhone),
+      } : {}),
       loadingDays: isNaN(loadingDaysNum) ? 0 : loadingDaysNum,
       unloadingPoint: (newOrder.unloadingPoint || 'shop').trim(),
       remarks: (newOrder.remarks || '').trim()

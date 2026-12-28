@@ -61,3 +61,32 @@ export function manualDraftStatus(
   if (!ready) return 'Unavailable';
   return ready === lines.length ? 'Web draft available' : 'Some Web drafts available';
 }
+
+
+type RegisteredBuyer = {
+  id?: string; name?: string; phone?: string | number; type?: string;
+  status?: string; deleted?: boolean; isDeleted?: boolean; isArchived?: boolean;
+};
+
+// Only placement can promote a registry match. Retries use the saved binding.
+export function bindManualBuyer(
+  line: OrderRecipient & { buyerId?: string },
+  buyers: readonly RegisteredBuyer[],
+  deletedIds: readonly string[] = [],
+) {
+  if (!isManualOrder(line) || line.whatsappRecipientBuyer) return line;
+  const key = buyerRecipientKey(line.buyer);
+  const idKey = (value?: string) => String(value || '').trim().replace(/^#/, '');
+  const matches = buyers.filter(b => buyerRecipientKey(b.name) === key &&
+    (!line.buyerId || idKey(line.buyerId) === idKey(b.id)));
+  if (!key || matches.length !== 1) return line;
+  const buyer = matches[0];
+  const id = idKey(buyer.id);
+  if (!id || (buyer.type && buyer.type !== 'buyers') || (!buyer.type && !/^BUY-/i.test(id))
+    || buyer.deleted || buyer.isDeleted || buyer.isArchived
+    || (buyer.status && buyer.status.trim().toLowerCase() !== 'active')
+    || deletedIds.some(x => idKey(x).toLowerCase() === id.toLowerCase())) return line;
+  const phone = manualWebRecipient(line, buyers);
+  if (!phone || buyers.some(other => other !== buyer && normalizeManualWhatsAppPhone(other.phone) === phone)) return line;
+  return { ...line, phone: phone.slice(2), whatsappRecipientBuyer: key };
+}

@@ -37,7 +37,7 @@ async function rejectPlacedSources(db: Firestore, lines: Row[]) {
 
 // Convert approved requests exactly once. A concurrent placement retries against
 // the converted source and cannot create a second PO or replace a ledger.
-export async function placeGroup(db: Firestore, order: Row) {
+export async function placeGroup(db: Firestore, order: Row, sources?: Row[]) {
   const lines: Row[] = order.originalOrders;
   check(lines.length && new Set(lines.map((r) => r.id)).size === lines.length);
   await rejectPlacedSources(db, lines);
@@ -84,6 +84,11 @@ export async function placeGroup(db: Firestore, order: Row) {
           ['Approved', 'Accepted', 'Awaiting Grouping'].includes(current.status),
       );
       check(!current.id || current.id === line.id);
+      // Compare the original contact before adding a verified placement binding.
+      const source = sources?.[i] ?? line;
+      check(source.id === line.id);
+      check((current.phone ?? '') === (source.phone ?? ''));
+      check((current.whatsappRecipientBuyer ?? '') === (source.whatsappRecipientBuyer ?? ''));
       check(line.supplier === order.supplier && Number(line.qty) > 0 && Number(line.rate) > 0);
       for (const k of [
         'qty',
@@ -93,7 +98,6 @@ export async function placeGroup(db: Firestore, order: Row) {
         'userId',
         'supplier',
         'product',
-        'phone',
         'buyerEmail',
         'deliveryLocationId',
         'loadingDays',
