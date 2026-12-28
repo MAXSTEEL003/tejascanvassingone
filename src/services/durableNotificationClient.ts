@@ -216,7 +216,7 @@ export async function triggerDurableOrderNotifications(params: {
 
 /**
  * Retries failed/pending/uncertain notification channel(s) on the durable backend
- * without resending already succeeded recipients/channels and without altering placement timestamps.
+ * without repeating successful sends unless explicitly requested for that channel.
  */
 export async function retryDurableOrderNotifications(params: {
   orderId: string;
@@ -224,6 +224,7 @@ export async function retryDurableOrderNotifications(params: {
   channel: 'email' | 'whatsapp' | 'all';
   targetSubOrderKey?: string;
   forceResendEmail?: boolean;
+  forceResendWhatsApp?: boolean;
   emailRequest?: DurableEmailRequestPayload;
   whatsappRequests?: DurableWhatsAppRequestPayload[];
   authToken?: string;
@@ -255,6 +256,7 @@ export async function retryDurableOrderNotifications(params: {
           channel: params.channel,
           targetSubOrderKey: params.targetSubOrderKey,
           forceResendEmail: Boolean(params.forceResendEmail),
+          forceResendWhatsApp: params.channel === 'whatsapp' && Boolean(params.forceResendWhatsApp),
           emailRequest: params.emailRequest,
           whatsappRequests: params.whatsappRequests || [],
         }),

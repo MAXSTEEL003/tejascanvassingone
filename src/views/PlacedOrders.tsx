@@ -10,7 +10,7 @@ import {
 export { isOrderArrived, isOrderDelivered, isOrderDispatched, isOrderConfirmed } from '../utils/buyerOrderFilters';
 import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
 import { getPoEmailStatus, getPoWhatsAppStatus, recordPoDraftOpened } from '../utils/poNotificationStatus';
-import { manualDraftStatus, manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
+import { manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
 import React, { useState, useEffect, useMemo, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
@@ -1107,7 +1107,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     }
   };
 
-  const handleRetryWhatsApp = async (order: any, e?: React.MouseEvent) => {
+  const handleRetryWhatsApp = async (order: any, e?: React.MouseEvent, resend = false) => {
     if (e) e.stopPropagation();
     if (!order || !order.id) return;
     if (isOfflinePlacedOrder(order)) {
@@ -1156,7 +1156,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       }
 
       const selectedManual = subs.filter(isManualOrder);
-      if (selectedManual.length && !window.confirm(
+      if ((resend || selectedManual.length) && !window.confirm(
         `Send WhatsApp to these recipients?\n\n${whatsappRetryPayloads.map((recipient: { buyerName: string; to: string }) => `${recipient.buyerName} · +${recipient.to}`).join('\n')}`
       )) return;
       setRetryingOrderWhatsApp(order.id);
@@ -1165,6 +1165,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         orderId: order.id,
         poNumber: order.id,
         channel: 'whatsapp',
+        forceResendWhatsApp: resend,
         whatsappRequests: whatsappRetryPayloads,
       });
 
@@ -3577,11 +3578,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
 
                       const emailStatus = getPoEmailStatus(order, trk, retryingOrderEmail === order.id);
                       const emailError = order.poEmailError || trk?.failureReason || trk?.error || '';
-                      const recipients = order.originalOrders?.length ? order.originalOrders : [order];
-                      const allMissingManualNumbers = recipients.every((item: any) => isManualOrder(item) && !getManualWhatsAppRecipient(item));
-                      const trackedWhatsAppStatus = getPoWhatsAppStatus(order, trk, retryingOrderWhatsApp === order.id);
-                      const waStatus = allMissingManualNumbers && ['Failed', 'Queued', 'Not attempted'].includes(trackedWhatsAppStatus)
-                        ? manualDraftStatus(recipients, isVerifiedAdmin ? getRegisteredBuyers() : []) : trackedWhatsAppStatus;
+                      const waStatus = getPoWhatsAppStatus(order, trk, retryingOrderWhatsApp === order.id);
                       const waError = order.whatsappError || trk?.whatsappError || '';
 
                       const activeEmailError = emailStatus === 'Failed' ? (emailError || 'PO email dispatch failed') : '';
@@ -3604,8 +3601,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                         return '';
                       })();
 
-                      const canRetryEmail = ['Queued', 'Failed', 'Not attempted', 'Simulated'].includes(emailStatus);
-                      const canRetryWhatsApp = ['Queued', 'Failed', 'Not attempted', 'Simulated'].includes(waStatus);
+                      const resendWhatsApp = waStatus === 'Accepted' || waStatus === 'Delivered';
 
                       return (
                         <div className="bg-surface-container-low/70 dark:bg-neutral-900/50 p-3.5 rounded-xl border border-outline-variant/30 space-y-2.5">
@@ -3648,7 +3644,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                   ? "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30"
                                   : "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30"
                               )}
-                              title={waStatus.includes('Web draft') ? 'Open a buyer draft below and review it before sending.' : waStatus === 'Simulated' ? 'Preview Dry-Run: Customer WhatsApp simulated (not actually sent)' : waError ? `Customer WhatsApp: ${waStatus} - ${waError}` : `Customer WhatsApp: ${waStatus}`}
+                              title={waStatus === 'Simulated' ? 'Preview Dry-Run: Customer WhatsApp simulated (not actually sent)' : waError ? `Customer WhatsApp: ${waStatus} - ${waError}` : `Customer WhatsApp: ${waStatus}`}
                               >
                                 <MessageSquare className="w-3 h-3" />
                                 <span>Customer WhatsApp: {waStatus}</span>
@@ -3658,48 +3654,37 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                               </span>
                             </div>
 
-                            {waStatus.includes('Web draft') && (
-                              <p className="text-xs text-secondary">Open WhatsApp Web on each buyer row to review and send manually.</p>
-                            )}
-                            {waStatus === 'Unavailable' && (
-                              <p className="text-xs text-secondary">{missingManualWhatsAppRecipient}</p>
-                            )}
+                            {/* Explicit channel actions stay available after delivery. */}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={!!retryingOrderEmail || emailStatus === 'Sending'}
+                                onClick={(e) => handleRetryEmail(order, e)}
+                                className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-500/10 hover:bg-blue-600 text-blue-700 dark:text-blue-300 hover:text-white text-[10px] font-black uppercase tracking-wider border border-blue-500/30 transition-all cursor-pointer shadow-2xs disabled:opacity-50"
+                                title="Resend PO email to supplier"
+                              >
+                                {retryingOrderEmail === order.id ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="w-3 h-3" />
+                                )}
+                                <span>Resend Email</span>
+                              </button>
 
-                            {/* Retry Buttons */}
-                            <div className="flex items-center gap-2">
-                              {canRetryEmail && (
-                                <button
-                                  type="button"
-                                  disabled={retryingOrderEmail === order.id}
-                                  onClick={(e) => handleRetryEmail(order, e)}
-                                  className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-500/10 hover:bg-blue-600 text-blue-700 dark:text-blue-300 hover:text-white text-[10px] font-black uppercase tracking-wider border border-blue-500/30 transition-all cursor-pointer shadow-2xs disabled:opacity-50"
-                                  title="Retry sending PO Email to supplier"
-                                >
-                                  {retryingOrderEmail === order.id ? (
-                                    <Loader2 className="w-3 h-3 animate-spin" />
-                                  ) : (
-                                    <RefreshCw className="w-3 h-3" />
-                                  )}
-                                  <span>Retry PO Email</span>
-                                </button>
-                              )}
-
-                              {canRetryWhatsApp && (
-                                <button
-                                  type="button"
-                                  disabled={retryingOrderWhatsApp === order.id}
-                                  onClick={(e) => handleRetryWhatsApp(order, e)}
-                                  className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-600 text-emerald-700 dark:text-emerald-300 hover:text-white text-[10px] font-black uppercase tracking-wider border border-emerald-500/30 transition-all cursor-pointer shadow-2xs disabled:opacity-50"
-                                  title="Retry sending WhatsApp notification to buyer(s)"
-                                >
-                                  {retryingOrderWhatsApp === order.id ? (
-                                    <Loader2 className="w-3 h-3 animate-spin" />
-                                  ) : (
-                                    <RefreshCw className="w-3 h-3" />
-                                  )}
-                                  <span>Retry WhatsApp</span>
-                                </button>
-                              )}
+                              <button
+                                type="button"
+                                disabled={!!retryingOrderWhatsApp || waStatus === 'Sending'}
+                                onClick={(e) => handleRetryWhatsApp(order, e, resendWhatsApp)}
+                                className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-600 text-emerald-700 dark:text-emerald-300 hover:text-white text-[10px] font-black uppercase tracking-wider border border-emerald-500/30 transition-all cursor-pointer shadow-2xs disabled:opacity-50"
+                                title="Resend WhatsApp notification to buyer(s)"
+                              >
+                                {retryingOrderWhatsApp === order.id ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="w-3 h-3" />
+                                )}
+                                <span>Resend WhatsApp</span>
+                              </button>
                             </div>
                           </div>
 
@@ -4163,6 +4148,13 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                        const prof = !isManualOrder(sub) && subBuyer ? resolveBuyerProfile(subBuyer) : null;
                                        const rawPhone = String(sub.phone || '').replace(/[^0-9]/g, '');
                                        const manual = isManualOrder(sub);
+                                       const rowStatus = getPoWhatsAppStatus(sub);
+                                       const displayStatus = rowStatus === 'Not attempted'
+                                         ? getPoWhatsAppStatus(order, trackingRecordMap[order.id]) : rowStatus;
+                                       if (manual && (retryingOrderWhatsApp === order.id ||
+                                         !['Failed', 'Not attempted'].includes(displayStatus))) {
+                                         return <span className="text-xs font-semibold">WhatsApp: {retryingOrderWhatsApp === order.id ? 'Sending' : displayStatus}</span>;
+                                       }
                                        const cleanPhone = manual ? manualWebRecipient(sub, isVerifiedAdmin ? getRegisteredBuyers() : []) : (rawPhone.length >= 10 && rawPhone !== '9845012345' && rawPhone !== '9845000000')
                                          ? (rawPhone.length === 10 ? `91${rawPhone}` : rawPhone)
                                          : (prof?.phone ? (prof.phone.length === 10 ? `91${prof.phone}` : prof.phone) : '');
@@ -4182,7 +4174,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
 
                                        return (
                                          <div className="flex flex-col items-end gap-1 shrink-0">
-                                           <p className="text-[8px] font-black text-secondary uppercase tracking-tighter mb-0.5">WhatsApp</p>
+                                           <p className="text-[8px] font-black text-secondary uppercase tracking-tighter mb-0.5">WhatsApp{manual ? `: ${displayStatus}` : ''}</p>
                                            <a
                                              href={manual ? `https://web.whatsapp.com/send?phone=${cleanPhone}&text=${waMsg}` : cleanPhone ? `https://wa.me/${cleanPhone}?text=${waMsg}` : '#'}
                                              target="_blank"
@@ -4199,7 +4191,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                              title={`Open order confirmation draft for ${subBuyer} for ${subItemBrand} (${subQty.toFixed(2)} QTL @ ₹${formatINR(subRate)})`}
                                            >
                                              <MessageSquare className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                                             <span>{manual ? 'WhatsApp Web' : 'WhatsApp'}</span>
+                                             <span>{manual ? 'Open Web draft' : 'WhatsApp'}</span>
                                            </a>
                                          </div>
                                        );
