@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Navigate, Outlet, useLocation } from 'react-router-dom';
+import { Navigate, Outlet, useLocation, useOutletContext } from 'react-router-dom';
 import { discardRejectedSession, verifyServerSession, getAuthToken, getValidAuthToken, getVerifiedUserRole, ENABLE_MILLER_PORTAL, clearAuthSession } from '../lib/auth';
 
 // Local storage is a routing hint only. Never mount privileged views on it alone.
@@ -42,16 +42,10 @@ export function VerifiedPortal({role, children}: {role:'admin'|'employee'; child
   return <>{children}</>;
 }
 
-/**
- * AdminRoute: Strictly guards routes meant exclusively for Administrator.
- * - If role === 'admin': grants access.
- * - If role === 'employee': redirects to /inventory (staff portal).
- * - If role === 'merchant': redirects to /store (merchant portal).
- * - If unauthenticated: redirects to /login?portal=admin.
- */
-export function AdminRoute() {
+// Keep one server verification mounted while moving between protected route groups.
+// Child routes receive a privileged role only after the server accepts it.
+export function WorkspaceRoute() {
   const [role, setRole] = useState<'admin' | 'employee' | 'merchant' | 'miller' | null>(() => getVerifiedUserRole());
-  const location = useLocation();
 
   useEffect(() => {
     const handleSync = () => setRole(getVerifiedUserRole());
@@ -63,8 +57,26 @@ export function AdminRoute() {
     };
   }, []);
 
+  const outlet = <Outlet context={role} />;
+  if (role === 'admin' || role === 'employee') {
+    return <VerifiedPortal key={role} role={role}>{outlet}</VerifiedPortal>;
+  }
+  return outlet;
+}
+
+/**
+ * AdminRoute: Strictly guards routes meant exclusively for Administrator.
+ * - If role === 'admin': grants access.
+ * - If role === 'employee': redirects to /inventory (staff portal).
+ * - If role === 'merchant': redirects to /store (merchant portal).
+ * - If unauthenticated: redirects to /login?portal=admin.
+ */
+export function AdminRoute() {
+  const role = useOutletContext<ReturnType<typeof getVerifiedUserRole>>();
+  const location = useLocation();
+
   if (role === 'admin') {
-    return <VerifiedPortal key={role} role={role}><Outlet /></VerifiedPortal>;
+    return <Outlet />;
   }
 
   if (role === 'employee') {
@@ -90,24 +102,14 @@ export function AdminRoute() {
  * - If unauthenticated: redirects to /login?portal=employee.
  */
 export function StaffRoute() {
-  const [role, setRole] = useState<'admin' | 'employee' | 'merchant' | 'miller' | null>(() => getVerifiedUserRole());
+  const role = useOutletContext<ReturnType<typeof getVerifiedUserRole>>();
   const location = useLocation();
-
-  useEffect(() => {
-    const handleSync = () => setRole(getVerifiedUserRole());
-    window.addEventListener('storage', handleSync);
-    window.addEventListener('role-changed', handleSync);
-    return () => {
-      window.removeEventListener('storage', handleSync);
-      window.removeEventListener('role-changed', handleSync);
-    };
-  }, []);
 
   if (role === 'employee' && !location.pathname.startsWith('/employee/')) {
     return <Navigate to={location.pathname === '/inventory' ? '/employee/rates' : '/employee/schedule'} replace />;
   }
   if (role === 'employee' || role === 'admin') {
-    return <VerifiedPortal key={role} role={role}><Outlet /></VerifiedPortal>;
+    return <Outlet />;
   }
 
   if (role === 'merchant') {
