@@ -12,7 +12,6 @@ import {
   UserPlus, 
   Lock 
 } from "lucide-react"
-import { onSmoothScroll } from "../lib/smooth"
 
 const navLinks = [
   { name: "STORY", href: "#top" },
@@ -46,10 +45,8 @@ export default function Nav() {
   useEffect(() => {
     const f = () => setSolid(window.scrollY > 40)
     f()
-    const unsub = onSmoothScroll((e) => setSolid(e.scroll > 40))
     window.addEventListener("scroll", f, { passive: true })
     return () => {
-      unsub()
       window.removeEventListener("scroll", f)
     }
   }, [])

@@ -8,9 +8,7 @@ import Trust from "./sections/Trust"
 import Network from "./sections/Network"
 import Faq from "./sections/Faq"
 import Nav from "./components/Nav"
-import Cursor from "./components/Cursor"
-import Intro from "./components/Intro"
-import { initSmooth, scrollToHash } from "./lib/smooth"
+import { scrollToHash } from "./lib/smooth"
 import "./index.css"
 
 export default function App() {
@@ -20,7 +18,6 @@ export default function App() {
     document.documentElement.classList.add("about-page-active", "about-active")
     document.body.classList.add("about-page-active", "about-active")
 
-    const stop = initSmooth()
     const click = (e: MouseEvent) => {
       const a = (e.target as HTMLElement).closest(
         'a[href^="#"]',
@@ -35,7 +32,6 @@ export default function App() {
     return () => {
       document.documentElement.classList.remove("about-page-active", "about-active")
       document.body.classList.remove("about-page-active", "about-active")
-      stop()
       document.removeEventListener("click", click)
     }
   }, [])
@@ -45,8 +41,6 @@ export default function App() {
       <a href="#main" className="skip">
         Skip to content
       </a>
-      <Intro />
-      <Cursor />
       <Nav />
       <main id="main" className="bg-ink">
         <Hero />

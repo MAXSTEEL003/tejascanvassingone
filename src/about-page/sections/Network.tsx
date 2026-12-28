@@ -4,12 +4,13 @@ import { SUPPLY_HUBS, NETWORK_STATS, StateHub } from "../data/networkData"
 import Button from "../components/Button"
 import SplitText from "../components/SplitText"
 import SectionLabel from "../components/SectionLabel"
-import Reveal from "../components/Reveal"
+import Reveal, { useInView } from "../components/Reveal"
 
 const REGIONS = ["All", "North", "West", "South", "East & Central"] as const
 type RegionFilter = typeof REGIONS[number]
 
 export default function Network() {
+  const [mapRef, showMap] = useInView<HTMLDivElement>(0)
   const [selectedRegion, setSelectedRegion] = useState<RegionFilter>("All")
   const [activeState, setActiveState] = useState<StateHub | null>(
     SUPPLY_HUBS[1],
@@ -189,12 +190,12 @@ export default function Network() {
         {/* Main Interactive Grid: Map Canvas + State Directory */}
         <div className="mt-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Left: Interactive 3D & Vector Map (7 cols) */}
-          <div className="lg:col-span-7">
-            <IndiaMapExperience
+          <div ref={mapRef} className="lg:col-span-7 min-h-96">
+            {showMap && <IndiaMapExperience
               activeStateId={activeState?.id || null}
               onSelectState={setActiveState}
               selectedRegion={selectedRegion}
-            />
+            />}
           </div>
 
           {/* Right: State Directory & Logistics Breakdown (Desktop only - hidden on mobile) */}

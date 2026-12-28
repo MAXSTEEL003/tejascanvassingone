@@ -7,7 +7,12 @@ export const isFinePointer = () =>
 export function hasWebGL() {
   try {
     const c = document.createElement("canvas")
-    return !!(c.getContext("webgl2") || c.getContext("webgl"))
+    const gl = c.getContext("webgl2", { failIfMajorPerformanceCaveat: true })
+    if (!gl) return false
+    const debug = gl.getExtension("WEBGL_debug_renderer_info")
+    const renderer = debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : ""
+    gl.getExtension("WEBGL_lose_context")?.loseContext()
+    return !/swiftshader|llvmpipe|software rasterizer/i.test(renderer)
   } catch {
     return false
   }
@@ -23,13 +28,12 @@ export function gpuTier(): Tier {
     deviceMemory?: number
     connection?: { saveData?: boolean }
   }
-  if (!hasWebGL()) return (cached = "none")
+  if (prefersReducedMotion() || nav.connection?.saveData || !hasWebGL()) return (cached = "none")
   const weak =
     innerWidth < 768 ||
     matchMedia("(pointer: coarse)").matches ||
     (nav.hardwareConcurrency ?? 8) <= 4 ||
-    (nav.deviceMemory ?? 8) <= 4 ||
-    !!nav.connection?.saveData
+    (nav.deviceMemory ?? 8) <= 4
   return (cached = weak ? "low" : "high")
 }
 
