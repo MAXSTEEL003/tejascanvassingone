@@ -2,6 +2,8 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "git": {
     "deploymentEnabled": {
+      "approved-development": false,
+      "development": false,
       "release/tejas-business-features": false,
       "release/tejas-production-readiness": false
     }
