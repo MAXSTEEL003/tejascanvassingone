@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buyerRecipientKey, getManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../src/utils/manualOrderWhatsApp';
+import { manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../src/utils/manualOrderWhatsApp';
 import { getPoEmailStatus } from '../src/utils/poNotificationStatus';
 import { NotificationReliabilityService, createInMemoryNotificationAdapter, createInMemoryNotificationState } from '../src/server/notificationReliabilityService';
 
@@ -46,4 +46,15 @@ test('draft-open evidence and queued snapshots do not override provider outcomes
   assert.equal(getPoEmailStatus({ poEmailStatus: 'Failed' }, { status: 'Queued' }), 'Failed');
   assert.equal(getPoEmailStatus({}, { status: 'Sent', timeline: [{ event: 'PO Email Sent via Direct Gmail Web' }] }), 'Not attempted');
   assert.equal(getPoEmailStatus({}, { status: 'Sent', gmailMessageId: 'synthetic-message' }), 'Sent');
+});
+
+test('only reviewed Web drafts use an exact buyer directory match', () => {
+  const line = { buyer: 'Demo Mill', phone: '9000000002', isManual: true };
+  const buyer = { id: 'A', name: 'Demo Mill', phone: '9000000001' };
+  assert.equal(manualWebRecipient(line, [buyer]), '919000000001');
+  assert.equal(getManualWhatsAppRecipient(line), '');
+  assert.equal(manualWebRecipient(line, [{ ...buyer, name: 'Demo Mill North' }]), '');
+  assert.equal(manualWebRecipient(line, [buyer, { ...buyer, id: 'B' }]), '');
+  assert.equal(manualWebRecipient({ ...line, buyerId: 'B' }, [buyer]), '');
+  assert.equal(manualWebRecipient({ ...line, whatsappRecipientBuyer: 'demo mill' }, [buyer]), '919000000002');
 });
