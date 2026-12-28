@@ -1,20 +1,28 @@
 import React, { useState, useEffect } from 'react';
 import { Navigate, Outlet, useLocation } from 'react-router-dom';
-import { getAuthToken, getValidAuthToken, getVerifiedUserRole, ENABLE_MILLER_PORTAL, clearAuthSession } from '../lib/auth';
+import { discardRejectedSession, verifyServerSession, getAuthToken, getValidAuthToken, getVerifiedUserRole, ENABLE_MILLER_PORTAL, clearAuthSession } from '../lib/auth';
 
 // Local storage is a routing hint only. Never mount privileged views on it alone.
 export function VerifiedPortal({role, children}: {role:'admin'|'employee'; children:React.ReactNode}) {
   const [state,setState] = useState<'checking'|'allowed'|'denied'>('checking');
   useEffect(() => {
     let active = true;
+    let generation = 0;
     const verify = async () => {
+      const attempt = ++generation;
+      const current = () => active && generation === attempt;
       try {
+        if (!getAuthToken() && !getVerifiedUserRole()) {
+          setState('denied');
+          return;
+        }
         const token = role === 'admin' ? await getValidAuthToken(false) : getAuthToken();
-        if (!token) throw new Error();
-        const response = await fetch('/api/auth/verify',{cache:'no-store',headers:{Authorization:'Bearer '+token}});
-        const result = response.ok && await response.json();
-        if (active) setState(result?.valid && result.user?.role === role ? 'allowed' : 'denied');
-      } catch { if (active) setState('denied'); }
+        if (!current()) return;
+        const user = await verifyServerSession(token, rejected => {
+          if (current()) discardRejectedSession(rejected);
+        });
+        if (current()) setState(user?.role === role ? 'allowed' : 'denied');
+      } catch { if (current()) setState('denied'); }
     };
     void verify();
     const timer = window.setInterval(verify, 60000);

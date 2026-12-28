@@ -109,7 +109,8 @@ const envCandidates = !isVercel && fs.existsSync(projectEnv) ? [projectEnv] : []
    ========================================================================== */
 // Secret key for cryptographic HMAC-SHA256 session signatures
 // Never accept a repository-wide signing key. Unconfigured local sessions expire on restart.
-const SERVER_AUTH_SECRET = process.env.AUTH_SECRET?.trim() || process.env.JWT_SECRET?.trim() || crypto.randomBytes(48).toString("hex");
+const configuredSigningSecret = process.env.AUTH_SECRET?.trim() || process.env.JWT_SECRET?.trim();
+const SERVER_AUTH_SECRET = configuredSigningSecret || crypto.randomBytes(48).toString("hex");
 
 // Default admin configuration (can be overridden via environment variables)
 const DEFAULT_ADMIN_USER = (process.env.ADMIN_USERNAME || "tejasadinarayan").toLowerCase();
@@ -348,6 +349,12 @@ authRouter.post("/login", async (req, res) => {
     // Check Admin Authentication
     if (roleHint === "admin" || isAdminUser) {
       if (isAdminPass && process.env.ADMIN_LOGIN_DISABLED !== "true") {
+        // A process-local key would invalidate the session on another serverless instance.
+        if (!configuredSigningSecret && (isVercel || process.env.NODE_ENV === "production")) {
+          console.error("Admin login requires a shared AUTH_SECRET or JWT_SECRET");
+          return res.status(503).json({success:false, code:"ADMIN_SESSION_UNAVAILABLE",
+            error:"Administrator session signing is unavailable. Contact the site administrator."});
+        }
         // A private record also lets operators suspend the account immediately.
         if (durableStaffEnabled()) {
           try {

@@ -99,7 +99,10 @@ async function check(browser, mobile, theme) {
     page.on('pageerror', err => errors.push(err.message));
     await page.clock.setFixedTime(new Date('2026-12-28T04:29:59Z'));
     await page.goto(origin + '/admin');
-    await page.getByText(/Access could not be verified/).waitFor();
+    await page.getByPlaceholder('Username', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => [localStorage, sessionStorage].every(storage =>
+      storage.getItem('tejas_auth_token_v1') === null && storage.getItem('tejas_auth_user_v1') === null
+    )), true, '401 must clear the rejected session before sign-in');
     assert.equal(await page.getByRole('link',{name:'Account settings'}).count(),0);
     verified = true;
     await page.reload();
