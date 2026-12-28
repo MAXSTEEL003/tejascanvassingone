@@ -166,6 +166,7 @@ export async function getValidAuthToken(forceRefresh = true): Promise<string | n
           try {
             const idToken = await auth.currentUser.getIdToken(forceRefresh);
             if (idToken) {
+              if (getAuthToken() !== storedToken) return getAuthToken();
               try {
                 sessionStorage.setItem(TOKEN_KEY, idToken);
                 localStorage.setItem(TOKEN_KEY, idToken);
@@ -182,8 +183,8 @@ export async function getValidAuthToken(forceRefresh = true): Promise<string | n
         }
       }
 
-      // If no currentUser and no stored token, wait for Firebase authStateReady (up to 1500ms)
-      if (!auth.currentUser && !storedToken && typeof auth.authStateReady === 'function') {
+      // If Firebase has not restored its user yet, wait for Firebase authStateReady (up to 1500ms)
+      if (!auth.currentUser && typeof auth.authStateReady === 'function') {
         try {
           await Promise.race([
             auth.authStateReady(),
@@ -202,6 +203,7 @@ export async function getValidAuthToken(forceRefresh = true): Promise<string | n
             if (isAllowedAfterReady) {
               const idToken = await auth.currentUser.getIdToken(forceRefresh);
               if (idToken) {
+                if (getAuthToken() !== storedToken) return getAuthToken();
                 try {
                   sessionStorage.setItem(TOKEN_KEY, idToken);
                   localStorage.setItem(TOKEN_KEY, idToken);
@@ -396,6 +398,19 @@ export function setAuthSession(token: string, user: AuthenticatedUser): void {
   }
 }
 
+// Ignore a late rejection if the tab has already signed in again.
+export function discardRejectedSession(rejected: string): void {
+  if (getAuthToken() !== rejected) return;
+  const shared = localStorage.getItem(TOKEN_KEY);
+  if (shared && shared !== rejected) {
+    sessionStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(SESSION_USER_KEY);
+    window.dispatchEvent(new Event('role-changed'));
+    return;
+  }
+  clearAuthSession();
+}
+
 // Clear session
 export function clearAuthSession(): void {
   try {
@@ -512,40 +527,23 @@ export async function performSecureLogout(): Promise<void> {
 }
 
 // Verify session with the server
-export async function verifyServerSession(): Promise<AuthenticatedUser | null> {
-  const token = getAuthToken();
+export async function verifyServerSession(
+  token = getAuthToken(),
+  onRejected?: (token: string) => void,
+): Promise<AuthenticatedUser | null> {
   if (!token) return null;
-
   try {
     const res = await fetch('/api/auth/verify', {
-      method: 'GET',
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
+      cache: 'no-store',
+      headers: { Authorization: 'Bearer ' + token },
     });
-
-    if (!res.ok) {
-      // Don't wipe session on temporary network or server hiccups if client token is valid
-      const localUser = parseTokenPayload(token);
-      return localUser;
-    }
-
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      const localUser = parseTokenPayload(token);
-      return localUser;
-    }
-
+    if (res.status === 401) onRejected?.(token);
+    if (!res.ok) return null;
     const data = await res.json();
-    if (data.valid && data.user) {
-      return data.user as AuthenticatedUser;
-    }
-    return parseTokenPayload(token);
-  } catch (err) {
-    // If offline or network error, fallback to token expiration check
-    const localUser = parseTokenPayload(token);
-    return localUser;
+    return data?.valid === true && data.user ? data.user : null;
+  } catch {
+    // A network failure neither authenticates the user nor destroys the session.
+    return null;
   }
 }
 

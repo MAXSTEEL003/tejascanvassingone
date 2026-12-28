@@ -57,7 +57,7 @@ async function run() {
     getVerifiedUserRole,
     setAuthSession,
     clearAuthSession,
-    loginWithServer,
+    loginWithServer, verifyServerSession, discardRejectedSession, getAuthToken,
   } = await import("../src/lib/auth.js");
 
   const apiMod = await import("../api/index.js");
@@ -132,6 +132,32 @@ async function run() {
       assert.strictEqual(adminJson.user.sub, "admin-tejas-01");
       assert.strictEqual(typeof adminJson.token, "string");
       assert.strictEqual(typeof adminJson.firebaseAuthAvailable, "boolean");
+
+      // Use the live test server for both the initial guard and a dashboard reload.
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = (url, init) => originalFetch(new URL(String(url), baseUrl), init);
+      const previousEpoch = process.env.ADMIN_SESSION_EPOCH;
+      try {
+        setAuthSession(adminJson.token, adminJson.user);
+        assert.equal((await verifyServerSession())?.role, 'admin');
+        memSession.clear();
+        assert.equal((await verifyServerSession())?.role, 'admin');
+        process.env.ADMIN_SESSION_EPOCH = crypto.randomUUID();
+        assert.equal(await verifyServerSession(getAuthToken(), discardRejectedSession), null);
+        assert.equal(getVerifiedUserRole(), null);
+        assert.equal(getAuthToken(), null);
+        memSession.set('tejas_auth_token_v1', adminJson.token);
+        memLocal.set('tejas_auth_token_v1', 'newer-session');
+        discardRejectedSession(adminJson.token);
+        assert.equal(getAuthToken(), 'newer-session');
+        discardRejectedSession(adminJson.token);
+        assert.equal(getAuthToken(), 'newer-session');
+      } finally {
+        if (previousEpoch === undefined) delete process.env.ADMIN_SESSION_EPOCH;
+        else process.env.ADMIN_SESSION_EPOCH = previousEpoch;
+        globalThis.fetch = originalFetch;
+        clearAuthSession();
+      }
 
       const empRes = await fetch(`${baseUrl}/api/auth/login`, {
         method: "POST",
