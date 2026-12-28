@@ -87,7 +87,8 @@ async function check(browser, mobile, theme) {
         { id: 'test-buyer-beta', name: 'Synthetic Beta' },
       ] }));
       localStorage.setItem('placed_orders', JSON.stringify([{
-        id: 'TC-SYNTH001', whatsappStatus: 'Delivered', supplier: 'Synthetic Mill', buyer: 'Synthetic Beta',
+        id: 'TC-SYNTH001', isManual: true, phone: '7000000002', whatsappRecipientBuyer: 'synthetic beta',
+        whatsappStatus: 'Delivered', supplier: 'Synthetic Mill', buyer: 'Synthetic Beta',
         product: 'Synthetic rice', status: 'Approved', qty: 25, rate: 4100,
         sellerEmail: 'mill@example.invalid', poEmailStatus: 'Failed', poEmailError: 'Simulated provider error',
         placedAt: '2026-12-20T04:00:00Z',
@@ -262,6 +263,15 @@ async function check(browser, mobile, theme) {
     await offlineDialog.getByRole('button', { name: 'Sub-order 2' }).waitFor();
     await place.click();
     await offlineDialog.getByText('Enter a supplier.', { exact: true }).waitFor();
+    await page.goto(origin + '/placed-orders');
+    const dialogs = [];
+    page.on('dialog', async dialog => { dialogs.push(dialog.type()); await dialog.dismiss(); });
+    const retry = page.waitForRequest(req => req.url().endsWith('/notifications/retry'), { timeout: 10000 });
+    await page.getByRole('button', { name: 'Resend WhatsApp', exact: true }).first().click();
+    const payload = (await retry).postDataJSON();
+    assert.deepEqual(dialogs, []);
+    assert.equal(payload.channel, 'whatsapp');
+    assert.deepEqual(payload.whatsappRequests.map(item => item.to), ['917000000002']);
     assert.deepEqual(errors, []);
     console.log(`PASS ${mobile ? 'mobile' : 'desktop'} ${theme}`);
   } finally {

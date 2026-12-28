@@ -1132,16 +1132,10 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         const registry = [...cloud, ...merchantsDirectory.filter(b => !ids.has(String(b.id).replace(/^#/, '')))];
         const deleted = JSON.parse(localStorage.getItem('deleted_stakeholder_ids') || '[]');
         subs = original.map((line: any) => resolveRetryBuyer(line, registry, deleted));
-        for (const [index, line] of subs.entries()) {
-          if (!isManualOrder(line) || getManualWhatsAppRecipient(line)) continue;
-          const entered = window.prompt(`No unique registered number found. Enter the WhatsApp number for ${line.buyer}.`);
-          if (entered === null) return;
-          const phone = normalizeManualWhatsAppPhone(entered);
-          if (!phone || !buyerRecipientKey(line.buyer)) {
-            setToastMessage(missingManualWhatsAppRecipient);
-            return;
-          }
-          subs[index] = { ...line, phone: phone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(line.buyer) };
+        const missing = subs.find((line: any) => isManualOrder(line) && !getManualWhatsAppRecipient(line));
+        if (missing) {
+          setToastMessage(`No verified WhatsApp number for ${missing.buyer}. Check the buyer contact before resending.`);
+          return;
         }
       }
 
@@ -1178,10 +1172,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         return;
       }
 
-      const selectedManual = subs.filter(isManualOrder);
-      if ((resend || selectedManual.length) && !window.confirm(
-        `Send WhatsApp to these recipients?\n\n${whatsappRetryPayloads.map((recipient: { buyerName: string; to: string }) => `${recipient.buyerName} · +${recipient.to}`).join('\n')}`
-      )) return;
       if (needsContact) {
         const saved = await runPlacedOrderTransaction(order.id, current => {
           const fields = retryContactFields(current, original, subs, getSubOrderStableKey);
@@ -1317,7 +1307,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         if (friendlyMsg.toLowerCase().includes('unauthorized') || friendlyMsg.toLowerCase().includes('admin privileges')) {
           friendlyMsg = 'Admin authentication required. Please sign in with an authorized Admin account to dispatch customer WhatsApp notifications.';
         }
-        alert(`Customer WhatsApp Retry issue: ${friendlyMsg}`);
+        setToastMessage(`Customer WhatsApp Retry issue: ${friendlyMsg}`);
       }
     } catch (err: any) {
       if (!dispatchStarted) {
@@ -1335,7 +1325,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         return applyWhatsAppFailureGuard(currentDoc, errorMsg);
       }).catch(() => null);
 
-      alert(`Customer WhatsApp Retry Failed: ${errorMsg}`);
+      setToastMessage(`Customer WhatsApp Retry Failed: ${errorMsg}`);
     } finally {
       setRetryingOrderWhatsApp(null);
     }
