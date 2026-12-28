@@ -528,7 +528,6 @@ export function computeDashboardOrderMetrics(
       parseCalendarOnlyDayKey(firstRow?.createdAt);
 
     totalApprovedQtls += vol;
-    totalApprovedCount += 1;
     orphanLedgerPoCount += 1;
     if (!dKey) ambiguousPlacedCount += 1;
 

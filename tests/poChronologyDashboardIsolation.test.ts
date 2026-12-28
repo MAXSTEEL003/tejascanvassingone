@@ -552,6 +552,7 @@ async function runTests() {
     assert.strictEqual(metrics.lastMonthOrderedQtl, 210, 'Nov 2026 PO stays in Nov despite Dec 18 retry and Dec 18 Ledger update');
     assert.strictEqual(metrics.missingLedgerPoCount, 1);
     assert.strictEqual(metrics.orphanLedgerPoCount, 1);
+    assert.strictEqual(metrics.totalApprovedCount, 4, "Only saved POs count toward placed orders");
 
     const unspecifiedGroup = metrics.dailyPlacedHistory.find((g) => g.dateKey === 'UNSPECIFIED');
     assert.ok(unspecifiedGroup, 'Orphan Ledger PO without date belongs in UNSPECIFIED bucket');

@@ -910,6 +910,7 @@ export default function OrdersDashboard() {
   const {
     totalApprovedQtls,
     totalApprovedCount,
+    orphanLedgerPoCount,
     todayApprovedOrders,
     todayPlacedOrders,
     todayApprovedQtls,
@@ -945,11 +946,15 @@ export default function OrdersDashboard() {
     [placedOrdersList],
   );
 
+  const placementSummary = orphanLedgerPoCount
+    ? `${totalApprovedCount} placed orders · ${orphanLedgerPoCount} ledger-only (included in QTLS)`
+    : `${totalApprovedCount} placed orders till date`;
+
   const stats = useMemo(() => [
     {
       label: 'Total Approved Orders',
       value: `${totalApprovedQtls.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} QTLS`,
-      sub: `${totalApprovedCount} placed orders till date`,
+      sub: placementSummary,
       icon: CheckCircle2,
       color: 'text-primary'
     },
@@ -974,7 +979,7 @@ export default function OrdersDashboard() {
       icon: CreditCard,
       color: 'text-blue-500'
     },
-  ], [totalApprovedQtls, totalApprovedCount, approvalPendingCount, todayPlacedQtls, todayPlacedOrders.length, pendingApprovalValue]);
+  ], [totalApprovedQtls, placementSummary, approvalPendingCount, todayPlacedQtls, todayPlacedOrders.length, pendingApprovalValue]);
 
   // Helper to extract all constituent placed order IDs from placed_orders docs
   const extractPlacedOrderIds = (placedList: any[]): Set<string> => {
@@ -4667,7 +4672,7 @@ export default function OrdersDashboard() {
                   <div className="p-3.5 rounded-2xl bg-primary/5 border border-primary/15 space-y-1">
                     <span className="text-[9px] font-black uppercase tracking-widest text-primary">Total Placed Volume</span>
                     <p className="text-xl font-black font-mono text-on-surface">{totalApprovedQtls.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} QTLS</p>
-                    <p className="text-[10px] text-secondary font-medium">{totalApprovedCount} placed orders till date</p>
+                    <p className="text-[10px] text-secondary font-medium">{placementSummary}</p>
                   </div>
 
                   <div className="p-3.5 rounded-2xl bg-emerald-500/5 border border-emerald-500/15 space-y-1">
