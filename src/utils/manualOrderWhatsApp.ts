@@ -34,3 +34,21 @@ export function getManualWhatsAppRecipient(order: OrderRecipient): string {
 }
 
 export const missingManualWhatsAppRecipient = 'WhatsApp unavailable · add or confirm the buyer number.';
+
+// For a user-reviewed Web draft only. Automatic dispatch still requires a bound number.
+export function manualWebRecipient(
+  line: OrderRecipient & { buyerId?: string },
+  buyers: readonly { id?: string; name?: string; phone?: string | number }[],
+): string {
+  const saved = getManualWhatsAppRecipient(line);
+  if (saved) return saved;
+  const name = buyerRecipientKey(line.buyer);
+  if (!name) return '';
+  const id = String(line.buyerId ?? '').trim().replace(/^#/, '');
+  const matches = buyers.filter(b => id
+    ? String(b.id ?? '').trim().replace(/^#/, '') === id
+    : buyerRecipientKey(b.name) === name);
+  if (matches.length !== 1 || buyerRecipientKey(matches[0].name) !== name) return '';
+  const phone = normalizeManualWhatsAppPhone(matches[0].phone);
+  return ['919845012345', '919845000000'].includes(phone) ? '' : phone;
+}

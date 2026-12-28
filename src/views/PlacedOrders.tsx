@@ -10,7 +10,7 @@ import {
 export { isOrderArrived, isOrderDelivered, isOrderDispatched, isOrderConfirmed } from '../utils/buyerOrderFilters';
 import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
 import { getPoEmailStatus, getPoWhatsAppStatus, recordPoDraftOpened } from '../utils/poNotificationStatus';
-import { buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
+import { manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
 import React, { useState, useEffect, useMemo, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
@@ -62,7 +62,7 @@ import {
   History,
   ArrowUpDown
 } from 'lucide-react';
-import { cn, formatINR, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds, addDeletedPlacedOrderIds, removeDeletedPlacedOrderId, addDeletedProcurementIds, resolveBuyerProfile as resolveActiveBuyerProfile } from '../lib/utils';
+import { cn, formatINR, getRegisteredBuyers, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds, addDeletedPlacedOrderIds, removeDeletedPlacedOrderId, addDeletedProcurementIds, resolveBuyerProfile as resolveActiveBuyerProfile } from '../lib/utils';
 import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, invalidateCollectionCache, db, runPlacedOrderTransaction, seedCollectionCache, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard, applyWhatsAppFailureGuard } from '../utils/orderNotificationMerge';
@@ -4328,10 +4328,10 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                      {/* Sub-order WhatsApp Action */}
                                      {(() => {
                                        const subBuyer = (sub.buyer || order.buyer || '').trim();
-                                       const prof = subBuyer ? resolveBuyerProfile(subBuyer) : null;
-                                       const rawPhone = (sub.phone || '').replace(/[^0-9]/g, '');
+                                       const prof = !isManualOrder(sub) && subBuyer ? resolveBuyerProfile(subBuyer) : null;
+                                       const rawPhone = String(sub.phone || '').replace(/[^0-9]/g, '');
                                        const manual = isManualOrder(sub);
-                                       const cleanPhone = manual ? getManualWhatsAppRecipient(sub) : (rawPhone.length >= 10 && rawPhone !== '9845012345' && rawPhone !== '9845000000')
+                                       const cleanPhone = manual ? manualWebRecipient(sub, isVerifiedAdmin ? getRegisteredBuyers() : []) : (rawPhone.length >= 10 && rawPhone !== '9845012345' && rawPhone !== '9845000000')
                                          ? (rawPhone.length === 10 ? `91${rawPhone}` : rawPhone)
                                          : (prof?.phone ? (prof.phone.length === 10 ? `91${prof.phone}` : prof.phone) : '');
                                        const subItemBrand = (subBrand || 'Rice').replace(/\(\d+.*$/, '').trim();
@@ -4352,22 +4352,22 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                          <div className="flex flex-col items-end gap-1 shrink-0">
                                            <p className="text-[8px] font-black text-secondary uppercase tracking-tighter mb-0.5">WhatsApp</p>
                                            <a
-                                             href={cleanPhone ? `https://wa.me/${cleanPhone}?text=${waMsg}` : '#'}
+                                             href={manual ? `https://web.whatsapp.com/send?phone=${cleanPhone}&text=${waMsg}` : cleanPhone ? `https://wa.me/${cleanPhone}?text=${waMsg}` : '#'}
                                              target="_blank"
                                              rel="noopener noreferrer"
                                              onClick={(e) => {
                                                e.stopPropagation();
-                                               if (manual && cleanPhone && !window.confirm(`Open WhatsApp for ${subBuyer} at +${cleanPhone}?`)) e.preventDefault();
+                                               if (manual && cleanPhone && !window.confirm(`Open WhatsApp Web draft for ${subBuyer} at +${cleanPhone}?`)) e.preventDefault();
                                                if (!cleanPhone) {
                                                  e.preventDefault();
                                                  alert(`No valid phone number found for buyer "${subBuyer || 'Buyer'}".`);
                                                }
                                              }}
                                              className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 rounded-lg text-[10px] font-black uppercase tracking-wider transition-all border border-emerald-500/30 cursor-pointer shadow-2xs no-underline"
-                                             title={`Send WhatsApp confirmation to ${subBuyer} for ${subItemBrand} (${subQty.toFixed(2)} QTL @ ₹${formatINR(subRate)})`}
+                                             title={`Open order confirmation draft for ${subBuyer} for ${subItemBrand} (${subQty.toFixed(2)} QTL @ ₹${formatINR(subRate)})`}
                                            >
                                              <MessageSquare className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                                             <span>WhatsApp</span>
+                                             <span>{manual ? 'WhatsApp Web' : 'WhatsApp'}</span>
                                            </a>
                                          </div>
                                        );
