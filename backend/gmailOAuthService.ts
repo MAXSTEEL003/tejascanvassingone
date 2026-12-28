@@ -247,7 +247,7 @@ export function getAuthorizationUrl(redirectUri?: string, state?: string): strin
     throw new Error("GMAIL_CLIENT_ID is not configured. Please supply your Google OAuth Client ID.");
   }
 
-  const effectiveRedirectUri = redirectUri || creds.redirectUri || "https://app.tejasc.in/api/auth/gmail/callback";
+  const effectiveRedirectUri = redirectUri || creds.redirectUri || "https://tejascanvassing.com/api/auth/gmail/callback";
   const scopes = [
     "https://www.googleapis.com/auth/gmail.send",
     "https://www.googleapis.com/auth/gmail.readonly",
@@ -281,7 +281,7 @@ export async function exchangeCodeForTokens(code: string, redirectUri?: string):
     throw new Error("Google OAuth Client ID or Client Secret is missing.");
   }
 
-  const effectiveRedirectUri = redirectUri || creds.redirectUri || "https://app.tejasc.in/api/auth/gmail/callback";
+  const effectiveRedirectUri = redirectUri || creds.redirectUri || "https://tejascanvassing.com/api/auth/gmail/callback";
 
   const response = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",

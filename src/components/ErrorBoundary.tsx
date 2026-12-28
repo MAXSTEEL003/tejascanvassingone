@@ -25,10 +25,6 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   private handleReset = () => {
-    try {
-      sessionStorage.clear();
-    } catch (e) {}
-    this.setState({ hasError: false, error: null });
     window.location.reload();
   };
 
@@ -56,6 +52,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public override render() {
     if (this.state.hasError) {
+      const moduleFailed = /dynamically imported module|importing a module script failed|loading chunk .* failed/i.test(this.state.error?.message || '');
       const isRateLimit = this.state.error?.message?.toLowerCase().includes('quota') || 
                           this.state.error?.message?.toLowerCase().includes('resource') ||
                           this.state.error?.message?.toLowerCase().includes('rate');
@@ -69,10 +66,10 @@ export class ErrorBoundary extends Component<Props, State> {
 
             <div>
               <h2 className="text-xl font-black text-slate-900 dark:text-neutral-100 tracking-tight">
-                {isRateLimit ? 'Database Limit Exceeded' : 'Application Recovered'}
+                {moduleFailed ? 'Page could not load' : isRateLimit ? 'Database Limit Exceeded' : 'Application Recovered'}
               </h2>
               <p className="text-xs text-slate-500 dark:text-neutral-400 mt-2 leading-relaxed">
-                {isRateLimit 
+                {moduleFailed ? 'Check your connection and reload to get the latest version. Your browser storage will be preserved.' : isRateLimit
                   ? 'Firestore requests hit temporary rate limits. The app is falling back to local cached data automatically.' 
                   : (this.state.error?.message || 'A temporary display issue occurred while rendering this page.')}
               </p>
@@ -87,13 +84,13 @@ export class ErrorBoundary extends Component<Props, State> {
                 Reload Application
               </button>
 
-              <button
+              {!moduleFailed && <button
                 onClick={this.handleClearAllAndReload}
                 className="w-full min-h-[44px] flex items-center justify-center gap-2 px-4 py-3 bg-slate-100 hover:bg-slate-200 dark:bg-neutral-800 dark:hover:bg-neutral-700 active:scale-[0.98] text-slate-700 dark:text-neutral-300 font-bold rounded-xl text-xs transition-all border border-slate-200 dark:border-neutral-700 cursor-pointer"
               >
                 <Trash2 className="w-4 h-4 text-slate-500 dark:text-neutral-400" />
                 Clear Local Cache & Reset
-              </button>
+              </button>}
             </div>
           </div>
         </div>
