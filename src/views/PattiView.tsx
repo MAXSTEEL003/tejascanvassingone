@@ -31,7 +31,8 @@ interface PattiFormData {
   rateQty: string;
   rateRate: string;
   rateAmount: string; // E5
-  lorrySmall: string; // B6
+  lorrySmall: string; // Manual amount on legacy and flat-rate receipts
+  lhRate?: string;
   discountPct: string; // Selected %
   discountAmount: string; // B7
   sellerCom: string; // B8
@@ -76,6 +77,7 @@ const InputCell: React.FC<{
   borderClass?: string,
   activeTextClass?: string,
   readOnlyBgClass?: string,
+  label?: string;
   placeholder?: string
 }> = ({ 
   value, 
@@ -85,6 +87,7 @@ const InputCell: React.FC<{
   borderClass = "border-neutral-300 dark:border-neutral-800",
   activeTextClass = "text-neutral-900 dark:text-neutral-100",
   readOnlyBgClass = "bg-neutral-50/50 dark:bg-neutral-900/50 text-primary",
+  label,
   placeholder
 }) => (
   <div className={cn("border-r border-b h-10 flex items-center justify-center", borderClass, className)}>
@@ -93,6 +96,7 @@ const InputCell: React.FC<{
       value={value}
       onChange={(e) => !readOnly && onChange(e.target.value)}
       readOnly={readOnly}
+      aria-label={label}
       placeholder={placeholder}
       className={cn(
         "w-full h-full bg-transparent px-1.5 text-xs font-mono font-black tabular-nums outline-none text-center placeholder:text-neutral-400 tracking-tight leading-normal",
@@ -178,6 +182,7 @@ export default function PattiView() {
           rateQty: String(prefill.rateQty || '0'),
           rateRate: String(prefill.rateRate || '0'),
           rateAmount: String(prefill.rateAmount || '0'),
+          lhRate: '',
           lorrySmall: String(prefill.lorrySmall || '0'),
           discountPct: String(prefill.discountPct || '0'),
           discountAmount: String(prefill.discountAmount || '0'),
@@ -252,6 +257,13 @@ export default function PattiView() {
     }
   }[printColorMode];
 
+  const lhRate = formData.lhRate || '';
+  const useRate = !!lhRate && lhRate !== '.';
+  const hire = (parseFloat(formData.rateQty) || 0) * Number(lhRate);
+  const hireAmount = useRate
+    ? (Math.round((hire + Number.EPSILON * hire) * 100) / 100).toFixed(2)
+    : formData.lorrySmall;
+
   useEffect(() => {
     // 1. Calculate Amount (E5)
     const qty = parseFloat(formData.rateQty) || 0;
@@ -278,7 +290,7 @@ export default function PattiView() {
     const discountAmount = Math.round((amount * currentPct) * 100) / 100;
 
     // 3. Calculate Expenses Sum
-    const l = parseFloat(formData.lorrySmall) || 0;
+    const l = parseFloat(hireAmount) || 0;
     const s = parseFloat(formData.sellerCom) || 0;
     const ms = parseFloat(formData.manualShortage) || 0;
     const q = parseFloat(formData.qDiff) || 0;
@@ -312,7 +324,7 @@ export default function PattiView() {
         shortageDelta: delta.toFixed(2)
       };
     });
-  }, [formData.rateQty, formData.rateRate, formData.arrivalDt, formData.chqDt, formData.lorrySmall, formData.sellerCom, formData.manualShortage, formData.qDiff, formData.chqAm, formData.discountPct, isManualDiscount]);
+  }, [formData.rateQty, formData.rateRate, formData.arrivalDt, formData.chqDt, hireAmount, formData.sellerCom, formData.manualShortage, formData.qDiff, formData.chqAm, formData.discountPct, isManualDiscount]);
 
   const updateField = (field: string, value: string) => {
     setFormData(prev => ({ ...prev, [field]: value }));
@@ -353,7 +365,7 @@ Gross Amt  : ₹${parseFloat(formData.rateAmount).toLocaleString('en-IN', { mini
 -------------------------------------------
 DEDUCTIONS & EXPENSES
 -------------------------------------------
-Lorry Small: ₹${parseFloat(formData.lorrySmall).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+Lorry Hire: ${useRate ? (formData.rateQty || '0') + ' × ₹' + lhRate + ' = ' : ''}₹${(parseFloat(hireAmount) || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
 Discount   : ₹${parseFloat(formData.discountAmount).toLocaleString('en-IN', { minimumFractionDigits: 2 })} (${(parseFloat(formData.discountPct) * 100).toFixed(0)}%)
 Seller Com : ${parseFloat(formData.sellerCom) > 0 ? `₹${parseFloat(formData.sellerCom).toLocaleString('en-IN', { minimumFractionDigits: 2 })}` : '-'}
 Shortage   : ₹${parseFloat(formData.manualShortage).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
@@ -1302,7 +1314,7 @@ Generated via TEJAS CANVASSING Terminal.`;
 
           {/* Row 5: RATE (Qty, Rate, Amount) */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">RATE / QTY</LabelCell>
-          <InputCell value={formData.rateQty} onChange={(v) => updateField('rateQty', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
+          <InputCell label="Patti quantity" value={formData.rateQty} onChange={(v) => updateField('rateQty', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-xs font-bold">X</LabelCell>
           <InputCell value={formData.rateRate} onChange={(v) => updateField('rateRate', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <div className={cn("col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-black tabular-nums tracking-tight", colors.border, colors.accentBg)}>
@@ -1314,9 +1326,21 @@ Generated via TEJAS CANVASSING Terminal.`;
 
           {/* Row 6: LORRYHIRE / DEDUCT SUM / CHQ AM */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10 underline font-medium">LORRYHIRE</LabelCell>
-          <InputCell value={formData.lorrySmall} onChange={(v) => updateField('lorrySmall', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
-          <div className={cn("col-span-1 border-r border-b h-10", colors.border)} />
-          <div className={cn("col-span-1 border-r border-b h-10", colors.border)} />
+          <div className={cn("col-span-3 grid grid-cols-[1fr_auto_1fr_auto_1.2fr] items-center h-10 border-r border-b text-xs font-mono font-bold", colors.border, colors.textMain)}>
+            <span className="text-center" title="Quantity from RATE / QTY">{formData.rateQty || '0'}</span>
+            <span>×</span>
+            <input aria-label="LH rate" inputMode="decimal" placeholder="LH rate" value={lhRate}
+              className="min-w-0 w-full h-full text-center bg-transparent focus:bg-blue-500/10"
+              onChange={e => {
+                const value = e.target.value;
+                if (/^\d*\.?\d*$/.test(value)) updateField('lhRate', value);
+              }} />
+            <span>=</span>
+            <input aria-label="Lorry hire amount" inputMode="decimal" value={hireAmount} readOnly={useRate}
+              title={useRate ? 'Clear LH rate to enter a flat amount' : 'Enter a flat amount or fill LH rate'}
+              className={cn("min-w-0 w-full h-full text-center", useRate ? colors.accentBg : "bg-transparent")}
+              onChange={e => updateField('lorrySmall', e.target.value)} />
+          </div>
           <div className={cn("col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-black tabular-nums tracking-tight", colors.border, colors.dedBg)}>
             <span className="font-extrabold">{formatINR(formData.expensesSum)}</span>
           </div>
