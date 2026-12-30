@@ -70,6 +70,25 @@ const LabelCell = ({
   </div>
 );
 
+// Hide a starting zero only while editing. Focusing must not change calculations.
+function PattiInput({ value, onChange, ...props }: React.ComponentProps<'input'>) {
+  const [fresh, setFresh] = useState(false);
+  const hideZero = fresh && /^0+(\.0+)?$/.test(String(value));
+  return (
+    <input
+      {...props}
+      value={hideZero ? '' : value}
+      placeholder={hideZero ? '' : props.placeholder}
+      onFocus={() => setFresh(props.inputMode === 'decimal' && !props.readOnly)}
+      onBlur={() => setFresh(false)}
+      onChange={event => {
+        setFresh(false);
+        onChange?.(event);
+      }}
+    />
+  );
+}
+
 const InputCell: React.FC<{ 
   value: string, 
   onChange: (v: string) => void, 
@@ -80,6 +99,7 @@ const InputCell: React.FC<{
   readOnlyBgClass?: string,
   label?: string;
   placeholder?: string
+  numeric?: boolean
 }> = ({ 
   value, 
   onChange, 
@@ -89,10 +109,12 @@ const InputCell: React.FC<{
   activeTextClass = "text-neutral-900 dark:text-neutral-100",
   readOnlyBgClass = "bg-neutral-50/50 dark:bg-neutral-900/50 text-primary",
   label,
-  placeholder
+  placeholder,
+  numeric
 }) => (
   <div className={cn("border-r border-b h-10 flex items-center justify-center", borderClass, className)}>
-    <input 
+    <PattiInput
+      inputMode={numeric ? "decimal" : undefined}
       type="text" 
       value={value}
       onChange={(e) => !readOnly && onChange(e.target.value)}
@@ -668,6 +690,9 @@ Generated via TEJAS CANVASSING Terminal.`;
             clonedEl.style.backgroundColor = '#ffffff';
             clonedEl.style.color = '#000000';
             clonedEl.style.fontFamily = '"Geist", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+            // html2canvas draws the heading baseline lower than the adjacent logo.
+            const heading = clonedEl.querySelector<HTMLElement>("h2 > span");
+            if (heading) heading.style.transform = "translateY(-0.42em)";
 
             // Ensure inner grid is completely expanded without horizontal scrolling
             const scrollContainer = clonedEl.querySelector('.overflow-x-auto');
@@ -724,15 +749,7 @@ Generated via TEJAS CANVASSING Terminal.`;
                 ? '"Consolas", "Courier New", monospace' 
                 : '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif';
 
-              if (displayText.length > 25) {
-                textDiv.style.fontSize = '9.5px';
-              } else if (displayText.length > 18) {
-                textDiv.style.fontSize = '11px';
-              } else if (displayText.length > 13) {
-                textDiv.style.fontSize = '12px';
-              } else {
-                textDiv.style.fontSize = '13px';
-              }
+              textDiv.style.overflowWrap = 'anywhere';
 
               if (!displayText) {
                 if (orig.placeholder && (orig.placeholder.includes('MILLER') || orig.placeholder.includes('PARTY'))) {
@@ -770,7 +787,6 @@ Generated via TEJAS CANVASSING Terminal.`;
               textDiv.style.color = '#000000';
               textDiv.style.fontFamily = '"Geist Mono", monospace';
               textDiv.style.fontVariantNumeric = 'tabular-nums';
-              textDiv.style.fontSize = '11px';
               textDiv.style.fontWeight = '900';
               textDiv.style.boxSizing = 'border-box';
 
@@ -1068,6 +1084,12 @@ Generated via TEJAS CANVASSING Terminal.`;
     <div className="p-4 sm:p-8 space-y-8 max-w-6xl mx-auto relative">
       {/* Dynamic print-media style override */}
       <style>{`
+        #patti-ledger-form .grid-cols-10,
+        #patti-ledger-form .grid-cols-10 * {
+          font-size: 13px !important;
+          font-family: Arial, sans-serif !important;
+          font-variant-numeric: tabular-nums;
+        }
         @media print {
           /* Auto hide sidebar, navigation header, control panel and history during paper printing */
           header, 
@@ -1312,9 +1334,9 @@ Generated via TEJAS CANVASSING Terminal.`;
       >
         {/* Print Layout Header */}
         {showLetterhead && (
-          <h2 className={cn("flex items-center justify-center gap-3 mb-5 pb-4 border-b border-dashed border-neutral-300 dark:border-neutral-800 text-center text-xl font-bold tracking-tight", colors.primaryText)}>
+          <h2 className={cn("flex items-center justify-center gap-3 mb-5 pb-4 border-b border-dashed border-neutral-300 dark:border-neutral-800 text-center text-lg sm:text-2xl font-black leading-none tracking-wide", colors.primaryText)}>
             <img src={TC_COMPANY_LOGO_BASE64} alt="" className="w-12 h-12 object-contain rounded-xl bg-white p-1" />
-            TEJAS CANVASSING
+            <span>TEJAS <span className="text-neutral-800 dark:text-neutral-100">CANVASSING</span></span>
           </h2>
         )}
 
@@ -1395,9 +1417,9 @@ Generated via TEJAS CANVASSING Terminal.`;
 
           {/* Row 5: RATE (Qty, Rate, Amount) */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">RATE / QTY</LabelCell>
-          <InputCell label="Patti quantity" value={formData.rateQty} onChange={(v) => updateField('rateQty', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
+          <InputCell numeric label="Patti quantity" value={formData.rateQty} onChange={(v) => updateField('rateQty', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-xs font-bold">X</LabelCell>
-          <InputCell label="Patti rate" value={formData.rateRate} onChange={(v) => updateField('rateRate', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
+          <InputCell numeric label="Patti rate" value={formData.rateRate} onChange={(v) => updateField('rateRate', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <div className={cn("col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-black tabular-nums tracking-tight", colors.border, colors.accentBg)}>
             <span className="text-blue-700 dark:text-blue-300 font-extrabold">{formatINR(formData.rateAmount)}</span>
           </div>
@@ -1410,14 +1432,14 @@ Generated via TEJAS CANVASSING Terminal.`;
           <div data-flat-hire={useRate ? undefined : ""} className={cn("col-span-3 grid grid-cols-[1fr_auto_1fr_auto_1.2fr] items-center h-10 border-r border-b text-xs font-mono font-bold", colors.border, colors.textMain)}>
             <span className="text-center" title="Quantity from RATE / QTY">{formData.rateQty || '0'}</span>
             <span>×</span>
-            <input aria-label="LH rate" inputMode="decimal" placeholder="LH rate" value={lhRate}
+            <PattiInput aria-label="LH rate" inputMode="decimal" placeholder="LH rate" value={lhRate}
               className="min-w-0 w-full h-full text-center bg-transparent focus:bg-blue-500/10"
               onChange={e => {
                 const value = e.target.value;
                 if (/^\d*\.?\d*$/.test(value)) updateField('lhRate', value);
               }} />
             <span>=</span>
-            <input aria-label="Lorry hire amount" inputMode="decimal" value={hireAmount} readOnly={useRate}
+            <PattiInput aria-label="Lorry hire amount" inputMode="decimal" value={hireAmount} readOnly={useRate}
               title={useRate ? 'Clear LH rate to enter a flat amount' : 'Enter a flat amount or fill LH rate'}
               className={cn("min-w-0 w-full h-full text-center", useRate ? colors.accentBg : "bg-transparent")}
               onChange={e => updateField('lorrySmall', e.target.value)} />
@@ -1426,7 +1448,7 @@ Generated via TEJAS CANVASSING Terminal.`;
             <span className="font-extrabold">{formatINR(formData.expensesSum)}</span>
           </div>
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[11px]">CHQ AM</LabelCell>
-          <InputCell label="Cheque amount" value={formData.chqAm} onChange={(v) => updateField('chqAm', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
+          <InputCell numeric label="Cheque amount" value={formData.chqAm} onChange={(v) => updateField('chqAm', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
 
           {/* Row 7: DISCOUNT / TDS / NET AM / CHQ NO */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">DISCOUNT / TDS ({(parseFloat(formData.discountPct)*100).toFixed(2)}%)</LabelCell>
@@ -1459,7 +1481,7 @@ Generated via TEJAS CANVASSING Terminal.`;
 
           {/* Row 8: SELLERCOM / CHQ DT */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">SELLERCOM</LabelCell>
-          <InputCell 
+          <InputCell numeric
             label="Seller commission"
             value={sellerAmount}
             onChange={(sellerCom) => setFormData(prev => ({ ...prev, sellerCom, sellerOnePercent: false }))}
@@ -1494,7 +1516,7 @@ Generated via TEJAS CANVASSING Terminal.`;
 
           {/* Row 9: SHORTAGE / BANK */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">SHORTAGE</LabelCell>
-          <InputCell value={formData.manualShortage} onChange={(v) => updateField('manualShortage', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
+          <InputCell numeric value={formData.manualShortage} onChange={(v) => updateField('manualShortage', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <div className={cn("col-span-2 border-r border-b h-10", colors.border)} />
           <div data-balance={paymentDifference > 0 ? 'excess' : paymentDifference < 0 ? 'shortage' : 'neutral'} className={cn(
             "col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-black tabular-nums tracking-tight",
@@ -1513,7 +1535,7 @@ Generated via TEJAS CANVASSING Terminal.`;
 
           {/* Row 10: Q-DIFF */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">Q-DIFF</LabelCell>
-          <InputCell value={formData.qDiff} onChange={(v) => updateField('qDiff', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
+          <InputCell numeric value={formData.qDiff} onChange={(v) => updateField('qDiff', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <div className={cn("col-span-7 border-r border-b h-10", colors.border)} />
 
           {/* Row 11: TOTAL / REMARKS */}
