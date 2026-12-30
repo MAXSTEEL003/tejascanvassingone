@@ -16,6 +16,7 @@ interface SearchableSelectProps {
   className?: string;
   disabled?: boolean;
   allowCustom?: boolean;
+  explicitSelection?: boolean;
   commitOnSelection?: boolean;
   inputProps?: Pick<React.InputHTMLAttributes<HTMLInputElement>, "id" | "aria-required" | "aria-invalid" | "aria-describedby">;
 }
@@ -28,6 +29,7 @@ export default function SearchableSelect({
   className,
   disabled,
   allowCustom = false,
+  explicitSelection = false,
   commitOnSelection = false,
   inputProps
 }: SearchableSelectProps) {
@@ -49,8 +51,8 @@ export default function SearchableSelect({
       const above = rect.top - 12;
       const openAbove = below < 200 && above > below;
       setPosition({
-        left: rect.left,
-        width: rect.width,
+        left: explicitSelection ? Math.max(8, rect.left) : rect.left,
+        width: explicitSelection ? Math.min(rect.width, window.innerWidth - Math.max(8, rect.left) - 8) : rect.width,
         ...(openAbove ? { bottom: window.innerHeight - rect.top + 6 } : { top: rect.bottom + 6 }),
         maxHeight: Math.max(40, Math.min(240, openAbove ? above : below)),
       });
@@ -64,7 +66,7 @@ export default function SearchableSelect({
       window.removeEventListener('resize', place);
       window.visualViewport?.removeEventListener('resize', place);
     };
-  }, [isOpen, disabled]);
+  }, [isOpen, disabled, explicitSelection]);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Normalize options array to standard Option[]
@@ -93,11 +95,15 @@ export default function SearchableSelect({
   const filteredOptions = React.useMemo(() => {
     const query = (search || '').toLowerCase().trim();
     if (!query) return normalizedOptions;
+    if (explicitSelection) {
+      const words = query.split(/\s+/);
+      return normalizedOptions.filter(opt => words.every(word => opt.label.toLowerCase().includes(word)));
+    }
     return normalizedOptions.filter(opt =>
       String(opt?.label || '').toLowerCase().includes(query) ||
       String(opt?.value || '').toLowerCase().includes(query)
     );
-  }, [normalizedOptions, search]);
+  }, [normalizedOptions, search, explicitSelection]);
 
   useEffect(() => {
     setHighlightedIndex(0);
@@ -114,6 +120,12 @@ export default function SearchableSelect({
     return () => document.removeEventListener('pointerdown', handleOutside);
   }, [isOpen]);
 
+  useEffect(() => {
+    if (explicitSelection && isOpen) {
+      document.getElementById(`${menuId}-${highlightedIndex}`)?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [explicitSelection, isOpen, highlightedIndex, menuId]);
+
   const handleSelect = (option: Option) => {
     edited.current = false;
     onChange(option.value);
@@ -126,6 +138,7 @@ export default function SearchableSelect({
 
     if (!isOpen) {
       if (e.key === 'ArrowDown' || e.key === 'Enter') {
+        if (explicitSelection) setSearch("");
         setIsOpen(true);
         e.preventDefault();
       }
@@ -180,6 +193,7 @@ export default function SearchableSelect({
         onClick={() => {
           if (!disabled) {
             setIsOpen(true);
+            if (explicitSelection && !isOpen) setSearch("");
             inputRef.current?.focus({ preventScroll: true });
           }
         }}
@@ -197,16 +211,16 @@ export default function SearchableSelect({
             if (!isOpen) setIsOpen(true);
             edited.current = true;
             setSearch(e.target.value);
-            if (allowCustom && !commitOnSelection) {
+            if (!explicitSelection && allowCustom && !commitOnSelection) {
               onChange(e.target.value);
             }
           }}
           onFocus={() => {
             setIsOpen(true);
-            setSearch(selectedLabel || '');
+            setSearch(explicitSelection ? '' : selectedLabel || '');
           }}
           onBlur={() => {
-            if (allowCustom && edited.current) {
+            if (!explicitSelection && allowCustom && edited.current) {
               const typed = search.trim();
               const exact = normalizedOptions.find((option) => option.label.toLowerCase() === typed.toLowerCase());
               const next = exact?.value ?? typed;
@@ -250,6 +264,7 @@ export default function SearchableSelect({
 
       {isOpen && !disabled && createPortal(
           <div
+            data-html2canvas-ignore={explicitSelection || undefined}
             id={menuId}
             ref={menuRef}
             role="listbox"
