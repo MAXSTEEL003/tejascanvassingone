@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn, formatINR, getRegisteredBuyers, getRegisteredSuppliers } from '../lib/utils';
+import SearchableSelect from '../components/SearchableSelect';
 import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas';
 import { TC_COMPANY_LOGO_BASE64 } from '../utils/logoBase64';
@@ -715,8 +716,9 @@ Generated via TEJAS CANVASSING Terminal.`;
 
 
             // Fast, non-blocking direct replacement of inputs with clean text divs
-            const originalInputs = originalElContainer.querySelectorAll('input');
-            const clonedInputs = clonedEl.querySelectorAll('input');
+            clonedEl.querySelectorAll<HTMLElement>('[data-patti-name]').forEach(el => el.style.display = 'block');
+            const originalInputs = originalElContainer.querySelectorAll<HTMLInputElement>('input:not([role="combobox"])');
+            const clonedInputs = clonedEl.querySelectorAll<HTMLInputElement>('input:not([role="combobox"])');
             for (let i = 0; i < clonedInputs.length; i++) {
               const orig = originalInputs[i];
               const clone = clonedInputs[i];
@@ -1087,11 +1089,11 @@ Generated via TEJAS CANVASSING Terminal.`;
         #patti-ledger-form .grid-cols-10,
         #patti-ledger-form .grid-cols-10 * {
           font-size: 13px !important;
-          font-family: Arial, sans-serif !important;
           font-variant-numeric: tabular-nums;
         }
         @media print {
           /* Auto hide sidebar, navigation header, control panel and history during paper printing */
+          [role="listbox"][data-html2canvas-ignore],
           header, 
           aside, 
           .no-print, 
@@ -1347,47 +1349,35 @@ Generated via TEJAS CANVASSING Terminal.`;
           {/* Row 1: MILLERNAME */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">MILLERNAME</LabelCell>
           <div className={cn("col-span-8 border-r border-b h-10 flex items-center", colors.border)}>
-            <select
-              aria-label="Select supplier"
-              className="no-print h-full w-28 shrink-0 bg-neutral-100 dark:bg-neutral-900 px-2 text-xs font-bold cursor-pointer"
-              data-html2canvas-ignore="true"
-              value=""
-              onChange={e => updateField('millerName', e.target.value)}
-            >
-              <option value="" disabled>Supplier</option>
-              {options.supplier.map(name => <option key={name} value={name}>{name}</option>)}
-            </select>
-            <input
-              aria-label="Supplier name"
-              type="text" 
-              value={formData.millerName}
-              onChange={(e) => updateField('millerName', e.target.value)}
-              className="w-full h-full px-4 text-sm font-black uppercase outline-none bg-transparent leading-normal"
-              placeholder="ENTER MILLER TRADE DESIGNATION"
-            />
+            <div className="no-print w-full min-w-0" data-html2canvas-ignore="true">
+              <SearchableSelect
+                options={options.supplier}
+                value={formData.millerName}
+                onChange={name => updateField('millerName', name)}
+                placeholder="Search supplier by name"
+                className="[&>div]:rounded-lg [&>div]:border-transparent [&>div]:bg-transparent [&_input]:h-9 [&_input]:py-0 [&_input]:pl-4 [&_input]:pr-16 [&_input]:font-black [&_input]:uppercase [&_input]:placeholder:normal-case"
+                explicitSelection
+                allowCustom
+              />
+            </div>
+            <span data-patti-name className="hidden print:block px-4 font-black uppercase">{formData.millerName}</span>
           </div>
 
           {/* Row 2: PARTYNAME */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">PARTYNAME</LabelCell>
           <div className={cn("col-span-8 border-r border-b h-10 flex items-center", colors.border)}>
-            <select
-              aria-label="Select buyer"
-              className="no-print h-full w-28 shrink-0 bg-neutral-100 dark:bg-neutral-900 px-2 text-xs font-bold cursor-pointer"
-              data-html2canvas-ignore="true"
-              value=""
-              onChange={e => updateField('partyName', e.target.value)}
-            >
-              <option value="" disabled>Buyer</option>
-              {options.buyer.map(name => <option key={name} value={name}>{name}</option>)}
-            </select>
-            <input
-              aria-label="Buyer name"
-              type="text" 
-              value={formData.partyName}
-              onChange={(e) => updateField('partyName', e.target.value)}
-              className="w-full h-full px-4 text-sm font-black uppercase outline-none bg-transparent leading-normal"
-              placeholder="ENTER CO-PARTNER / BUYER PARTY"
-            />
+            <div className="no-print w-full min-w-0" data-html2canvas-ignore="true">
+              <SearchableSelect
+                options={options.buyer}
+                value={formData.partyName}
+                onChange={name => updateField('partyName', name)}
+                placeholder="Search buyer by name"
+                className="[&>div]:rounded-lg [&>div]:border-transparent [&>div]:bg-transparent [&_input]:h-9 [&_input]:py-0 [&_input]:pl-4 [&_input]:pr-16 [&_input]:font-black [&_input]:uppercase [&_input]:placeholder:normal-case"
+                explicitSelection
+                allowCustom
+              />
+            </div>
+            <span data-patti-name className="hidden print:block px-4 font-black uppercase">{formData.partyName}</span>
           </div>
 
           {/* Row 3: BILL NO */}
