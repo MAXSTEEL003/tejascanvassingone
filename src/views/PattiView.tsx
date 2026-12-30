@@ -745,8 +745,17 @@ Generated via TEJAS CANVASSING Terminal.`;
               clone.parentNode.replaceChild(textDiv, clone);
             }
 
+            // A flat hire has no multiplier. Keep only its amount on the receipt.
+            clonedEl.querySelectorAll('[data-flat-hire] > :not(:last-child)').forEach(el => el.remove());
+            clonedEl.querySelectorAll<HTMLElement>('[data-flat-hire]').forEach(el => {
+              el.style.gridTemplateColumns = '1fr';
+            });
+
             // Fast direct utility color mapping for reliable contrast in cloned canvas
             const colorClassMap: [string, string][] = [
+              ['text-rose-700', '#be123c'],
+              ['text-emerald-700', '#047857'],
+              ['text-neutral-800', '#262626'],
               ['text-rose-600', '#dc2626'],
               ['text-rose-500', '#dc2626'],
               ['text-emerald-600', '#059669'],
@@ -767,6 +776,7 @@ Generated via TEJAS CANVASSING Terminal.`;
             }
 
             const bgClassMap: [string, string][] = [
+              ['bg-neutral-50', '#fafafa'],
               ['bg-rose-50', '#fff1f2'],
               ['bg-emerald-50', '#ecfdf5'],
               ['bg-sky-50', '#f0f9ff'],
@@ -1077,8 +1087,11 @@ Generated via TEJAS CANVASSING Terminal.`;
             text-shadow: none !important;
           }
           
-          /* Clean form elements */
-          input, select {
+          /* The global print stylesheet hides inputs. These are receipt values. */
+          #patti-ledger-form input, #patti-ledger-form select {
+            display: block !important;
+            min-width: 0;
+            color-scheme: light;
             border: none !important;
             background: transparent !important;
             color: #000000 !important;
@@ -1087,6 +1100,25 @@ Generated via TEJAS CANVASSING Terminal.`;
             appearance: none !important;
             font-size: 13px !important;
           }
+          #patti-ledger-form input { caret-color: transparent; }
+          #patti-ledger-form input::placeholder { color: transparent; }
+          #patti-ledger-form input[type="date"]::-webkit-calendar-picker-indicator { display: none; }
+          #patti-ledger-form input[type="date"][value=""] { visibility: hidden; }
+          #patti-ledger-form [class*="dark:text-neutral-"],
+          #patti-ledger-form [class*="dark:text-slate-"],
+          #patti-ledger-form [class*="dark:text-white"] { color: #262626 !important; }
+          #patti-ledger-form [class*="dark:bg-neutral-"],
+          #patti-ledger-form [class*="dark:bg-slate-"] { background: #f5f5f5 !important; }
+          #patti-ledger-form .text-emerald-700 { color: #047857 !important; }
+          #patti-ledger-form .text-blue-700, #patti-ledger-form .text-blue-600 { color: #1d4ed8 !important; }
+          #patti-ledger-form .text-rose-600 { color: #be123c !important; }
+          #patti-ledger-form [data-flat-hire] { grid-template-columns: 1fr; }
+          #patti-ledger-form [data-flat-hire] > :not(:last-child) { display: none !important; }
+          #patti-ledger-form [data-balance="excess"] { color: #047857 !important; background: #ecfdf5 !important; }
+          #patti-ledger-form [data-balance="shortage"] { color: #be123c !important; background: #fff1f2 !important; }
+          #patti-ledger-form [data-balance="neutral"] { color: #262626 !important; background: #fafafa !important; }
+          #patti-ledger-form .grid-cols-10 { color: #262626 !important; background: white !important; }
+          #patti-ledger-form .overflow-x-auto { overflow: visible !important; }
         }
       `}</style>
 
@@ -1336,7 +1368,7 @@ Generated via TEJAS CANVASSING Terminal.`;
 
           {/* Row 6: LORRYHIRE / DEDUCT SUM / CHQ AM */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10 underline font-medium">LORRYHIRE</LabelCell>
-          <div className={cn("col-span-3 grid grid-cols-[1fr_auto_1fr_auto_1.2fr] items-center h-10 border-r border-b text-xs font-mono font-bold", colors.border, colors.textMain)}>
+          <div data-flat-hire={useRate ? undefined : ""} className={cn("col-span-3 grid grid-cols-[1fr_auto_1fr_auto_1.2fr] items-center h-10 border-r border-b text-xs font-mono font-bold", colors.border, colors.textMain)}>
             <span className="text-center" title="Quantity from RATE / QTY">{formData.rateQty || '0'}</span>
             <span>×</span>
             <input aria-label="LH rate" inputMode="decimal" placeholder="LH rate" value={lhRate}
@@ -1374,7 +1406,7 @@ Generated via TEJAS CANVASSING Terminal.`;
                 <option value={formData.discountPct}>{(parseFloat(formData.discountPct)*100).toFixed(2)}%</option>
               )}
             </select>
-            {!isManualDiscount && <span className="absolute -top-1 -right-1 w-2 h-2 bg-emerald-500 rounded-full" title="Auto-calculated" />}
+            {!isManualDiscount && <span data-html2canvas-ignore="true" className="print:hidden absolute -top-1 -right-1 w-2 h-2 bg-emerald-500 rounded-full" title="Auto-calculated" />}
           </div>
           <div className={cn("col-span-1 border-r border-b h-10 flex items-center justify-center text-xs font-mono font-black tabular-nums tracking-tight px-1 truncate text-rose-600 dark:text-rose-400", colors.border)}>
             {formatINR(formData.discountAmount)}
@@ -1406,7 +1438,7 @@ Generated via TEJAS CANVASSING Terminal.`;
               className="print:hidden rounded-md border border-teal-600 px-3 py-1.5 text-xs font-bold text-teal-800 dark:text-teal-300 aria-pressed:bg-teal-700 aria-pressed:text-white dark:aria-pressed:text-white">
               1%
             </button>
-            {formData.sellerOnePercent && <span className="text-[11px] font-bold">1% of gross</span>}
+            {formData.sellerOnePercent && <span data-html2canvas-ignore="true" className="print:hidden text-[11px] font-bold">1% of gross</span>}
           </div>
           <div className={cn("col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-bold tabular-nums tracking-tight text-blue-600 dark:text-blue-400", colors.border, colors.accentBg)}>
             <span className="font-extrabold">{formatINR(formData.chqAm)}</span>
@@ -1425,7 +1457,7 @@ Generated via TEJAS CANVASSING Terminal.`;
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10 underline font-medium text-rose-600">SHORTAGE</LabelCell>
           <InputCell value={formData.manualShortage} onChange={(v) => updateField('manualShortage', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <div className={cn("col-span-2 border-r border-b h-10", colors.border)} />
-          <div className={cn(
+          <div data-balance={paymentDifference > 0 ? 'excess' : paymentDifference < 0 ? 'shortage' : 'neutral'} className={cn(
             "col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-black tabular-nums tracking-tight",
             colors.border,
             paymentDifference > 0
