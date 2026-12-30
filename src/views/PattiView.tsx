@@ -269,6 +269,8 @@ export default function PattiView() {
   const difference = Number(formData.shortageDelta);
   const paymentDifference = hasPayment ? difference : 0;
   const displayedDifference = hasPayment ? difference : Math.abs(difference);
+  const balanceLabel = !hasPayment || paymentDifference < 0 ? 'Payable'
+    : paymentDifference > 0 ? 'Excess' : 'Settled';
   const lhRate = formData.lhRate || '';
   const useRate = !!lhRate && lhRate !== '.';
   const hire = (parseFloat(formData.rateQty) || 0) * Number(lhRate);
@@ -392,7 +394,7 @@ Cheque No  : ${formData.chqNo || 'N/A'}
 Cheque Date: ${formData.chqDt || 'N/A'}
 Bank Name  : ${formData.bank || 'N/A'}
 -------------------------------------------
-Shortage Delta: ₹${displayedDifference.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+${balanceLabel}: ₹${displayedDifference.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
 Remarks    : ${formData.remarks || 'None'}
 
 -------------------------------------------
@@ -617,7 +619,7 @@ Generated via TEJAS CANVASSING Terminal.`;
 
             const originalElContainer = document.getElementById('patti-ledger-form')!;
             
-            // Standardize container dimensions to landscape desktop A4 proportion
+            // Standardize container dimensions to a consistent landscape receipt
             clonedEl.style.width = '1040px';
             clonedEl.style.minWidth = '1040px';
             clonedEl.style.maxWidth = '1040px';
@@ -805,13 +807,12 @@ Generated via TEJAS CANVASSING Terminal.`;
       }
       const imgData = canvas.toDataURL('image/png', 1.0);
       
-      // A4 Dimensions in portrait: 210mm x 297mm
-      const pdf = new jsPDF('p', 'mm', 'a4');
+      const pdf = new jsPDF('landscape', 'mm', 'a5');
       const pdfWidth = pdf.internal.pageSize.getWidth();
       const pdfHeight = pdf.internal.pageSize.getHeight();
       
       const imgProps = pdf.getImageProperties(imgData);
-      const margin = 8;
+      const margin = 6;
       const width = pdfWidth - (margin * 2);
       const height = (imgProps.height * width) / imgProps.width;
       
@@ -1052,8 +1053,8 @@ Generated via TEJAS CANVASSING Terminal.`;
           
           /* Force page margins reset */
           @page {
-            size: landscape;
-            margin: 0.8cm;
+            size: A5 landscape;
+            margin: 6mm;
           }
 
           body, html {
@@ -1066,27 +1067,33 @@ Generated via TEJAS CANVASSING Terminal.`;
             print-color-adjust: exact !important;
           }
 
-          main {
-            margin-left: 0 !important;
-            padding-top: 0 !important;
-            width: 100% !important;
-            max-width: 100% !important;
-            background: #ffffff !important;
+          /* Remove dashboard sizing and scroll containers from the printed page. */
+          body *:has(#patti-ledger-form) { display: contents !important; }
+          body :not(:has(#patti-ledger-form)):not(#patti-ledger-form):not(#patti-ledger-form *) {
+            display: none !important;
           }
-
-          /* Ensure the ledger matches landscape paper perfectly */
+          body {
+            display: grid !important;
+            place-items: center !important;
+            height: 135mm !important;
+            min-height: 0 !important;
+          }
           #patti-ledger-form {
+            /* Fit the ten-column desktop layout inside 198 × 136 mm. */
+            zoom: 0.71;
+            box-sizing: border-box;
+            width: 1040px !important;
+            max-width: none !important;
+            break-inside: avoid;
             border: 2px solid ${colors.borderExact} !important;
             box-shadow: none !important;
             background: #ffffff !important;
             margin: 0 !important;
-            padding: 1.5rem !important;
-            width: 100% !important;
-            max-width: 100% !important;
-            border-radius: 8px !important;
+            padding: 28px !important;
+            border-radius: 12px !important;
             text-shadow: none !important;
           }
-          
+
           /* The global print stylesheet hides inputs. These are receipt values. */
           #patti-ledger-form input, #patti-ledger-form select {
             display: block !important;
@@ -1190,14 +1197,14 @@ Generated via TEJAS CANVASSING Terminal.`;
             className="flex items-center gap-2 px-6 py-2.5 bg-neutral-900 text-white dark:bg-neutral-50 dark:text-black rounded-xl shadow-lg hover:opacity-95 transition-all font-black uppercase text-[10px] tracking-widest cursor-pointer"
           >
             <Printer className="w-4 h-4" />
-            Print Receipt
+            Print Receipt (A5)
           </button>
           <button 
             onClick={exportPDF}
             className="flex items-center gap-2 px-6 py-2.5 bg-primary text-white rounded-xl shadow-lg shadow-primary/20 hover:opacity-95 transition-all font-black uppercase text-[10px] tracking-widest cursor-pointer"
           >
             <Download className="w-4 h-4" />
-            Download PDF
+            Download PDF (A5)
           </button>
         </div>
       </div>
@@ -1466,6 +1473,7 @@ Generated via TEJAS CANVASSING Terminal.`;
                 ? "text-rose-700 bg-rose-50 dark:text-rose-300 dark:bg-rose-950/40"
                 : "text-neutral-800 bg-neutral-50 dark:text-neutral-200 dark:bg-neutral-900"
           )}>
+            <span className="mr-2 text-xs font-bold">{balanceLabel}</span>
             <span className="font-extrabold">{formatINR(displayedDifference.toFixed(2))}</span>
           </div>
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[11px]">BANK</LabelCell>
