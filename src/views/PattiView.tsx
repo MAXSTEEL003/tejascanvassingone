@@ -265,7 +265,10 @@ export default function PattiView() {
     ? (Math.round(gross + gross * Number.EPSILON) / 100).toFixed(2)
     : formData.sellerCom;
   // A zero cheque is the initial, unsettled state. Colour only actual payments.
-  const paymentDifference = Number(formData.chqAm) > 0 ? Number(formData.shortageDelta) : 0;
+  const hasPayment = Number(formData.chqAm) > 0;
+  const difference = Number(formData.shortageDelta);
+  const paymentDifference = hasPayment ? difference : 0;
+  const displayedDifference = hasPayment ? difference : Math.abs(difference);
   const lhRate = formData.lhRate || '';
   const useRate = !!lhRate && lhRate !== '.';
   const hire = (parseFloat(formData.rateQty) || 0) * Number(lhRate);
@@ -389,7 +392,7 @@ Cheque No  : ${formData.chqNo || 'N/A'}
 Cheque Date: ${formData.chqDt || 'N/A'}
 Bank Name  : ${formData.bank || 'N/A'}
 -------------------------------------------
-Shortage Delta: ₹${parseFloat(formData.shortageDelta).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+Shortage Delta: ₹${displayedDifference.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
 Remarks    : ${formData.remarks || 'None'}
 
 -------------------------------------------
@@ -1431,7 +1434,7 @@ Generated via TEJAS CANVASSING Terminal.`;
                 ? "text-rose-700 bg-rose-50 dark:text-rose-300 dark:bg-rose-950/40"
                 : "text-neutral-800 bg-neutral-50 dark:text-neutral-200 dark:bg-neutral-900"
           )}>
-            <span className="font-extrabold">{formatINR(formData.shortageDelta)}</span>
+            <span className="font-extrabold">{formatINR(displayedDifference.toFixed(2))}</span>
           </div>
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[11px]">BANK</LabelCell>
           <InputCell value={formData.bank} onChange={(v) => updateField('bank', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
