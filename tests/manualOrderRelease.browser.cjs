@@ -87,7 +87,8 @@ async function check(browser, mobile, theme) {
         { id: 'test-buyer-beta', name: 'Synthetic Beta' },
       ] }));
       localStorage.setItem('placed_orders', JSON.stringify([{
-        id: 'TC-SYNTH001', supplier: 'Synthetic Mill', buyer: 'Synthetic Beta',
+        id: 'TC-SYNTH001', isManual: true, phone: '7000000002', whatsappRecipientBuyer: 'synthetic beta',
+        whatsappStatus: 'Delivered', supplier: 'Synthetic Mill', buyer: 'Synthetic Beta',
         product: 'Synthetic rice', status: 'Approved', qty: 25, rate: 4100,
         sellerEmail: 'mill@example.invalid', poEmailStatus: 'Failed', poEmailError: 'Simulated provider error',
         placedAt: '2026-12-20T04:00:00Z',
@@ -99,7 +100,10 @@ async function check(browser, mobile, theme) {
     page.on('pageerror', err => errors.push(err.message));
     await page.clock.setFixedTime(new Date('2026-12-28T04:29:59Z'));
     await page.goto(origin + '/admin');
-    await page.getByText(/Access could not be verified/).waitFor();
+    await page.getByPlaceholder('Username', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => [localStorage, sessionStorage].every(storage =>
+      storage.getItem('tejas_auth_token_v1') === null && storage.getItem('tejas_auth_user_v1') === null
+    )), true, '401 must clear the rejected session before sign-in');
     assert.equal(await page.getByRole('link',{name:'Account settings'}).count(),0);
     verified = true;
     await page.reload();
@@ -203,13 +207,45 @@ async function check(browser, mobile, theme) {
     assert.equal(saved[0].phone, undefined);
     if (!mobile) assert.equal(await launch.evaluate(button => button === document.activeElement), true);
 
-    await page.goto(origin + '/placed-orders');
+    // In-app navigation must preserve the verified workspace across route groups.
+    await page.evaluate(() => {
+      window.accessFlash = false;
+      window.accessObserver = new MutationObserver(records => {
+        for (const record of records) {
+          if ([...record.addedNodes].some(node => node.textContent === 'Checking access…')) {
+            window.accessFlash = true;
+          }
+        }
+      });
+      window.accessObserver.observe(document.body, { childList: true, subtree: true });
+      history.pushState({}, '', '/placed-orders');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
     await page.getByText('PO Email: Failed', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => {
+      window.accessObserver.disconnect();
+      return window.accessFlash;
+    }), false, 'Navigation from dashboard must not restart access verification');
     assert.equal(await page.getByText('PO Email: Queued', { exact: true }).count(), 0);
+    for (const name of ['Resend Email', 'Resend WhatsApp']) {
+      const button = page.getByRole('button', { name, exact: true }).first();
+      await button.waitFor();
+      assert.equal(await button.isEnabled(), true);
+    }
+    assert.equal(await page.getByText(/Open WhatsApp Web on each buyer row/).count(), 0);
     await page.getByRole('button', { name: 'Track Email', exact: true }).first().click();
     await page.getByRole('heading', { name: 'Purchase Order Email Tracking' }).waitFor();
     assert.equal(await page.getByRole('link', { name: 'Open draft in Gmail' }).count(), 0, 'Isolated preview must not open external Gmail');
     await page.goto(origin + '/placed-orders');
+    const remove = page.getByTitle('Delete placed order #TC-SYNTH001', { exact: true });
+    await remove.waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Archive Orders in View' }).count(), 0);
+    await remove.click();
+    const confirmation = page.getByRole('dialog', { name: 'Delete order #TC-SYNTH001?' });
+    await confirmation.waitFor();
+    await confirmation.getByRole('button', { name: 'Cancel' }).click();
+    await confirmation.waitFor({state:'hidden'});
+    assert.ok(await remove.isVisible());
     await page.getByRole('button', { name: 'View / Edit PO' }).first().click();
     const send = page.getByRole('button', { name: 'Send PO email', exact: true });
     await expectInViewport(send, width, height);
@@ -227,6 +263,15 @@ async function check(browser, mobile, theme) {
     await offlineDialog.getByRole('button', { name: 'Sub-order 2' }).waitFor();
     await place.click();
     await offlineDialog.getByText('Enter a supplier.', { exact: true }).waitFor();
+    await page.goto(origin + '/placed-orders');
+    const dialogs = [];
+    page.on('dialog', async dialog => { dialogs.push(dialog.type()); await dialog.dismiss(); });
+    const retry = page.waitForRequest(req => req.url().endsWith('/notifications/retry'), { timeout: 10000 });
+    await page.getByRole('button', { name: 'Resend WhatsApp', exact: true }).first().click();
+    const payload = (await retry).postDataJSON();
+    assert.deepEqual(dialogs, []);
+    assert.equal(payload.channel, 'whatsapp');
+    assert.deepEqual(payload.whatsappRequests.map(item => item.to), ['917000000002']);
     assert.deepEqual(errors, []);
     console.log(`PASS ${mobile ? 'mobile' : 'desktop'} ${theme}`);
   } finally {

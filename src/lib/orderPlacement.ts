@@ -37,7 +37,7 @@ async function rejectPlacedSources(db: Firestore, lines: Row[]) {
 
 // Convert approved requests exactly once. A concurrent placement retries against
 // the converted source and cannot create a second PO or replace a ledger.
-export async function placeGroup(db: Firestore, order: Row) {
+export async function placeGroup(db: Firestore, order: Row, sources?: Row[]) {
   const lines: Row[] = order.originalOrders;
   check(lines.length && new Set(lines.map((r) => r.id)).size === lines.length);
   await rejectPlacedSources(db, lines);
@@ -84,6 +84,11 @@ export async function placeGroup(db: Firestore, order: Row) {
           ['Approved', 'Accepted', 'Awaiting Grouping'].includes(current.status),
       );
       check(!current.id || current.id === line.id);
+      // Compare the original contact before adding a verified placement binding.
+      const source = sources?.[i] ?? line;
+      check(source.id === line.id);
+      check((current.phone ?? '') === (source.phone ?? ''));
+      check((current.whatsappRecipientBuyer ?? '') === (source.whatsappRecipientBuyer ?? ''));
       check(line.supplier === order.supplier && Number(line.qty) > 0 && Number(line.rate) > 0);
       for (const k of [
         'qty',
@@ -93,7 +98,6 @@ export async function placeGroup(db: Firestore, order: Row) {
         'userId',
         'supplier',
         'product',
-        'phone',
         'buyerEmail',
         'deliveryLocationId',
         'loadingDays',
@@ -120,7 +124,32 @@ export async function placeGroup(db: Firestore, order: Row) {
 
 // The browser counter is only a historical lower bound. Two devices can supply
 // the same hint, so claim the number and write the request in one transaction.
-export async function createManualRequest(db: Firestore, draft: Row): Promise<Row> {
+// The save handler and an immediate approval can both request the same draft.
+const allocations = new WeakMap<Firestore, Map<string, Promise<Row>>>();
+
+export function createManualRequest(db: Firestore, draft: Row): Promise<Row> {
+  const key = draft.id.startsWith('MO-DRAFT-') ? draft.id : null;
+  // Legacy IDs are number hints, not unique draft identities.
+  if (!key) return allocateManualNumber(db, draft);
+  let pending = allocations.get(db);
+  if (!pending) {
+    pending = new Map();
+    allocations.set(db, pending);
+  }
+  const active = pending.get(key);
+  if (active) return active;
+  // Serialize cooperating tabs. Firestore remains authoritative across devices
+  // and on browsers without Web Locks.
+  const allocate = () => allocateManualNumber(db, draft);
+  const operation = typeof window !== 'undefined' && window.navigator?.locks
+    ? window.navigator.locks.request('tejas-manual-request-sequence', allocate)
+    : allocate();
+  const request = operation.finally(() => pending.delete(key));
+  pending.set(key, request);
+  return request;
+}
+
+async function allocateManualNumber(db: Firestore, draft: Row): Promise<Row> {
   const receipt = draft.id.startsWith('MO-DRAFT-') ? doc(db, 'app_metadata', 'manual-' + draft.id) : null;
   const sequence = doc(db, 'app_metadata', 'manual_request_sequence');
   return runTransaction(db, async (tx) => {
@@ -142,12 +171,12 @@ export async function createManualRequest(db: Firestore, draft: Row): Promise<Ro
       );
       const existing = await Promise.all(refs.map((ref) => tx.get(ref)));
       if (existing.some((s) => s.exists())) continue;
-      const request = { ...draft, id, orderNo: id, buyerRequestNo: id, subOrderNo: id, _isLocalDraft: false };
+      const request = { ...draft, ...(receipt ? { manualDraftId: draft.id } : {}), id, orderNo: id, buyerRequestNo: id, subOrderNo: id, _isLocalDraft: false };
       if (receipt) tx.set(receipt, { id });
       tx.set(sequence, { last: next }, { merge: true });
       tx.set(refs[0], defined(request));
       return request;
     }
     throw new Error('No available request number');
-  });
+  }, { maxAttempts: 8 });
 }

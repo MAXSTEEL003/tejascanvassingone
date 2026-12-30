@@ -10,11 +10,11 @@ import { auth, getCollectionDocs, seedCollectionCache, setCollectionDoc, deleteC
 import { onAuthStateChanged } from 'firebase/auth';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard } from '../utils/orderNotificationMerge';
 import { ensureOrderHasPermanentSubOrderIds } from '../utils/poLedgerLinkage';
-import { doc, deleteDoc, collection, onSnapshot, query, where } from 'firebase/firestore';
+import { getDocsFromServer, doc, deleteDoc, collection, onSnapshot, query, where } from 'firebase/firestore';
 import ManualOrderForm from '../components/ManualOrderForm';
 import { isIsolatedFirebaseProject } from '../lib/firebaseAppletConfig';
 import { getVerifiedUserRole } from '../lib/auth';
-import { manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
+import { bindManualBuyer, manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
 import {
   invalidateOperationalOrdersCache,
   generateRandomPoNumber,
@@ -619,9 +619,9 @@ export default function OrdersDashboard() {
         if (Array.isArray(merchantsDirectory) && merchantsDirectory.length > 0) {
           merchantsDirectory.forEach((b: any) => {
             if (b && b.name && !deletedSet.has(String(b.id || '').toLowerCase())) {
-              const normName = b.name.trim().toUpperCase();
-              if (!buyMap.has(normName)) {
-                buyMap.set(normName, { id: b.id || `BUY-${normName}`, name: b.name.trim() });
+              if (!buyMap.has(b.name.trim().toUpperCase())) {
+                const contact = bindManualBuyer({ isManual: true, buyer: b.name }, merchantsDirectory);
+                addRegisteredBuyer({ id: b.id, name: b.name, phone: String(contact.phone || '') });
               }
             }
           });
@@ -1866,28 +1866,58 @@ export default function OrdersDashboard() {
       alert('Enter a valid Indian mobile number.');
       return;
     }
-    const contact = { phone: phone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(order.buyer) };
+    const contact = { phone: phone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(order.buyer), whatsappDirectorySuggested: false };
     setCurrentOrders(prev => prev.map(item => item.id === order.id ? { ...item, ...contact } : item));
     const saved = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
     localStorage.setItem('procurement_requests', JSON.stringify(saved.map((item: any) => item.id === order.id ? { ...item, ...contact } : item)));
     setCollectionDoc('procurement_requests', order.id, contact).catch(() => {});
   };
 
+  const placementLock = React.useRef(false);
+  const [placing, setPlacing] = useState(false);
+  const [placementError, setPlacementError] = useState('');
+
   const handleGroupAndPlace = async () => {
+    if (placementLock.current) return;
+    placementLock.current = true;
+    setPlacing(true);
+    setPlacementError('');
+    try {
+      await placeSelectedOrders();
+    } catch {
+      setPlacementError('Check Placed Orders and notification status before retrying. The order may already be saved.');
+    } finally {
+      placementLock.current = false;
+      setPlacing(false);
+    }
+  };
+
+  const placeSelectedOrders = async () => {
     const selectedNormSet = new Set(selectedOrders.map(s => String(s).trim().toLowerCase().replace(/^#/, '')));
-    const selected = currentOrders.filter(o => {
+    const sourceOrders = currentOrders.filter(o => {
       const normId = String(o.id || '').trim().toLowerCase().replace(/^#/, '');
       return selectedNormSet.has(normId);
     });
-    if (selected.length === 0) return;
+    if (!sourceOrders.length || sourceOrders.length !== selectedNormSet.size) {
+      setPlacementError('Refresh and check the selected requests.');
+      return;
+    }
 
-    const manualRecipients = selected.filter(isManualOrder).flatMap(order => {
-      const phone = getManualWhatsAppRecipient(order);
-      return phone ? [`${order.buyer} · +${phone}`] : [];
-    });
-    if (manualRecipients.length > 0 && !window.confirm(
-      `Place the order and send WhatsApp to these buyers?\n\n${Array.from(new Set(manualRecipients)).join('\n')}`
-    )) return;
+    // A suggested number is a snapshot. Recheck it before enabling automatic dispatch.
+    let selected = sourceOrders.map(o => o.whatsappDirectorySuggested
+      ? { ...o, phone: '', whatsappRecipientBuyer: '' } : o);
+    if (selected.some(o => isManualOrder(o) && !o.whatsappRecipientBuyer)) {
+      try {
+        const snapshot = await getDocsFromServer(collection(db, 'stakeholders'));
+        const cloud = snapshot.docs.map(d => ({ ...d.data(), id: d.data().id || d.id }));
+        const ids = new Set(cloud.map(b => String(b.id).replace(/^#/, '')));
+        const registry = [...cloud, ...merchantsDirectory.filter(b => !ids.has(String(b.id).replace(/^#/, '')))];
+        const deleted = JSON.parse(localStorage.getItem('deleted_stakeholder_ids') || '[]');
+        selected = selected.map(o => ({ ...o, ...bindManualBuyer(o, registry, deleted) }));
+      } catch {
+        // Never auto-send to a cached profile when the registry cannot be checked.
+      }
+    }
 
     // Create the grouped order summary with confidential random Grouped PO reference e.g. TC-K8M492
     const batchId = generateRandomPoNumber();
@@ -2006,9 +2036,8 @@ export default function OrdersDashboard() {
       dispatchedBuyers: buyerProfiles,
     };
 
-    if (selected.length !== selectedNormSet.size) return alert('Refresh and check the selected requests.');
     try {
-      const ledgers = await placeGroup(db,groupedOrder);
+      const ledgers = await placeGroup(db, groupedOrder, sourceOrders);
       for (const name of ['placed_orders','procurement_requests','ledgers']) invalidateCollectionCache(name);
       try {
         const prior = JSON.parse(localStorage.getItem('ledgers') || '[]');
@@ -2016,8 +2045,8 @@ export default function OrdersDashboard() {
         localStorage.setItem('ledgers',JSON.stringify([...ledgers,...prior.filter((l:any)=>!ids.has(l.id))]));
       } catch { /* The cloud transaction is authoritative. */ }
     } catch (error) {
-      if (error instanceof AlreadyPlacedError) return alert(error.message);
-      alert('PO placement unconfirmed. Check the approved requests, supplier and connection. Refresh before retrying.');
+      setPlacementError(error instanceof AlreadyPlacedError ? error.message :
+        'PO placement unconfirmed. Check Placed Orders and your connection before retrying.');
       return;
     }
 
@@ -2331,6 +2360,8 @@ export default function OrdersDashboard() {
     const supplierVal = newOrder.supplier ? sanitizeSupplierName(newOrder.supplier, 'DIRECT MILL') : 'DIRECT MILL';
 
     const buyerPhone = normalizeManualWhatsAppPhone(newOrder.phone);
+    const suggestedPhone = availableBuyers.find(b =>
+      buyerRecipientKey(b.name) === buyerRecipientKey(newOrder.buyer))?.phone;
 
     const loadingDaysNum = parseInt(String(newOrder.loadingDays), 10);
     const orderId='MO-DRAFT-'+crypto.randomUUID();
@@ -2351,7 +2382,10 @@ export default function OrdersDashboard() {
       urgency: newOrder.urgency || 'Standard',
       status: 'Pending Approval',
       color: newOrder.urgency === 'Critical' ? 'red' : newOrder.urgency === 'High' ? 'orange' : 'zinc',
-      ...(buyerPhone ? { phone: buyerPhone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(newOrder.buyer) } : {}),
+      ...(buyerPhone ? {
+        phone: buyerPhone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(newOrder.buyer),
+        whatsappDirectorySuggested: buyerPhone === normalizeManualWhatsAppPhone(suggestedPhone),
+      } : {}),
       loadingDays: isNaN(loadingDaysNum) ? 0 : loadingDaysNum,
       unloadingPoint: (newOrder.unloadingPoint || 'shop').trim(),
       remarks: (newOrder.remarks || '').trim()
@@ -4036,6 +4070,12 @@ export default function OrdersDashboard() {
         </div>
       </div>
 
+      {placementError && (
+        <div role="alert" className="fixed top-20 left-1/2 -translate-x-1/2 z-[80] w-[92%] max-w-lg flex items-center gap-3 rounded-xl bg-rose-50 text-rose-900 border border-rose-200 p-4 shadow-lg text-sm">
+          <span>{placementError}</span>
+          <button type="button" className="ml-auto font-bold" onClick={() => setPlacementError('')}>Dismiss</button>
+        </div>
+      )}
       {/* Batch Action Bar */}
       <AnimatePresence>
         {selectedOrders.length > 0 && (
@@ -4088,10 +4128,12 @@ export default function OrdersDashboard() {
 
                 <button
                   onClick={handleGroupAndPlace}
+                  disabled={placing}
+                  aria-busy={placing}
                   className="bg-primary text-on-primary px-8 py-3.5 rounded-2xl font-black flex items-center gap-2 shadow-xl shadow-primary/20 hover:scale-[1.02] active:scale-[0.98] transition-all text-sm group cursor-pointer"
                 >
                   <ShoppingCart className="w-4 h-4 group-hover:rotate-12 transition-transform" />
-                  {selectedOrders.length === 1 ? 'Place Single Order' : `Group & Place Orders (${selectedOrders.length})`}
+                  {placing ? 'Placing…' : selectedOrders.length === 1 ? 'Place Single Order' : `Group & Place Orders (${selectedOrders.length})`}
                 </button>
               </div>
             </div>

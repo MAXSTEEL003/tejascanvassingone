@@ -109,7 +109,8 @@ const envCandidates = !isVercel && fs.existsSync(projectEnv) ? [projectEnv] : []
    ========================================================================== */
 // Secret key for cryptographic HMAC-SHA256 session signatures
 // Never accept a repository-wide signing key. Unconfigured local sessions expire on restart.
-const SERVER_AUTH_SECRET = process.env.AUTH_SECRET?.trim() || process.env.JWT_SECRET?.trim() || crypto.randomBytes(48).toString("hex");
+const configuredSigningSecret = process.env.AUTH_SECRET?.trim() || process.env.JWT_SECRET?.trim();
+const SERVER_AUTH_SECRET = configuredSigningSecret || crypto.randomBytes(48).toString("hex");
 
 // Default admin configuration (can be overridden via environment variables)
 const DEFAULT_ADMIN_USER = (process.env.ADMIN_USERNAME || "tejasadinarayan").toLowerCase();
@@ -348,6 +349,12 @@ authRouter.post("/login", async (req, res) => {
     // Check Admin Authentication
     if (roleHint === "admin" || isAdminUser) {
       if (isAdminPass && process.env.ADMIN_LOGIN_DISABLED !== "true") {
+        // A process-local key would invalidate the session on another serverless instance.
+        if (!configuredSigningSecret && (isVercel || process.env.NODE_ENV === "production")) {
+          console.error("Admin login requires a shared AUTH_SECRET or JWT_SECRET");
+          return res.status(503).json({success:false, code:"ADMIN_SESSION_UNAVAILABLE",
+            error:"Administrator session signing is unavailable. Contact the site administrator."});
+        }
         // A private record also lets operators suspend the account immediately.
         if (durableStaffEnabled()) {
           try {
@@ -2483,7 +2490,7 @@ app.post(["/api/po-tracking/:orderId/retry", "/po-tracking/:orderId/retry"], asy
  * Outbound synchronization route triggering server-to-server sync of a placed PO to Application B
  */
 app.post(["/api/integration/sync-po", "/integration/sync-po"], async (req, res) => {
-  if (!(await verifyAdminRequest(req))) {
+  if (!(await verifyAdminRequest(req, {disallowBodyPassword:true, failClosed:true}))) {
     return res.status(401).json({
       success: false,
       error: "Unauthorized: Admin authorization required to synchronize with Supplier Portal.",
@@ -2523,7 +2530,18 @@ app.get(["/api/integration/sync-status/:poNumber", "/integration/sync-status/:po
     return res.status(401).json({ success: false, error: "Administrator authentication required." });
   }
   const poNumber = req.params.poNumber;
-  const record = getSyncRecord(poNumber);
+  const key = poNumber.trim().toUpperCase();
+  if (!key || key.includes("/") || key === "." || key === "..") return res.sendStatus(400);
+  const record = getSyncRecord(key);
+  try {
+    const admin = getFirebaseAdminApp();
+    if (admin) {
+      const snapshot = await getAdminFirestore(admin).collection("supplier_portal_sync").doc(key).get();
+      if (snapshot.exists) return res.json({success:true, poNumber, record:snapshot.data()});
+    }
+  } catch {
+    return res.status(503).json({success:false, error:"Supplier sync status unavailable."});
+  }
   return res.json({
     success: true,
     poNumber,

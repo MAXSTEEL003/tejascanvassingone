@@ -18,7 +18,8 @@ import {
   Image as ImageIcon
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { cn, formatINR } from '../lib/utils';
+import { cn, formatINR, getRegisteredBuyers, getRegisteredSuppliers } from '../lib/utils';
+import SearchableSelect from '../components/SearchableSelect';
 import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas';
 import { TC_COMPANY_LOGO_BASE64 } from '../utils/logoBase64';
@@ -31,10 +32,12 @@ interface PattiFormData {
   rateQty: string;
   rateRate: string;
   rateAmount: string; // E5
-  lorrySmall: string; // B6
+  lorrySmall: string; // Manual amount on legacy and flat-rate receipts
+  lhRate?: string;
   discountPct: string; // Selected %
   discountAmount: string; // B7
-  sellerCom: string; // B8
+  sellerCom: string; // Manual amount
+  sellerOnePercent?: boolean;
   manualShortage: string; // B9
   qDiff: string; // B10
   expensesSum: string; // B11
@@ -68,6 +71,25 @@ const LabelCell = ({
   </div>
 );
 
+// Hide a starting zero only while editing. Focusing must not change calculations.
+function PattiInput({ value, onChange, ...props }: React.ComponentProps<'input'>) {
+  const [fresh, setFresh] = useState(false);
+  const hideZero = fresh && /^0+(\.0+)?$/.test(String(value));
+  return (
+    <input
+      {...props}
+      value={hideZero ? '' : value}
+      placeholder={hideZero ? '' : props.placeholder}
+      onFocus={() => setFresh(props.inputMode === 'decimal' && !props.readOnly)}
+      onBlur={() => setFresh(false)}
+      onChange={event => {
+        setFresh(false);
+        onChange?.(event);
+      }}
+    />
+  );
+}
+
 const InputCell: React.FC<{ 
   value: string, 
   onChange: (v: string) => void, 
@@ -76,7 +98,9 @@ const InputCell: React.FC<{
   borderClass?: string,
   activeTextClass?: string,
   readOnlyBgClass?: string,
+  label?: string;
   placeholder?: string
+  numeric?: boolean
 }> = ({ 
   value, 
   onChange, 
@@ -85,14 +109,18 @@ const InputCell: React.FC<{
   borderClass = "border-neutral-300 dark:border-neutral-800",
   activeTextClass = "text-neutral-900 dark:text-neutral-100",
   readOnlyBgClass = "bg-neutral-50/50 dark:bg-neutral-900/50 text-primary",
-  placeholder
+  label,
+  placeholder,
+  numeric
 }) => (
   <div className={cn("border-r border-b h-10 flex items-center justify-center", borderClass, className)}>
-    <input 
+    <PattiInput
+      inputMode={numeric ? "decimal" : undefined}
       type="text" 
       value={value}
       onChange={(e) => !readOnly && onChange(e.target.value)}
       readOnly={readOnly}
+      aria-label={label}
       placeholder={placeholder}
       className={cn(
         "w-full h-full bg-transparent px-1.5 text-xs font-mono font-black tabular-nums outline-none text-center placeholder:text-neutral-400 tracking-tight leading-normal",
@@ -102,7 +130,25 @@ const InputCell: React.FC<{
   </div>
 );
 
+function registeredNames() {
+  const names = (records: { name: string }[]) =>
+    [...new Set(records.map(record => record.name?.trim()).filter(Boolean))]
+      .sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }));
+  return { supplier: names(getRegisteredSuppliers()), buyer: names(getRegisteredBuyers()) };
+}
+
 export default function PattiView() {
+  const [options, setOptions] = useState(registeredNames);
+  useEffect(() => {
+    const refresh = () => setOptions(registeredNames());
+    window.addEventListener('stakeholders-updated', refresh);
+    window.addEventListener('storage', refresh);
+    return () => {
+      window.removeEventListener('stakeholders-updated', refresh);
+      window.removeEventListener('storage', refresh);
+    };
+  }, []);
+
   const [formData, setFormData] = useState<PattiFormData>({
     millerName: '',
     partyName: '',
@@ -128,6 +174,33 @@ export default function PattiView() {
   });
 
   const [history, setHistory] = useState<PattiHistoryItem[]>([]);
+  const [buyer, setBuyer] = useState('');
+  const [seller, setSeller] = useState('');
+  const [savedDate, setSavedDate] = useState('');
+  const [sortBy, setSortBy] = useState('newest');
+  const resetFilters = () => {
+    setBuyer('');
+    setSeller('');
+    setSavedDate('');
+    setSortBy('newest');
+  };
+  const visibleHistory = history.filter(item => {
+    if (savedDate) {
+      // Match the local calendar day shown on the card, even near midnight.
+      const date = new Date(item.timestamp);
+      if (date.toDateString() !== new Date(savedDate + 'T00:00:00').toDateString()) return false;
+    }
+    return (item.partyName || '').toLowerCase().includes(buyer.trim().toLowerCase())
+      && (item.millerName || '').toLowerCase().includes(seller.trim().toLowerCase());
+  }).sort((a, b) => {
+    const newest = b.timestamp.localeCompare(a.timestamp);
+    if (sortBy === 'oldest') return -newest;
+    if (sortBy === 'newest') return newest;
+    const key = sortBy.startsWith('buyer') ? 'partyName' : 'millerName';
+    const order = (a[key] || '').localeCompare(b[key] || '', 'en', { sensitivity: 'base' });
+    return (sortBy.endsWith('-desc') ? -order : order) || newest;
+  });
+  const filterStyle = 'mt-1 block w-full min-w-0 rounded-xl border border-outline-variant/40 bg-white dark:bg-neutral-900 p-2.5 text-sm font-normal';
   const [isManualDiscount, setIsManualDiscount] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copiedImage, setCopiedImage] = useState(false);
@@ -141,9 +214,7 @@ export default function PattiView() {
   const [isPrintPanelVisible, setIsPrintPanelVisible] = useState(true);
 
   const [printConfig, setPrintConfig] = useState({
-    gstin: '03AABCR1234F1ZP',
-    address: 'Depot No. 4, Commercial Complex, Punjab, India',
-    phone: '+91 98881-22334',
+
     pattiNo: 'PATTI-' + Math.floor(100000 + Math.random() * 900000),
     terms: 'SUBJECT TO DEPOT JURISDICTION. WEIGHTS REGISTERED ON THE COMPUTERIZED WEIGHBRIDGE SYSTEM APPLY. BROKER COMMISSIONS AS APPLICABLE.',
     signatureTitle1: 'Prepared By (Broker)',
@@ -178,9 +249,11 @@ export default function PattiView() {
           rateQty: String(prefill.rateQty || '0'),
           rateRate: String(prefill.rateRate || '0'),
           rateAmount: String(prefill.rateAmount || '0'),
+          lhRate: '',
           lorrySmall: String(prefill.lorrySmall || '0'),
           discountPct: String(prefill.discountPct || '0'),
           discountAmount: String(prefill.discountAmount || '0'),
+          sellerOnePercent: false,
           sellerCom: (prefill.sellerCom && parseFloat(prefill.sellerCom) > 0) ? String(prefill.sellerCom) : '0',
           manualShortage: String(prefill.manualShortage || '0'),
           qDiff: String(prefill.qDiff || '0'),
@@ -252,11 +325,28 @@ export default function PattiView() {
     }
   }[printColorMode];
 
+  // One percent of the gross bill, rounded to the nearest paise.
+  const gross = (parseFloat(formData.rateQty) || 0) * (parseFloat(formData.rateRate) || 0);
+  const sellerAmount = formData.sellerOnePercent
+    ? (Math.round(gross + gross * Number.EPSILON) / 100).toFixed(2)
+    : formData.sellerCom;
+  // A zero cheque is the initial, unsettled state. Colour only actual payments.
+  const hasPayment = Number(formData.chqAm) > 0;
+  const difference = Number(formData.shortageDelta);
+  const paymentDifference = hasPayment ? difference : 0;
+  const displayedDifference = hasPayment ? difference : Math.abs(difference);
+  const balanceLabel = !hasPayment || paymentDifference < 0 ? 'Payable'
+    : paymentDifference > 0 ? 'Excess' : 'Settled';
+  const lhRate = formData.lhRate || '';
+  const useRate = !!lhRate && lhRate !== '.';
+  const hire = (parseFloat(formData.rateQty) || 0) * Number(lhRate);
+  const hireAmount = useRate
+    ? (Math.round((hire + Number.EPSILON * hire) * 100) / 100).toFixed(2)
+    : formData.lorrySmall;
+
   useEffect(() => {
     // 1. Calculate Amount (E5)
-    const qty = parseFloat(formData.rateQty) || 0;
-    const rate = parseFloat(formData.rateRate) || 0;
-    const amount = qty * rate;
+    const amount = gross;
 
     // 2. Calculate Days Difference for Auto-Discount
     let autoPct = 0;
@@ -278,8 +368,8 @@ export default function PattiView() {
     const discountAmount = Math.round((amount * currentPct) * 100) / 100;
 
     // 3. Calculate Expenses Sum
-    const l = parseFloat(formData.lorrySmall) || 0;
-    const s = parseFloat(formData.sellerCom) || 0;
+    const l = parseFloat(hireAmount) || 0;
+    const s = parseFloat(sellerAmount) || 0;
     const ms = parseFloat(formData.manualShortage) || 0;
     const q = parseFloat(formData.qDiff) || 0;
     const expensesSum = l + discountAmount + s + ms + q;
@@ -312,7 +402,7 @@ export default function PattiView() {
         shortageDelta: delta.toFixed(2)
       };
     });
-  }, [formData.rateQty, formData.rateRate, formData.arrivalDt, formData.chqDt, formData.lorrySmall, formData.sellerCom, formData.manualShortage, formData.qDiff, formData.chqAm, formData.discountPct, isManualDiscount]);
+  }, [formData.rateQty, formData.rateRate, formData.arrivalDt, formData.chqDt, hireAmount, sellerAmount, formData.manualShortage, formData.qDiff, formData.chqAm, formData.discountPct, isManualDiscount]);
 
   const updateField = (field: string, value: string) => {
     setFormData(prev => ({ ...prev, [field]: value }));
@@ -329,13 +419,7 @@ export default function PattiView() {
   const copyPattiToClipboard = () => {
     const formattedBills = formData.billNo.filter(b => String(b ?? '').trim() !== '').join(', ') || 'N/A';
     
-    const summary = `===========================================
-        PATTI LEDGER RECEIPT SUMMARY
-===========================================
-Patti Ref  : ${printConfig.pattiNo}
-GSTIN      : ${printConfig.gstin}
-Depot      : ${printConfig.address}
-Phone      : ${printConfig.phone}
+    const summary = `TEJAS CANVASSING
 
 -------------------------------------------
 Miller Name: ${formData.millerName || 'N/A'}
@@ -353,9 +437,9 @@ Gross Amt  : ₹${parseFloat(formData.rateAmount).toLocaleString('en-IN', { mini
 -------------------------------------------
 DEDUCTIONS & EXPENSES
 -------------------------------------------
-Lorry Small: ₹${parseFloat(formData.lorrySmall).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+Lorry Hire: ${useRate ? (formData.rateQty || '0') + ' × ₹' + lhRate + ' = ' : ''}₹${(parseFloat(hireAmount) || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
 Discount   : ₹${parseFloat(formData.discountAmount).toLocaleString('en-IN', { minimumFractionDigits: 2 })} (${(parseFloat(formData.discountPct) * 100).toFixed(0)}%)
-Seller Com : ${parseFloat(formData.sellerCom) > 0 ? `₹${parseFloat(formData.sellerCom).toLocaleString('en-IN', { minimumFractionDigits: 2 })}` : '-'}
+Seller Com : ${parseFloat(sellerAmount) > 0 ? `₹${parseFloat(sellerAmount).toLocaleString('en-IN', { minimumFractionDigits: 2 })}` : '-'}
 Shortage   : ₹${parseFloat(formData.manualShortage).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
 Q-Diff     : ₹${parseFloat(formData.qDiff).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
 -------------------------------------------
@@ -370,7 +454,7 @@ Cheque No  : ${formData.chqNo || 'N/A'}
 Cheque Date: ${formData.chqDt || 'N/A'}
 Bank Name  : ${formData.bank || 'N/A'}
 -------------------------------------------
-Shortage Delta: ₹${parseFloat(formData.shortageDelta).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+${balanceLabel}: ₹${displayedDifference.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
 Remarks    : ${formData.remarks || 'None'}
 
 -------------------------------------------
@@ -595,7 +679,7 @@ Generated via TEJAS CANVASSING Terminal.`;
 
             const originalElContainer = document.getElementById('patti-ledger-form')!;
             
-            // Standardize container dimensions to landscape desktop A4 proportion
+            // Standardize container dimensions to a consistent landscape receipt
             clonedEl.style.width = '1040px';
             clonedEl.style.minWidth = '1040px';
             clonedEl.style.maxWidth = '1040px';
@@ -607,6 +691,9 @@ Generated via TEJAS CANVASSING Terminal.`;
             clonedEl.style.backgroundColor = '#ffffff';
             clonedEl.style.color = '#000000';
             clonedEl.style.fontFamily = '"Geist", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+            // html2canvas draws the heading baseline lower than the adjacent logo.
+            const heading = clonedEl.querySelector<HTMLElement>("h2 > span");
+            if (heading) heading.style.transform = "translateY(-0.42em)";
 
             // Ensure inner grid is completely expanded without horizontal scrolling
             const scrollContainer = clonedEl.querySelector('.overflow-x-auto');
@@ -627,17 +714,11 @@ Generated via TEJAS CANVASSING Terminal.`;
               }
             });
 
-            // Ensure company logo uses offline base64 data URI to prevent CORS/taint failures
-            const imgs = clonedEl.querySelectorAll('img');
-            imgs.forEach((img) => {
-              if (img.src.includes('logo.png') || img.getAttribute('src') === '/logo.png') {
-                img.src = TC_COMPANY_LOGO_BASE64;
-              }
-            });
 
             // Fast, non-blocking direct replacement of inputs with clean text divs
-            const originalInputs = originalElContainer.querySelectorAll('input');
-            const clonedInputs = clonedEl.querySelectorAll('input');
+            clonedEl.querySelectorAll<HTMLElement>('[data-patti-name]').forEach(el => el.style.display = 'block');
+            const originalInputs = originalElContainer.querySelectorAll<HTMLInputElement>('input:not([role="combobox"])');
+            const clonedInputs = clonedEl.querySelectorAll<HTMLInputElement>('input:not([role="combobox"])');
             for (let i = 0; i < clonedInputs.length; i++) {
               const orig = originalInputs[i];
               const clone = clonedInputs[i];
@@ -670,15 +751,7 @@ Generated via TEJAS CANVASSING Terminal.`;
                 ? '"Consolas", "Courier New", monospace' 
                 : '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif';
 
-              if (displayText.length > 25) {
-                textDiv.style.fontSize = '9.5px';
-              } else if (displayText.length > 18) {
-                textDiv.style.fontSize = '11px';
-              } else if (displayText.length > 13) {
-                textDiv.style.fontSize = '12px';
-              } else {
-                textDiv.style.fontSize = '13px';
-              }
+              textDiv.style.overflowWrap = 'anywhere';
 
               if (!displayText) {
                 if (orig.placeholder && (orig.placeholder.includes('MILLER') || orig.placeholder.includes('PARTY'))) {
@@ -697,8 +770,8 @@ Generated via TEJAS CANVASSING Terminal.`;
             }
 
             // Fast replacement of selects
-            const originalSelects = originalElContainer.querySelectorAll('select');
-            const clonedSelects = clonedEl.querySelectorAll('select');
+            const originalSelects = originalElContainer.querySelectorAll<HTMLSelectElement>('select:not([data-html2canvas-ignore])');
+            const clonedSelects = clonedEl.querySelectorAll<HTMLSelectElement>('select:not([data-html2canvas-ignore])');
             for (let i = 0; i < clonedSelects.length; i++) {
               const orig = originalSelects[i];
               const clone = clonedSelects[i];
@@ -716,15 +789,23 @@ Generated via TEJAS CANVASSING Terminal.`;
               textDiv.style.color = '#000000';
               textDiv.style.fontFamily = '"Geist Mono", monospace';
               textDiv.style.fontVariantNumeric = 'tabular-nums';
-              textDiv.style.fontSize = '11px';
               textDiv.style.fontWeight = '900';
               textDiv.style.boxSizing = 'border-box';
 
               clone.parentNode.replaceChild(textDiv, clone);
             }
 
+            // A flat hire has no multiplier. Keep only its amount on the receipt.
+            clonedEl.querySelectorAll('[data-flat-hire] > :not(:last-child)').forEach(el => el.remove());
+            clonedEl.querySelectorAll<HTMLElement>('[data-flat-hire]').forEach(el => {
+              el.style.gridTemplateColumns = '1fr';
+            });
+
             // Fast direct utility color mapping for reliable contrast in cloned canvas
             const colorClassMap: [string, string][] = [
+              ['text-rose-700', '#be123c'],
+              ['text-emerald-700', '#047857'],
+              ['text-neutral-800', '#262626'],
               ['text-rose-600', '#dc2626'],
               ['text-rose-500', '#dc2626'],
               ['text-emerald-600', '#059669'],
@@ -745,6 +826,7 @@ Generated via TEJAS CANVASSING Terminal.`;
             }
 
             const bgClassMap: [string, string][] = [
+              ['bg-neutral-50', '#fafafa'],
               ['bg-rose-50', '#fff1f2'],
               ['bg-emerald-50', '#ecfdf5'],
               ['bg-sky-50', '#f0f9ff'],
@@ -773,13 +855,12 @@ Generated via TEJAS CANVASSING Terminal.`;
       }
       const imgData = canvas.toDataURL('image/png', 1.0);
       
-      // A4 Dimensions in portrait: 210mm x 297mm
-      const pdf = new jsPDF('p', 'mm', 'a4');
+      const pdf = new jsPDF('landscape', 'mm', 'a5');
       const pdfWidth = pdf.internal.pageSize.getWidth();
       const pdfHeight = pdf.internal.pageSize.getHeight();
       
       const imgProps = pdf.getImageProperties(imgData);
-      const margin = 8;
+      const margin = 6;
       const width = pdfWidth - (margin * 2);
       const height = (imgProps.height * width) / imgProps.width;
       
@@ -982,6 +1063,7 @@ Generated via TEJAS CANVASSING Terminal.`;
       timestamp: new Date().toISOString()
     };
     const newHistory = [newItem, ...history].slice(0, 50); // Keep last 50
+    resetFilters();
     setHistory(newHistory);
     localStorage.setItem('patti_history', JSON.stringify(newHistory));
     alert('Ledger Patti note saved in history cache successfully!');
@@ -1004,8 +1086,14 @@ Generated via TEJAS CANVASSING Terminal.`;
     <div className="p-4 sm:p-8 space-y-8 max-w-6xl mx-auto relative">
       {/* Dynamic print-media style override */}
       <style>{`
+        #patti-ledger-form .grid-cols-10,
+        #patti-ledger-form .grid-cols-10 * {
+          font-size: 13px !important;
+          font-variant-numeric: tabular-nums;
+        }
         @media print {
           /* Auto hide sidebar, navigation header, control panel and history during paper printing */
+          [role="listbox"][data-html2canvas-ignore],
           header, 
           aside, 
           .no-print, 
@@ -1020,8 +1108,8 @@ Generated via TEJAS CANVASSING Terminal.`;
           
           /* Force page margins reset */
           @page {
-            size: landscape;
-            margin: 0.8cm;
+            size: A5 landscape;
+            margin: 6mm;
           }
 
           body, html {
@@ -1034,29 +1122,38 @@ Generated via TEJAS CANVASSING Terminal.`;
             print-color-adjust: exact !important;
           }
 
-          main {
-            margin-left: 0 !important;
-            padding-top: 0 !important;
-            width: 100% !important;
-            max-width: 100% !important;
-            background: #ffffff !important;
+          /* Remove dashboard sizing and scroll containers from the printed page. */
+          body *:has(#patti-ledger-form) { display: contents !important; }
+          body :not(:has(#patti-ledger-form)):not(#patti-ledger-form):not(#patti-ledger-form *) {
+            display: none !important;
           }
-
-          /* Ensure the ledger matches landscape paper perfectly */
+          body {
+            display: grid !important;
+            place-items: center !important;
+            height: 135mm !important;
+            min-height: 0 !important;
+          }
           #patti-ledger-form {
+            /* Fit the ten-column desktop layout inside 198 × 136 mm. */
+            zoom: 0.71;
+            box-sizing: border-box;
+            width: 1040px !important;
+            max-width: none !important;
+            break-inside: avoid;
             border: 2px solid ${colors.borderExact} !important;
             box-shadow: none !important;
             background: #ffffff !important;
             margin: 0 !important;
-            padding: 1.5rem !important;
-            width: 100% !important;
-            max-width: 100% !important;
-            border-radius: 8px !important;
+            padding: 28px !important;
+            border-radius: 12px !important;
             text-shadow: none !important;
           }
-          
-          /* Clean form elements */
-          input, select {
+
+          /* The global print stylesheet hides inputs. These are receipt values. */
+          #patti-ledger-form input, #patti-ledger-form select {
+            display: block !important;
+            min-width: 0;
+            color-scheme: light;
             border: none !important;
             background: transparent !important;
             color: #000000 !important;
@@ -1065,6 +1162,25 @@ Generated via TEJAS CANVASSING Terminal.`;
             appearance: none !important;
             font-size: 13px !important;
           }
+          #patti-ledger-form input { caret-color: transparent; }
+          #patti-ledger-form input::placeholder { color: transparent; }
+          #patti-ledger-form input[type="date"]::-webkit-calendar-picker-indicator { display: none; }
+          #patti-ledger-form input[type="date"][value=""] { visibility: hidden; }
+          #patti-ledger-form [class*="dark:text-neutral-"],
+          #patti-ledger-form [class*="dark:text-slate-"],
+          #patti-ledger-form [class*="dark:text-white"] { color: #262626 !important; }
+          #patti-ledger-form [class*="dark:bg-neutral-"],
+          #patti-ledger-form [class*="dark:bg-slate-"] { background: #f5f5f5 !important; }
+          #patti-ledger-form .text-emerald-700 { color: #047857 !important; }
+          #patti-ledger-form .text-blue-700, #patti-ledger-form .text-blue-600 { color: #1d4ed8 !important; }
+          #patti-ledger-form .text-rose-600 { color: #be123c !important; }
+          #patti-ledger-form [data-flat-hire] { grid-template-columns: 1fr; }
+          #patti-ledger-form [data-flat-hire] > :not(:last-child) { display: none !important; }
+          #patti-ledger-form [data-balance="excess"] { color: #047857 !important; background: #ecfdf5 !important; }
+          #patti-ledger-form [data-balance="shortage"] { color: #be123c !important; background: #fff1f2 !important; }
+          #patti-ledger-form [data-balance="neutral"] { color: #262626 !important; background: #fafafa !important; }
+          #patti-ledger-form .grid-cols-10 { color: #262626 !important; background: white !important; }
+          #patti-ledger-form .overflow-x-auto { overflow: visible !important; }
         }
       `}</style>
 
@@ -1136,14 +1252,19 @@ Generated via TEJAS CANVASSING Terminal.`;
             className="flex items-center gap-2 px-6 py-2.5 bg-neutral-900 text-white dark:bg-neutral-50 dark:text-black rounded-xl shadow-lg hover:opacity-95 transition-all font-black uppercase text-[10px] tracking-widest cursor-pointer"
           >
             <Printer className="w-4 h-4" />
-            Print Receipt
+            Print Receipt (A5)
           </button>
           <button 
             onClick={exportPDF}
             className="flex items-center gap-2 px-6 py-2.5 bg-primary text-white rounded-xl shadow-lg shadow-primary/20 hover:opacity-95 transition-all font-black uppercase text-[10px] tracking-widest cursor-pointer"
           >
             <Download className="w-4 h-4" />
-            Download PDF
+            Download PDF (A5)
+          </button>
+          <button type="button" onClick={commitEntry}
+            className="flex items-center gap-2 px-6 py-2.5 bg-emerald-700 text-white rounded-xl shadow-lg hover:bg-emerald-800 transition-colors font-black uppercase text-[10px] tracking-widest cursor-pointer">
+            <Save className="w-4 h-4" />
+            Save
           </button>
         </div>
       </div>
@@ -1215,37 +1336,11 @@ Generated via TEJAS CANVASSING Terminal.`;
       >
         {/* Print Layout Header */}
         {showLetterhead && (
-          <div className="mb-6 pb-6 border-b border-dashed border-neutral-300 dark:border-neutral-800 flex flex-col md:flex-row justify-between items-start md:items-center gap-6 text-left">
-            <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl flex items-center justify-center p-1 shrink-0 shadow-sm bg-white dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700">
-                <img src={TC_COMPANY_LOGO_BASE64} alt="TC" className="w-full h-full object-contain" />
-              </div>
-              <div>
-                <h2 className={cn("text-xl font-bold tracking-tight uppercase leading-none pb-1", colors.primaryText)}>
-                  TEJAS CANVASSING
-                </h2>
-                <p className="text-[9px] font-black text-secondary tracking-widest uppercase">Procurement Logistics & Commercial Accounts Division</p>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 md:flex md:flex-col gap-x-6 gap-y-1 text-left md:text-right font-mono text-[9px] text-neutral-500 dark:text-neutral-400">
-              <p><span className="font-bold">PATTI REF:</span> <span className="text-neutral-900 dark:text-neutral-100 font-extrabold select-all">{printConfig.pattiNo}</span></p>
-              <p><span className="font-bold">GSTIN:</span> <span className="text-neutral-900 dark:text-neutral-100 font-black">{printConfig.gstin}</span></p>
-              <p><span className="font-bold">PHONE:</span> <span>{printConfig.phone}</span></p>
-              <p className="col-span-2 md:col-span-1"><span className="font-bold">DEPOT:</span> <span>{printConfig.address}</span></p>
-            </div>
-          </div>
+          <h2 className={cn("flex items-center justify-center gap-3 mb-5 pb-4 border-b border-dashed border-neutral-300 dark:border-neutral-800 text-center text-lg sm:text-2xl font-black leading-none tracking-wide", colors.primaryText)}>
+            <img src={TC_COMPANY_LOGO_BASE64} alt="" className="w-12 h-12 object-contain rounded-xl bg-white p-1" />
+            <span>TEJAS <span className="text-neutral-800 dark:text-neutral-100">CANVASSING</span></span>
+          </h2>
         )}
-
-        {/* Ribbon */}
-        <div className="flex justify-between items-center mb-4 text-left">
-          <div className="flex items-center gap-2">
-            <span className={cn("w-2.5 h-2.5 rounded-full animate-pulse", printColorMode === 'mono' ? 'bg-black' : 'bg-red-600')} />
-            <span className={cn("text-[9px] font-black tracking-widest uppercase", colors.primaryText)}>
-              Physical Patti verification statement & weightment ledger
-            </span>
-          </div>
-        </div>
 
         {/* The Precise physical matrix form */}
         <div className="overflow-x-auto pb-2 -mx-2 sm:mx-0 px-2 sm:px-0">
@@ -1254,25 +1349,35 @@ Generated via TEJAS CANVASSING Terminal.`;
           {/* Row 1: MILLERNAME */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">MILLERNAME</LabelCell>
           <div className={cn("col-span-8 border-r border-b h-10 flex items-center", colors.border)}>
-            <input 
-              type="text" 
-              value={formData.millerName}
-              onChange={(e) => updateField('millerName', e.target.value)}
-              className="w-full h-full px-4 text-sm font-black uppercase outline-none bg-transparent leading-normal"
-              placeholder="ENTER MILLER TRADE DESIGNATION"
-            />
+            <div className="no-print w-full min-w-0" data-html2canvas-ignore="true">
+              <SearchableSelect
+                options={options.supplier}
+                value={formData.millerName}
+                onChange={name => updateField('millerName', name)}
+                placeholder="Search supplier by name"
+                className="[&>div]:rounded-lg [&>div]:border-transparent [&>div]:bg-transparent [&_input]:h-9 [&_input]:py-0 [&_input]:pl-4 [&_input]:pr-16 [&_input]:font-black [&_input]:uppercase [&_input]:placeholder:normal-case"
+                explicitSelection
+                allowCustom
+              />
+            </div>
+            <span data-patti-name className="hidden print:block px-4 font-black uppercase">{formData.millerName}</span>
           </div>
 
           {/* Row 2: PARTYNAME */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">PARTYNAME</LabelCell>
           <div className={cn("col-span-8 border-r border-b h-10 flex items-center", colors.border)}>
-            <input 
-              type="text" 
-              value={formData.partyName}
-              onChange={(e) => updateField('partyName', e.target.value)}
-              className="w-full h-full px-4 text-sm font-black uppercase outline-none bg-transparent leading-normal"
-              placeholder="ENTER CO-PARTNER / BUYER PARTY"
-            />
+            <div className="no-print w-full min-w-0" data-html2canvas-ignore="true">
+              <SearchableSelect
+                options={options.buyer}
+                value={formData.partyName}
+                onChange={name => updateField('partyName', name)}
+                placeholder="Search buyer by name"
+                className="[&>div]:rounded-lg [&>div]:border-transparent [&>div]:bg-transparent [&_input]:h-9 [&_input]:py-0 [&_input]:pl-4 [&_input]:pr-16 [&_input]:font-black [&_input]:uppercase [&_input]:placeholder:normal-case"
+                explicitSelection
+                allowCustom
+              />
+            </div>
+            <span data-patti-name className="hidden print:block px-4 font-black uppercase">{formData.partyName}</span>
           </div>
 
           {/* Row 3: BILL NO */}
@@ -1302,9 +1407,9 @@ Generated via TEJAS CANVASSING Terminal.`;
 
           {/* Row 5: RATE (Qty, Rate, Amount) */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">RATE / QTY</LabelCell>
-          <InputCell value={formData.rateQty} onChange={(v) => updateField('rateQty', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
+          <InputCell numeric label="Patti quantity" value={formData.rateQty} onChange={(v) => updateField('rateQty', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-xs font-bold">X</LabelCell>
-          <InputCell value={formData.rateRate} onChange={(v) => updateField('rateRate', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
+          <InputCell numeric label="Patti rate" value={formData.rateRate} onChange={(v) => updateField('rateRate', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <div className={cn("col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-black tabular-nums tracking-tight", colors.border, colors.accentBg)}>
             <span className="text-blue-700 dark:text-blue-300 font-extrabold">{formatINR(formData.rateAmount)}</span>
           </div>
@@ -1313,18 +1418,30 @@ Generated via TEJAS CANVASSING Terminal.`;
           </div>
 
           {/* Row 6: LORRYHIRE / DEDUCT SUM / CHQ AM */}
-          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10 underline font-medium">LORRYHIRE</LabelCell>
-          <InputCell value={formData.lorrySmall} onChange={(v) => updateField('lorrySmall', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
-          <div className={cn("col-span-1 border-r border-b h-10", colors.border)} />
-          <div className={cn("col-span-1 border-r border-b h-10", colors.border)} />
+          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">LORRYHIRE</LabelCell>
+          <div data-flat-hire={useRate ? undefined : ""} className={cn("col-span-3 grid grid-cols-[1fr_auto_1fr_auto_1.2fr] items-center h-10 border-r border-b text-xs font-mono font-bold", colors.border, colors.textMain)}>
+            <span className="text-center" title="Quantity from RATE / QTY">{formData.rateQty || '0'}</span>
+            <span>×</span>
+            <PattiInput aria-label="LH rate" inputMode="decimal" placeholder="LH rate" value={lhRate}
+              className="min-w-0 w-full h-full text-center bg-transparent focus:bg-blue-500/10"
+              onChange={e => {
+                const value = e.target.value;
+                if (/^\d*\.?\d*$/.test(value)) updateField('lhRate', value);
+              }} />
+            <span>=</span>
+            <PattiInput aria-label="Lorry hire amount" inputMode="decimal" value={hireAmount} readOnly={useRate}
+              title={useRate ? 'Clear LH rate to enter a flat amount' : 'Enter a flat amount or fill LH rate'}
+              className={cn("min-w-0 w-full h-full text-center", useRate ? colors.accentBg : "bg-transparent")}
+              onChange={e => updateField('lorrySmall', e.target.value)} />
+          </div>
           <div className={cn("col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-black tabular-nums tracking-tight", colors.border, colors.dedBg)}>
             <span className="font-extrabold">{formatINR(formData.expensesSum)}</span>
           </div>
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[11px]">CHQ AM</LabelCell>
-          <InputCell value={formData.chqAm} onChange={(v) => updateField('chqAm', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
+          <InputCell numeric label="Cheque amount" value={formData.chqAm} onChange={(v) => updateField('chqAm', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
 
           {/* Row 7: DISCOUNT / TDS / NET AM / CHQ NO */}
-          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10 underline font-medium tracking-normal">DISCOUNT / TDS ({(parseFloat(formData.discountPct)*100).toFixed(2)}%)</LabelCell>
+          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">DISCOUNT / TDS ({(parseFloat(formData.discountPct)*100).toFixed(2)}%)</LabelCell>
           <div className={cn("col-span-1 border-r border-b h-10 flex items-center justify-center relative", colors.border)}>
             <select 
               value={formData.discountPct}
@@ -1340,7 +1457,7 @@ Generated via TEJAS CANVASSING Terminal.`;
                 <option value={formData.discountPct}>{(parseFloat(formData.discountPct)*100).toFixed(2)}%</option>
               )}
             </select>
-            {!isManualDiscount && <span className="absolute -top-1 -right-1 w-2 h-2 bg-emerald-500 rounded-full" title="Auto-calculated" />}
+            {!isManualDiscount && <span data-html2canvas-ignore="true" className="print:hidden absolute -top-1 -right-1 w-2 h-2 bg-emerald-500 rounded-full" title="Auto-calculated" />}
           </div>
           <div className={cn("col-span-1 border-r border-b h-10 flex items-center justify-center text-xs font-mono font-black tabular-nums tracking-tight px-1 truncate text-rose-600 dark:text-rose-400", colors.border)}>
             {formatINR(formData.discountAmount)}
@@ -1353,16 +1470,27 @@ Generated via TEJAS CANVASSING Terminal.`;
           <InputCell value={formData.chqNo} onChange={(v) => updateField('chqNo', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
 
           {/* Row 8: SELLERCOM / CHQ DT */}
-          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10 underline font-medium">SELLERCOM</LabelCell>
-          <InputCell 
-            value={formData.sellerCom} 
-            onChange={(v) => updateField('sellerCom', v)} 
+          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">SELLERCOM</LabelCell>
+          <InputCell numeric
+            label="Seller commission"
+            value={sellerAmount}
+            onChange={(sellerCom) => setFormData(prev => ({ ...prev, sellerCom, sellerOnePercent: false }))}
             placeholder="0"
             className="col-span-1" 
             borderClass={colors.border} 
-            activeTextClass={parseFloat(formData.sellerCom) > 0 ? colors.textMain : "text-neutral-400 dark:text-neutral-500"} 
+            activeTextClass={parseFloat(sellerAmount) > 0 ? colors.textMain : "text-neutral-400 dark:text-neutral-500"}
           />
-          <div className={cn("col-span-2 border-r border-b h-10", colors.border)} />
+          <div className={cn("col-span-2 flex items-center gap-2 px-2 border-r border-b h-10", colors.border)}>
+            <button type="button" data-html2canvas-ignore="true"
+              aria-label="1% of gross bill for seller commission"
+              aria-pressed={!!formData.sellerOnePercent}
+              title="Apply 1% of quantity × rate. Press again to restore the manual amount."
+              onClick={() => setFormData(prev => ({ ...prev, sellerOnePercent: !prev.sellerOnePercent }))}
+              className="print:hidden rounded-md border border-teal-600 px-3 py-1.5 text-xs font-bold text-teal-800 dark:text-teal-300 aria-pressed:bg-teal-700 aria-pressed:text-white dark:aria-pressed:text-white">
+              1%
+            </button>
+            {formData.sellerOnePercent && <span data-html2canvas-ignore="true" className="print:hidden text-[11px] font-bold">1% of gross</span>}
+          </div>
           <div className={cn("col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-bold tabular-nums tracking-tight text-blue-600 dark:text-blue-400", colors.border, colors.accentBg)}>
             <span className="font-extrabold">{formatINR(formData.chqAm)}</span>
           </div>
@@ -1377,22 +1505,27 @@ Generated via TEJAS CANVASSING Terminal.`;
           </div>
 
           {/* Row 9: SHORTAGE / BANK */}
-          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10 underline font-medium text-rose-600">SHORTAGE</LabelCell>
-          <InputCell value={formData.manualShortage} onChange={(v) => updateField('manualShortage', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
+          <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">SHORTAGE</LabelCell>
+          <InputCell numeric value={formData.manualShortage} onChange={(v) => updateField('manualShortage', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <div className={cn("col-span-2 border-r border-b h-10", colors.border)} />
-          <div className={cn(
+          <div data-balance={paymentDifference > 0 ? 'excess' : paymentDifference < 0 ? 'shortage' : 'neutral'} className={cn(
             "col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-black tabular-nums tracking-tight",
             colors.border,
-            parseFloat(formData.shortageDelta) >= 0 ? "text-emerald-600 bg-emerald-500/[0.04]" : "text-rose-600 bg-rose-500/[0.04]"
+            paymentDifference > 0
+              ? "text-emerald-700 bg-emerald-50 dark:text-emerald-300 dark:bg-emerald-950/40"
+              : paymentDifference < 0
+                ? "text-rose-700 bg-rose-50 dark:text-rose-300 dark:bg-rose-950/40"
+                : "text-neutral-800 bg-neutral-50 dark:text-neutral-200 dark:bg-neutral-900"
           )}>
-            <span className="font-extrabold">{formatINR(formData.shortageDelta)}</span>
+            <span className="mr-2 text-xs font-bold">{balanceLabel}</span>
+            <span className="font-extrabold">{formatINR(displayedDifference.toFixed(2))}</span>
           </div>
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[11px]">BANK</LabelCell>
           <InputCell value={formData.bank} onChange={(v) => updateField('bank', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
 
           {/* Row 10: Q-DIFF */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">Q-DIFF</LabelCell>
-          <InputCell value={formData.qDiff} onChange={(v) => updateField('qDiff', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
+          <InputCell numeric value={formData.qDiff} onChange={(v) => updateField('qDiff', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <div className={cn("col-span-7 border-r border-b h-10", colors.border)} />
 
           {/* Row 11: TOTAL / REMARKS */}
@@ -1495,7 +1628,31 @@ Generated via TEJAS CANVASSING Terminal.`;
             </button>
           )}
         </div>
-
+        {history.length > 0 && (
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-[repeat(4,minmax(0,1fr))_auto] items-end text-xs font-bold">
+            <label>Buyer
+              <input type="search" className={filterStyle} placeholder="Buyer name" value={buyer} onChange={e => setBuyer(e.target.value)} />
+            </label>
+            <label>Seller
+              <input type="search" className={filterStyle} placeholder="Seller / miller name" value={seller} onChange={e => setSeller(e.target.value)} />
+            </label>
+            <label>Saved on
+              <input type="date" className={filterStyle} value={savedDate} onChange={e => setSavedDate(e.target.value)} />
+            </label>
+            <label>Sort by
+              <select className={filterStyle} value={sortBy} onChange={e => setSortBy(e.target.value)}>
+                <option value="newest">Newest saved</option>
+                <option value="oldest">Oldest saved</option>
+                <option value="buyer">Buyer A–Z</option>
+                <option value="buyer-desc">Buyer Z–A</option>
+                <option value="seller">Seller A–Z</option>
+                <option value="seller-desc">Seller Z–A</option>
+              </select>
+            </label>
+            <button type="button" className="p-3 text-primary" onClick={resetFilters}>Reset filters</button>
+          </div>
+        )}
+        {history.length > 0 && !visibleHistory.length && <p>No saved Pattis match these filters.</p>}
         {history.length === 0 ? (
           <div className="bg-surface-container-low/50 rounded-3xl p-12 text-center border-2 border-dashed border-outline-variant/30">
             <FileText className="w-12 h-12 text-outline-variant mx-auto mb-4" />
@@ -1503,7 +1660,7 @@ Generated via TEJAS CANVASSING Terminal.`;
           </div>
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {history.map((item) => (
+            {visibleHistory.map((item) => (
               <motion.div 
                 key={item.id}
                 whileHover={{ y: -4 }}

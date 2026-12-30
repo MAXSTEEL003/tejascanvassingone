@@ -1,8 +1,8 @@
 import { isPreviewEnvironment } from '../src/utils/previewIsolation.js';
 import crypto from "crypto";
-import { initializeApp, getApps, getApp } from "firebase/app";
-import { getFirestore, doc, getDoc, setDoc, updateDoc } from "firebase/firestore";
-import firebaseConfig from "./firebaseAppletConfig.js";
+import { getFirestore } from "firebase-admin/firestore";
+import { getFirebaseAdminApp } from "./firebaseTokenVerifier.js";
+import { isOfflinePlacedOrder } from "../src/utils/offlineOrderPolicy.js";
 import {
   initSyncRecord,
   updateSyncRecord,
@@ -12,9 +12,6 @@ import {
 } from "./supplierPortalSyncStore.js";
 import { resolveSubOrderNumber, resolveGroupedPoNumber } from "./orderNumbering.js";
 
-// Initialize Firebase client for backend Firestore access
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-const db = getFirestore(app);
 
 /**
  * Standard date parser converting "9-Nov-2026", ISO dates, or Date objects to "YYYY-MM-DD"
@@ -186,30 +183,30 @@ export async function syncPoToSupplierPortal(
     return { success: false, status: "Failed", poNumber: "", error: "Missing PO number" };
   }
 
-  // 1. Check idempotency: if already synced and not a manual retry, return existing record
-  const existingRecord = getSyncRecord(normPo);
-  if (existingRecord && existingRecord.status === "Synced" && !options?.isManualRetry) {
-    return {
-      success: true,
-      status: "Synced",
-      poNumber: normPo,
-      portalPoId: existingRecord.portalPoId,
-      message: "Order is already successfully synchronized with Keshar Kali Supplier Portal.",
-      record: existingRecord,
-    };
+  // A privileged lookup must be scoped to one PO, never a caller-supplied path.
+  if (normPo.includes("/") || normPo === "." || normPo === ".." || isOfflinePlacedOrder(null, normPo)) {
+    return { success: false, status: "Failed", poNumber: normPo, error: "Invalid or offline purchase order." };
   }
-
-  // 2. Load authentic persisted grouped PO from Firestore (Never trust browser payload)
-  let orderData: any = null;
+  const app = getFirebaseAdminApp();
+  if (!app) {
+    return { success: false, status: "Failed", poNumber: normPo, error: "Supplier sync storage unavailable." };
+  }
+  const db = getFirestore(app);
+  const orderRef = db.collection("placed_orders").doc(normPo);
+  const syncRef = db.collection("supplier_portal_sync").doc(normPo);
+  let orderData;
+  let storedRecord;
   try {
-    const snap = await getDoc(doc(db, "placed_orders", normPo));
-    if (snap.exists()) {
-      orderData = snap.data();
-    }
-  } catch (dbErr: any) {
-    console.error(`[Supplier Portal Sync] Error fetching Firestore placed_orders/${normPo}:`, dbErr);
+    const [order, sync] = await db.getAll(orderRef, syncRef);
+    orderData = order.data();
+    storedRecord = sync.data() as SupplierPortalSyncRecord | undefined;
+  } catch (err) {
+    console.error("[Supplier Portal Sync] Failed to read PO or sync state", normPo, err);
+    return { success: false, status: "Failed", poNumber: normPo, error: "Could not read supplier sync storage." };
   }
-
+  if (isOfflinePlacedOrder(orderData)) {
+    return { success: false, status: "Failed", poNumber: normPo, error: "Offline orders cannot be synced automatically." };
+  }
   if (!orderData) {
     const errMsg = `Grouped PO ${normPo} not found in Firestore placed_orders. Ensure order is placed first.`;
     const record = updateSyncRecord(normPo, {
@@ -224,8 +221,17 @@ export async function syncPoToSupplierPortal(
     return { success: false, status: "Failed", poNumber: normPo, error: errMsg, record };
   }
 
+  // A different serverless instance may have already delivered this PO.
+  const existingRecord = storedRecord || getSyncRecord(normPo);
+  if (!options?.isManualRetry && (orderData.supplierPortalSynced === true || existingRecord?.status === "Synced")) {
+    return {
+      success: true, status: "Synced", poNumber: normPo,
+      portalPoId: orderData.supplierPortalPoId ?? existingRecord?.portalPoId,
+      message: "Order already synchronized.", record: existingRecord,
+    };
+  }
   // 3. Construct receiving API payload
-  const { payload, idempotencyKey } = buildSupplierPortalPayload(orderData);
+  const { payload, idempotencyKey } = buildSupplierPortalPayload({ ...orderData, id: normPo });
   const supplierName = payload.supplierName;
 
   // Initialize or update tracking record
@@ -293,11 +299,15 @@ export async function syncPoToSupplierPortal(
         resJson = { raw: responseText };
       }
 
-      if (response.ok) {
+      if (response.ok && resJson && resJson.success !== false && !resJson.raw) {
         responseOk = true;
         break;
       } else {
         lastErrorMsg = `HTTP ${response.status}: ${resJson?.error || resJson?.message || responseText || "Unknown portal error"}`;
+        if (response.ok) {
+          lastErrorMsg = "Supplier portal did not confirm acceptance. Check the portal before retrying.";
+          break;
+        }
         // Permanent validation / auth error: do not retry
         if (response.status === 400 || response.status === 401 || response.status === 403) {
           break;
@@ -335,14 +345,18 @@ export async function syncPoToSupplierPortal(
 
     // Update Firestore sync status in dedicated collection & order document
     try {
-      await setDoc(doc(db, "supplier_portal_sync", normPo), record, { merge: true });
-      await updateDoc(doc(db, "placed_orders", normPo), {
+      const batch = db.batch();
+      batch.set(syncRef, record, { merge: true });
+      batch.update(orderRef, {
         supplierPortalSynced: true,
         supplierPortalSyncedAt: new Date().toISOString(),
         supplierPortalPoId: portalPoId,
-      }).catch(() => {});
+      });
+      await batch.commit();
     } catch (fsErr) {
-      console.warn(`[Supplier Portal Sync] Non-critical Firestore status notice:`, fsErr);
+      console.error("[Supplier Portal Sync] Accepted but status write failed", normPo, fsErr);
+      return { success: false, status: "Failed", poNumber: normPo, portalPoId,
+        error: "Supplier accepted the PO but local status is unconfirmed. Check the portal before retrying." };
     }
 
     console.log(`[Supplier Portal Sync Success] ${normPo} -> Portal PO ID: ${portalPoId}`);
@@ -369,8 +383,13 @@ export async function syncPoToSupplierPortal(
 
     // Record failure in separate Firestore collection without altering original placed order
     try {
-      await setDoc(doc(db, "supplier_portal_sync", normPo), record, { merge: true });
-    } catch {}
+      await db.runTransaction(async tx => {
+        const current = await tx.get(syncRef);
+        if (current.get("status") !== "Synced") tx.set(syncRef, record, { merge: true });
+      });
+    } catch (err) {
+      console.error("[Supplier Portal Sync] Failed to persist error status", normPo, err);
+    }
 
     return {
       success: false,

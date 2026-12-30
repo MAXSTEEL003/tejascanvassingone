@@ -1127,6 +1127,28 @@ export class NotificationReliabilityService {
         return false;
       }
 
+      // Firestore requires the complete read phase before any log, order or job write.
+      const orderPlacedLogId = `ord_placed_${sanitizeDocKey(cleanOrderId)}`;
+      const existingPlacedLog = await tx.getLog(orderPlacedLogId);
+      const emailJobId = buildEmailJobId(cleanOrderId);
+      const existingEmailJob = input.emailRequest ? await tx.getJob(emailJobId) : null;
+      const whatsappJobs = await Promise.all((input.whatsappRequests || []).map(async waReq => {
+        const subKey = getSubOrderStableKey({
+          id: waReq.subOrderId,
+          supplierSubOrderNo: waReq.supplierSubOrderNo,
+          subOrderNo: waReq.subOrderNo,
+          buyerRequestNo: waReq.buyerRequestNo,
+          orderNo: waReq.orderNo,
+          buyer: waReq.buyerName,
+          product: waReq.brand,
+          qty: waReq.qty,
+          rate: waReq.rate,
+        });
+        const waJobId = buildWhatsAppJobId(cleanOrderId, subKey);
+        const existingWaJob = await tx.getJob(waJobId);
+        return { waReq, subKey, waJobId, existingWaJob };
+      }));
+
       if (!existingOrder && input.orderSnapshot) {
         const snapMeta = resolveOrderPlacementMeta(input.orderSnapshot);
         const officialPlacedAt = snapMeta.officialPlacedAtIso || nowIso;
@@ -1149,8 +1171,6 @@ export class NotificationReliabilityService {
         }
       }
 
-      const orderPlacedLogId = `ord_placed_${sanitizeDocKey(cleanOrderId)}`;
-      const existingPlacedLog = await tx.getLog(orderPlacedLogId);
       if (!existingPlacedLog) {
         const placementMeta = resolveOrderPlacementMeta(existingOrder || input.orderSnapshot || {});
         const placedTsIso = placementMeta.officialPlacedAtIso || nowIso;
@@ -1174,8 +1194,6 @@ export class NotificationReliabilityService {
 
       // Persist durable queued Email job if provided and not yet existing
       if (input.emailRequest) {
-        const emailJobId = buildEmailJobId(cleanOrderId);
-        const existingEmailJob = await tx.getJob(emailJobId);
         if (!existingEmailJob) {
           tx.setJobMerge(emailJobId, {
             id: emailJobId,
@@ -1208,20 +1226,7 @@ export class NotificationReliabilityService {
       }
 
       // Persist durable queued WhatsApp jobs for each recipient
-      for (const waReq of input.whatsappRequests || []) {
-        const subKey = getSubOrderStableKey({
-          id: waReq.subOrderId,
-          supplierSubOrderNo: waReq.supplierSubOrderNo,
-          subOrderNo: waReq.subOrderNo,
-          buyerRequestNo: waReq.buyerRequestNo,
-          orderNo: waReq.orderNo,
-          buyer: waReq.buyerName,
-          product: waReq.brand,
-          qty: waReq.qty,
-          rate: waReq.rate,
-        });
-        const waJobId = buildWhatsAppJobId(cleanOrderId, subKey);
-        const existingWaJob = await tx.getJob(waJobId);
+      for (const { waReq, subKey, waJobId, existingWaJob } of whatsappJobs) {
         if (!existingWaJob) {
           tx.setJobMerge(waJobId, {
             id: waJobId,
