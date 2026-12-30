@@ -35,7 +35,8 @@ interface PattiFormData {
   lhRate?: string;
   discountPct: string; // Selected %
   discountAmount: string; // B7
-  sellerCom: string; // B8
+  sellerCom: string; // Manual amount
+  sellerOnePercent?: boolean;
   manualShortage: string; // B9
   qDiff: string; // B10
   expensesSum: string; // B11
@@ -186,6 +187,7 @@ export default function PattiView() {
           lorrySmall: String(prefill.lorrySmall || '0'),
           discountPct: String(prefill.discountPct || '0'),
           discountAmount: String(prefill.discountAmount || '0'),
+          sellerOnePercent: false,
           sellerCom: (prefill.sellerCom && parseFloat(prefill.sellerCom) > 0) ? String(prefill.sellerCom) : '0',
           manualShortage: String(prefill.manualShortage || '0'),
           qDiff: String(prefill.qDiff || '0'),
@@ -257,6 +259,11 @@ export default function PattiView() {
     }
   }[printColorMode];
 
+  // One percent of the gross bill, rounded to the nearest paise.
+  const gross = (parseFloat(formData.rateQty) || 0) * (parseFloat(formData.rateRate) || 0);
+  const sellerAmount = formData.sellerOnePercent
+    ? (Math.round(gross + gross * Number.EPSILON) / 100).toFixed(2)
+    : formData.sellerCom;
   const lhRate = formData.lhRate || '';
   const useRate = !!lhRate && lhRate !== '.';
   const hire = (parseFloat(formData.rateQty) || 0) * Number(lhRate);
@@ -266,9 +273,7 @@ export default function PattiView() {
 
   useEffect(() => {
     // 1. Calculate Amount (E5)
-    const qty = parseFloat(formData.rateQty) || 0;
-    const rate = parseFloat(formData.rateRate) || 0;
-    const amount = qty * rate;
+    const amount = gross;
 
     // 2. Calculate Days Difference for Auto-Discount
     let autoPct = 0;
@@ -291,7 +296,7 @@ export default function PattiView() {
 
     // 3. Calculate Expenses Sum
     const l = parseFloat(hireAmount) || 0;
-    const s = parseFloat(formData.sellerCom) || 0;
+    const s = parseFloat(sellerAmount) || 0;
     const ms = parseFloat(formData.manualShortage) || 0;
     const q = parseFloat(formData.qDiff) || 0;
     const expensesSum = l + discountAmount + s + ms + q;
@@ -324,7 +329,7 @@ export default function PattiView() {
         shortageDelta: delta.toFixed(2)
       };
     });
-  }, [formData.rateQty, formData.rateRate, formData.arrivalDt, formData.chqDt, hireAmount, formData.sellerCom, formData.manualShortage, formData.qDiff, formData.chqAm, formData.discountPct, isManualDiscount]);
+  }, [formData.rateQty, formData.rateRate, formData.arrivalDt, formData.chqDt, hireAmount, sellerAmount, formData.manualShortage, formData.qDiff, formData.chqAm, formData.discountPct, isManualDiscount]);
 
   const updateField = (field: string, value: string) => {
     setFormData(prev => ({ ...prev, [field]: value }));
@@ -367,7 +372,7 @@ DEDUCTIONS & EXPENSES
 -------------------------------------------
 Lorry Hire: ${useRate ? (formData.rateQty || '0') + ' × ₹' + lhRate + ' = ' : ''}₹${(parseFloat(hireAmount) || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
 Discount   : ₹${parseFloat(formData.discountAmount).toLocaleString('en-IN', { minimumFractionDigits: 2 })} (${(parseFloat(formData.discountPct) * 100).toFixed(0)}%)
-Seller Com : ${parseFloat(formData.sellerCom) > 0 ? `₹${parseFloat(formData.sellerCom).toLocaleString('en-IN', { minimumFractionDigits: 2 })}` : '-'}
+Seller Com : ${parseFloat(sellerAmount) > 0 ? `₹${parseFloat(sellerAmount).toLocaleString('en-IN', { minimumFractionDigits: 2 })}` : '-'}
 Shortage   : ₹${parseFloat(formData.manualShortage).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
 Q-Diff     : ₹${parseFloat(formData.qDiff).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
 -------------------------------------------
@@ -1316,7 +1321,7 @@ Generated via TEJAS CANVASSING Terminal.`;
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10">RATE / QTY</LabelCell>
           <InputCell label="Patti quantity" value={formData.rateQty} onChange={(v) => updateField('rateQty', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-xs font-bold">X</LabelCell>
-          <InputCell value={formData.rateRate} onChange={(v) => updateField('rateRate', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
+          <InputCell label="Patti rate" value={formData.rateRate} onChange={(v) => updateField('rateRate', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
           <div className={cn("col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-black tabular-nums tracking-tight", colors.border, colors.accentBg)}>
             <span className="text-blue-700 dark:text-blue-300 font-extrabold">{formatINR(formData.rateAmount)}</span>
           </div>
@@ -1379,14 +1384,25 @@ Generated via TEJAS CANVASSING Terminal.`;
           {/* Row 8: SELLERCOM / CHQ DT */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10 underline font-medium">SELLERCOM</LabelCell>
           <InputCell 
-            value={formData.sellerCom} 
-            onChange={(v) => updateField('sellerCom', v)} 
+            label="Seller commission"
+            value={sellerAmount}
+            onChange={(sellerCom) => setFormData(prev => ({ ...prev, sellerCom, sellerOnePercent: false }))}
             placeholder="0"
             className="col-span-1" 
             borderClass={colors.border} 
-            activeTextClass={parseFloat(formData.sellerCom) > 0 ? colors.textMain : "text-neutral-400 dark:text-neutral-500"} 
+            activeTextClass={parseFloat(sellerAmount) > 0 ? colors.textMain : "text-neutral-400 dark:text-neutral-500"}
           />
-          <div className={cn("col-span-2 border-r border-b h-10", colors.border)} />
+          <div className={cn("col-span-2 flex items-center gap-2 px-2 border-r border-b h-10", colors.border)}>
+            <button type="button" data-html2canvas-ignore="true"
+              aria-label="1% of gross bill for seller commission"
+              aria-pressed={!!formData.sellerOnePercent}
+              title="Apply 1% of quantity × rate. Press again to restore the manual amount."
+              onClick={() => setFormData(prev => ({ ...prev, sellerOnePercent: !prev.sellerOnePercent }))}
+              className="print:hidden rounded-md border border-teal-600 px-3 py-1.5 text-xs font-bold text-teal-800 dark:text-teal-300 aria-pressed:bg-teal-700 aria-pressed:text-white dark:aria-pressed:text-white">
+              1%
+            </button>
+            {formData.sellerOnePercent && <span className="text-[11px] font-bold">1% of gross</span>}
+          </div>
           <div className={cn("col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-bold tabular-nums tracking-tight text-blue-600 dark:text-blue-400", colors.border, colors.accentBg)}>
             <span className="font-extrabold">{formatINR(formData.chqAm)}</span>
           </div>
