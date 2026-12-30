@@ -264,6 +264,8 @@ export default function PattiView() {
   const sellerAmount = formData.sellerOnePercent
     ? (Math.round(gross + gross * Number.EPSILON) / 100).toFixed(2)
     : formData.sellerCom;
+  // A zero cheque is the initial, unsettled state. Colour only actual payments.
+  const paymentDifference = Number(formData.chqAm) > 0 ? Number(formData.shortageDelta) : 0;
   const lhRate = formData.lhRate || '';
   const useRate = !!lhRate && lhRate !== '.';
   const hire = (parseFloat(formData.rateQty) || 0) * Number(lhRate);
@@ -1350,7 +1352,7 @@ Generated via TEJAS CANVASSING Terminal.`;
             <span className="font-extrabold">{formatINR(formData.expensesSum)}</span>
           </div>
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-1 text-[11px]">CHQ AM</LabelCell>
-          <InputCell value={formData.chqAm} onChange={(v) => updateField('chqAm', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
+          <InputCell label="Cheque amount" value={formData.chqAm} onChange={(v) => updateField('chqAm', v)} className="col-span-1" borderClass={colors.border} activeTextClass={colors.textMain} />
 
           {/* Row 7: DISCOUNT / TDS / NET AM / CHQ NO */}
           <LabelCell borderClass={colors.border} bgClass={colors.labelBg} className="col-span-2 h-10 underline font-medium tracking-normal">DISCOUNT / TDS ({(parseFloat(formData.discountPct)*100).toFixed(2)}%)</LabelCell>
@@ -1423,7 +1425,11 @@ Generated via TEJAS CANVASSING Terminal.`;
           <div className={cn(
             "col-span-3 border-r border-b h-10 flex items-center justify-center px-2 text-sm font-mono font-black tabular-nums tracking-tight",
             colors.border,
-            parseFloat(formData.shortageDelta) >= 0 ? "text-emerald-600 bg-emerald-500/[0.04]" : "text-rose-600 bg-rose-500/[0.04]"
+            paymentDifference > 0
+              ? "text-emerald-700 bg-emerald-50 dark:text-emerald-300 dark:bg-emerald-950/40"
+              : paymentDifference < 0
+                ? "text-rose-700 bg-rose-50 dark:text-rose-300 dark:bg-rose-950/40"
+                : "text-neutral-800 bg-neutral-50 dark:text-neutral-200 dark:bg-neutral-900"
           )}>
             <span className="font-extrabold">{formatINR(formData.shortageDelta)}</span>
           </div>
