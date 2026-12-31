@@ -99,8 +99,6 @@ import {
 import { perfMark, perfStart, perfEnd } from '../utils/perfMonitor';
 import PageFallback from '../components/PageFallback';
 
-const BUYER_PROFILES: Record<string, { address: string; gstin: string; phone: string; email: string }> = {};
-
 const SUPPLIER_PROFILES: Record<string, { name: string; contact: string; email: string; phone: string; gstin: string; address: string }> = {};
 
 const getSupplierProfile = (supplierName: string) => {
@@ -163,23 +161,6 @@ const getSupplierProfile = (supplierName: string) => {
   };
 };
 
-const getBuyerProfile = (buyerName: string) => {
-  const norm = (buyerName || '').trim().toUpperCase()
-    .replace(/\s*\(LLC\)/gi, '')
-    .replace(/\.$/, '');
-    
-  if (BUYER_PROFILES[norm]) {
-    return BUYER_PROFILES[norm];
-  }
-  
-  for (const k of Object.keys(BUYER_PROFILES)) {
-    if (norm.includes(k) || k.includes(norm)) {
-      return BUYER_PROFILES[k];
-    }
-  }
-
-  return resolveBuyerProfile(buyerName);
-};
 
 const formatDateLong = (dateStr: string | any): string => {
   if (!dateStr) {
@@ -4378,7 +4359,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
             const emailHtml = generateSupplierPOEmailHtml(supplierName, poOrder, subOrders);
             const textContent = `Tejas Canvassing\nBangalore\n\nDear ${supplierName.toUpperCase()},\n\nToday's orders:\n\n` + 
               subOrders.map((s: any) => {
-                const profile = getBuyerProfile(s.buyer);
+                const profile = resolveBuyerProfile(s.buyer);
                 return `- ${s.buyer} (${s.product || 'KESHAR KALI'}): ${s.qty} QTLS @ Rate ${s.rate || 8000}\n  Address: ${profile.address}\n  GSTIN: ${profile.gstin} | Phone: ${profile.phone}${profile.email ? ` | Email: ${profile.email}` : ''}${s.remarks ? `\n  Remarks: ${s.remarks}` : ''}\n  Loading days: ${s.loadingDays !== undefined ? s.loadingDays : 0} | Unloading point: ${s.unloadingPoint || 'shop'}`;
               }).join('\n\n');
             
