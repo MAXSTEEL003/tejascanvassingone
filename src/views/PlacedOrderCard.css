@@ -25,27 +25,27 @@
 }
 .dark .po-card {
   color-scheme: dark;
-  --line: #c1d4ff26;
-  --muted: #c0c9db;
-  --panel: #252c3b;
-  --surface: #161b26;
+  --line: #ffffff24;
+  --muted: #c6c6c6;
+  --panel: #232323;
+  --surface: #101010;
   --red: #ff98a5;
   --blue: #87baff;
   --green: #76dfb2;
   --amber: #ffcb7a;
   --purple: #c3a6ff;
-  --ink: #f5f7fc;
+  --ink: #f5f5f5;
   background:
-    linear-gradient(155deg, #1e2432, var(--surface) 46%) padding-box,
+    linear-gradient(155deg, #171717, var(--surface) 46%) padding-box,
     linear-gradient(125deg, #ff879d99, #ac95ff55 38%, #71baff99 75%, #dfacff75) border-box;
-  box-shadow: 0 8px 24px #0003, 0 0 16px #779aff12;
+  box-shadow: 0 8px 24px #0003, 0 0 16px #ffffff08;
 }
 .dark .po-buyers {
-  background: #101520;
+  background: #080808;
   box-shadow: inset 0 0 0 1px var(--line);
 }
 .dark .po-buyers span, .dark .po-id .po-date {
-  background: #293144;
+  background: #242424;
   color: var(--ink);
   box-shadow: inset 0 0 0 1px var(--line);
 }
@@ -61,7 +61,7 @@
   box-shadow: inset 0 0 0 1px #ff819639;
 }
 .dark .po-line:hover {
-  background: #99bcff09;
+  background: #ffffff09;
 }
 .dark .po-grid .po-rate { background: #203758; color: #a5ceff; }
 .dark .po-grid .po-brand { color: #d1baff; }
