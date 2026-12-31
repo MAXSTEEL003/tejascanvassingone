@@ -52,7 +52,6 @@ import {
   ArrowLeft,
   ArrowRight,
   RefreshCw,
-  Activity,
   Plus,
   PlusCircle,
   RotateCcw,
@@ -77,7 +76,6 @@ import { collection, getDocsFromServer, onSnapshot, query, where } from 'firebas
 import { getVerifiedUserRole, getValidAuthToken } from '../lib/auth';
 import { formatDateDisplay } from '../utils/dateUtils';
 import { generateSupplierPOEmailHtml, generateSupplierPOA4PrintHtml, printPoDocument, resolveBuyerProfile, formatPoDate, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
-import EmailTrackingModal from '../components/EmailTrackingModal';
 import { dispatchPurchaseOrderEmail } from '../services/poEmailClient';
 import { dispatchOrderPlacedWhatsApp } from '../lib/whatsapp';
 import { retryDurableOrderNotifications } from '../services/durableNotificationClient';
@@ -824,7 +822,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
 
   // Email Tracking states (Section 7, 10)
   const [selectedBuyerForLedger, setSelectedBuyerForLedger] = useState<string | null>(null);
-  const [selectedOrderForTracking, setSelectedOrderForTracking] = useState<any | null>(null);
   const [selectedOrderForPortalSync, setSelectedOrderForPortalSync] = useState<any | null>(null);
   const [trackingRecordMap, setTrackingRecordMap] = useState<Record<string, any>>({});
   const [orderSearch, setOrderSearch] = useState<string>(() => typeof location.state?.orderSearch === 'string' ? location.state.orderSearch : '');
@@ -3764,19 +3761,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                         View / Edit PO
                       </button>
                         
-                      {/* PO Email Tracking Modal trigger */}
-                      <button 
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setSelectedOrderForTracking(order);
-                        }}
-                        className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-500/[0.08] hover:bg-blue-500/[0.18] rounded-lg text-[10px] font-black uppercase tracking-wider transition-all text-blue-700 dark:text-blue-300 border border-blue-500/25 cursor-pointer shadow-2xs"
-                        data-tone="blue" title="View PO Email dispatch status, Gmail message IDs, and Supplier Acknowledgement audit timeline"
-                      >
-                        <Activity className="w-3.5 h-3.5" />
-                        Track Email
-                      </button>
-
                       {/* Direct Print A4 PO for filing */}
                       <button 
                         onClick={(e) => handleOpenA4Preview(order, e)}
@@ -5925,21 +5909,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       </AnimatePresence>,
       document.body
     )}
-
-      {selectedOrderForTracking && (
-        <Suspense fallback={null}>
-          <EmailTrackingModal
-            order={selectedOrderForTracking}
-            onRetry={() => {
-              setSelectedOrderForTracking(null);
-              return handleRetryEmail(selectedOrderForTracking);
-            }}
-            isOpen={Boolean(selectedOrderForTracking)}
-            onClose={() => setSelectedOrderForTracking(null)}
-            onRefresh={fetchTrackingRecords}
-          />
-        </Suspense>
-      )}
 
       {selectedOrderForPortalSync && (
         <Suspense fallback={null}>

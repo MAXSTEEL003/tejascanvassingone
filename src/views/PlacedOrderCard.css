@@ -161,7 +161,7 @@
 .po-request summary::after { content: '⌄'; margin-left: 4px; color: var(--muted); }
 .po-request:not([open]) summary:focus-visible::after { content: attr(title); display: block; font-size: 12px; }
 .po-quantity {
-  color: var(--blue);
+  color: var(--red);
   font-weight: 700;
   font-size: clamp(16px, 1.5cqi, 19px);
   letter-spacing: -.02em;
@@ -172,8 +172,8 @@
   margin-top: 3px;
   padding: 2px 7px;
   border-radius: 6px;
-  background: color-mix(in srgb, var(--amber) 11%, var(--surface));
-  color: var(--amber);
+  background: color-mix(in srgb, var(--blue) 11%, var(--surface));
+  color: var(--blue);
   font-size: 14px;
   font-weight: 650;
 }
