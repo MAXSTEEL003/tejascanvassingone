@@ -23,6 +23,7 @@ export function normalizeManualWhatsAppPhone(value?: string | number): string {
   const text = String(value ?? '').trim();
   if (!/^\+?[\d\s().-]+$/.test(text)) return '';
   const digits = text.replace(/\D/g, '');
+  if (text.startsWith('+') && !/^91[6-9]\d{9}$/.test(digits)) return '';
   const match = /^(?:91|0)?([6-9]\d{9})$/.exec(digits);
   return match ? `91${match[1]}` : '';
 }
@@ -75,22 +76,44 @@ export function bindManualBuyer(
   deletedIds: readonly string[] = [],
 ) {
   if (!isManualOrder(line) || line.whatsappRecipientBuyer) return line;
+  const contact = lookupBuyerContact(line, buyers, deletedIds);
+  if (!contact || contact.shared) return line;
+  const { phone, key } = contact;
+  return { ...line, phone: phone.slice(2), whatsappRecipientBuyer: key };
+}
+
+
+// A shared number may be displayed for explicit review, never auto-bound.
+export function savedRetryContact(
+  line: OrderRecipient & { buyerId?: string },
+  buyers: readonly RegisteredBuyer[],
+  deletedIds: readonly string[] = [],
+) {
+  return lookupBuyerContact(line, buyers.map(b => /^buyer$/i.test(b.type || '') ? { ...b, type: 'buyers' } : b), deletedIds);
+}
+
+function lookupBuyerContact(
+  line: OrderRecipient & { buyerId?: string },
+  buyers: readonly RegisteredBuyer[],
+  deletedIds: readonly string[] = [],
+) {
+  if (!isManualOrder(line)) return null;
   const key = buyerRecipientKey(line.buyer);
   const idKey = (value?: string) => String(value || '').trim().replace(/^#/, '');
   const matches = buyers.filter(b => buyerRecipientKey(b.name) === key &&
     (!line.buyerId || idKey(line.buyerId) === idKey(b.id)));
-  if (!key || matches.length !== 1) return line;
+  if (!key || matches.length !== 1) return null;
   const buyer = matches[0];
   const id = idKey(buyer.id);
   if (!id || (buyer.type && buyer.type !== 'buyers') || (!buyer.type && !/^BUY-/i.test(id))
     || buyer.deleted || buyer.isDeleted || buyer.isArchived
     || (buyer.status && buyer.status.trim().toLowerCase() !== 'active')
-    || deletedIds.some(x => idKey(x).toLowerCase() === id.toLowerCase())) return line;
-  const phone = manualWebRecipient(line, buyers);
-  if (!phone || buyers.some(other => other !== buyer && normalizeManualWhatsAppPhone(other.phone) === phone)) return line;
-  return { ...line, phone: phone.slice(2), whatsappRecipientBuyer: key };
+    || deletedIds.some(x => idKey(x).toLowerCase() === id.toLowerCase())) return null;
+  const phone = manualWebRecipient({ ...line, phone: '', whatsappRecipientBuyer: '' }, buyers);
+  if (!phone) return null;
+  const shared = buyers.some(other => other !== buyer && normalizeManualWhatsAppPhone(other.phone) === phone);
+  return { id, key, phone, shared };
 }
-
 
 // Resolve only missing bindings. Never use a legacy account phone as a buyer contact.
 export function resolveRetryBuyer(
@@ -104,12 +127,14 @@ export function resolveRetryBuyer(
 
 // Merge contacts into the latest snapshot without replacing concurrent business edits.
 export function retryContactFields(
-  current: any, before: any[], reviewed: any[], keyOf: (line: any) => string,
+  current: any, before: any[], reviewed: any[], keyOf: (line: any) => string, targetKey?: string,
 ) {
   if (!current || current.isArchived || current.isDeleted || before.length !== reviewed.length) return null;
   const grouped = Array.isArray(current.originalOrders) && current.originalOrders.length > 0;
   const rows: any[] = grouped ? current.originalOrders : [current];
-  if (rows.length !== before.length) return null;
+  if (targetKey) {
+    if (before.length !== 1 || keyOf(before[0]) !== targetKey) return null;
+  } else if (rows.length !== before.length) return null;
   const updated = [...rows];
   for (const [index, old] of before.entries()) {
     const key = keyOf(old);
@@ -120,7 +145,7 @@ export function retryContactFields(
       || row.buyerId !== old.buyerId || isManualOrder(row) !== isManualOrder(old)
       || (row.phone ?? '') !== (old.phone ?? '')
       || row.whatsappRecipientBuyer !== old.whatsappRecipientBuyer) return null;
-    if (!isManualOrder(old) || getManualWhatsAppRecipient(old)) continue;
+    if (!targetKey && (!isManualOrder(old) || getManualWhatsAppRecipient(old))) continue;
     const phone = getManualWhatsAppRecipient(reviewed[index]);
     if (!phone || buyerRecipientKey(reviewed[index].buyer) !== buyerRecipientKey(row.buyer)) return null;
     const contact = { phone: phone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(row.buyer) };

@@ -1,3 +1,5 @@
+import { openSavedWhatsApp } from '../services/whatsAppDirectory';
+import { buyerRecipientKey } from '../utils/manualOrderWhatsApp';
 import { isIsolatedFirebaseProject } from '../lib/firebaseAppletConfig';
 import { fetchOperations } from '../lib/auth';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
@@ -946,7 +948,7 @@ export default function MillerUpdatesView() {
         id: s.id,
         name: s.name,
         code: s.code || '',
-        phone: s.phone || profile.phone || '',
+        phone: s.phone || '',
         email: s.email || profile.email || '',
         address: profile.address || '',
         orders: [],
@@ -962,9 +964,8 @@ export default function MillerUpdatesView() {
     orders.forEach(order => {
       const supplier = String(order.supplier || order.millerName || '').trim();
       if (!supplier) return;
-      const normSup = normalizeSupplier(supplier);
       for (const [key, millObj] of millsMap.entries()) {
-        if (normalizeSupplier(key) === normSup || key.includes(normSup) || normSup.includes(key)) {
+        if (buyerRecipientKey(key) === buyerRecipientKey(supplier)) {
           millObj.orders.push(order);
           const oTime = new Date(order.date || order.createdAt || Date.now()).getTime();
           if (oTime > millObj.lastActivityTime) {
@@ -1034,8 +1035,7 @@ export default function MillerUpdatesView() {
 
   const currentMill = useMemo(() => {
     if (!selectedMillName) return millersDirectory[0] || null;
-    const norm = normalizeSupplier(selectedMillName);
-    return millersDirectory.find(m => normalizeSupplier(m.name) === norm) || millersDirectory[0] || null;
+    return millersDirectory.find(m => buyerRecipientKey(m.name) === buyerRecipientKey(selectedMillName)) || null;
   }, [selectedMillName, millersDirectory]);
 
   const filteredMillersForChat = useMemo(() => {
@@ -1208,14 +1208,15 @@ export default function MillerUpdatesView() {
   };
 
   const handleOpenWhatsApp = () => {
-    if (!currentMill?.phone) {
-      alert(`No phone number configured for ${currentMill?.name || 'this mill'}.`);
+    if (!currentMill) return;
+    const name = currentMill.name;
+    const matches = getRegisteredSuppliers().filter(s => buyerRecipientKey(s.name) === buyerRecipientKey(name));
+    if (matches.length !== 1 || matches[0].id !== currentMill.id) {
+      alert('Check the selected mill in Supplier Details before opening WhatsApp.');
       return;
     }
-    const cleanPhone = currentMill.phone.replace(/[^0-9]/g, '');
-    const phoneWithCountry = cleanPhone.startsWith('91') ? cleanPhone : `91${cleanPhone}`;
-    const defaultText = encodeURIComponent(`Namaste ${currentMill.name}, updates regarding pending purchase orders from Tejas Canvassing.`);
-    window.open(`https://wa.me/${phoneWithCountry}?text=${defaultText}`, '_blank');
+    const text = encodeURIComponent(`Namaste ${name}, updates regarding pending purchase orders from Tejas Canvassing.`);
+    void openSavedWhatsApp({ kind: 'supplier', name, id: currentMill.id }, text);
   };
 
   return (

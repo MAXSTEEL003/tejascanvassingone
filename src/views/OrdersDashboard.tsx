@@ -1,20 +1,22 @@
+import { requiresReview, rememberBuyerContacts } from '../services/whatsAppConfirmations';
+import { buyerTarget, sameContact, type SavedContact } from '../utils/whatsAppDirectory';
+import { fetchWhatsAppDirectory, confirmContact, openSavedWhatsApp } from '../services/whatsAppDirectory';
 import { loadBuyerPayments } from '../lib/loadBuyerPayments';
 import { AlreadyPlacedError, createManualRequest, placeGroup } from '../lib/orderPlacement';
 import React, { useState, useEffect, useMemo, Suspense } from 'react';
 import { ShoppingCart, TrendingUp, Activity, ChevronRight, MoreVertical, Package, Truck, AlertCircle, Search, Filter, CheckCircle2, ChevronDown, ChevronUp, Plus, PlusCircle, X, Lock, CreditCard, RefreshCw, Trash2, Loader2, Clock, History, Eye, ArrowUpRight, Archive, Copy, MessageSquare, User, Inbox, Check, Edit3, Calendar } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { cn, formatINR, getRegisteredBuyers, getRegisteredSuppliers, getPrimaryRegisteredSupplier, sanitizeSupplierName, removeDeletedPlacedOrderId } from '../lib/utils';
+import { cn, formatINR, getRegisteredSuppliers, getPrimaryRegisteredSupplier, sanitizeSupplierName, removeDeletedPlacedOrderId } from '../lib/utils';
 import { Link, useNavigate } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
 import { auth, getCollectionDocs, seedCollectionCache, setCollectionDoc, deleteCollectionDoc, invalidateCollectionCache, db, runPlacedOrderTransaction, waitForAuthenticatedFirebaseUser, classifyFirestoreError } from '../lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard } from '../utils/orderNotificationMerge';
 import { ensureOrderHasPermanentSubOrderIds } from '../utils/poLedgerLinkage';
-import { getDocsFromServer, doc, deleteDoc, collection, onSnapshot, query, where } from 'firebase/firestore';
+import { doc, deleteDoc, collection, onSnapshot, query, where } from 'firebase/firestore';
 import ManualOrderForm from '../components/ManualOrderForm';
 import { isIsolatedFirebaseProject } from '../lib/firebaseAppletConfig';
-import { getVerifiedUserRole } from '../lib/auth';
-import { bindManualBuyer, manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
+import { bindManualBuyer, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
 import {
   invalidateOperationalOrdersCache,
   generateRandomPoNumber,
@@ -59,9 +61,6 @@ const BUYER_PROFILES_LOOKUP: Record<string, { email: string; phone: string }> = 
   'VISION STORES': { email: 'visionstores@gmail.com', phone: '9945351166' },
 };
 
-
-const dashboardDraftPhone = (order: Parameters<typeof manualWebRecipient>[0]) =>
-  manualWebRecipient(order, getVerifiedUserRole() === 'admin' ? getRegisteredBuyers() : []);
 
 const resolveBuyerProfile = (buyerName: string) => {
   const norm = (buyerName || '').trim().toUpperCase()
@@ -1903,21 +1902,37 @@ export default function OrdersDashboard() {
       return;
     }
 
-    // A suggested number is a snapshot. Recheck it before enabling automatic dispatch.
-    let selected = sourceOrders.map(o => o.whatsappDirectorySuggested
-      ? { ...o, phone: '', whatsappRecipientBuyer: '' } : o);
-    if (selected.some(o => isManualOrder(o) && !o.whatsappRecipientBuyer)) {
-      try {
-        const snapshot = await getDocsFromServer(collection(db, 'stakeholders'));
-        const cloud = snapshot.docs.map(d => ({ ...d.data(), id: d.data().id || d.id }));
-        const ids = new Set(cloud.map(b => String(b.id).replace(/^#/, '')));
-        const registry = [...cloud, ...merchantsDirectory.filter(b => !ids.has(String(b.id).replace(/^#/, '')))];
-        const deleted = JSON.parse(localStorage.getItem('deleted_stakeholder_ids') || '[]');
-        selected = selected.map(o => ({ ...o, ...bindManualBuyer(o, registry, deleted) }));
-      } catch {
-        // Never auto-send to a cached profile when the registry cannot be checked.
-      }
+    // Confirm a shared or changed number once per buyer. A rejection skips WhatsApp only.
+    const approved = new Map<string, SavedContact | null>();
+    let lookup: Awaited<ReturnType<typeof fetchWhatsAppDirectory>> | undefined;
+    try {
+      lookup = await fetchWhatsAppDirectory();
+    } catch {
+      // Placement and email can continue without a verified WhatsApp recipient.
     }
+    const contacts = sourceOrders.map(o => lookup?.(buyerTarget(o)));
+    const groups = new Map<string, { contact: SavedContact; phones: unknown[] }>();
+    contacts.forEach((contact, index) => {
+      if (!contact) return;
+      const group = groups.get(contact.id) || { contact, phones: [] };
+      group.phones.push(sourceOrders[index].phone);
+      groups.set(contact.id, group);
+    });
+    const reviews = await Promise.all([...groups.values()].map(async ({ contact, phones }) => ({
+      contact, required: await requiresReview(contact, phones),
+    })));
+    const confirmed = new Set<string>();
+    for (const { contact, required } of reviews) {
+      const ok = !required || confirmContact(contact,
+        'Send WhatsApp and remember this number for this buyer’s future orders? Cancel skips WhatsApp for this buyer.');
+      if (ok && required) confirmed.add(contact.id);
+      approved.set(contact.id, ok ? contact : null);
+    }
+    const selected = sourceOrders.map((o, index) => {
+      const contact = contacts[index];
+      const phone = contact ? approved.get(contact.id)?.phone || '' : '';
+      return { ...o, phone: phone.slice(2), whatsappRecipientBuyer: phone ? buyerRecipientKey(o.buyer) : '', whatsappDirectorySuggested: false };
+    });
 
     // Create the grouped order summary with confidential random Grouped PO reference e.g. TC-K8M492
     const batchId = generateRandomPoNumber();
@@ -1970,15 +1985,7 @@ export default function OrdersDashboard() {
     const buyerProfiles = uniqueBuyers.map(b => {
       const prof = resolveBuyerProfile(b);
       const matchedOrder = selected.find(s => (s.buyer || '').trim().toLowerCase() === b.trim().toLowerCase());
-      if (matchedOrder && isManualOrder(matchedOrder)) {
-        return { name: b, email: prof.email || '', phone: getManualWhatsAppRecipient(matchedOrder) };
-      }
-      const orderPhone = (matchedOrder?.phone || '').replace(/[^0-9]/g, '');
-      const rawFinalPhone = (orderPhone && orderPhone.length >= 10 && !orderPhone.startsWith('000') && orderPhone !== '9845012345' && orderPhone !== '9845000000')
-        ? orderPhone
-        : (prof.phone || '').replace(/[^0-9]/g, '');
-      const cleanPhone = rawFinalPhone.length >= 10 ? `91${rawFinalPhone.slice(-10)}` : '';
-      return { name: b, email: prof.email || '', phone: cleanPhone };
+      return { name: b, email: prof.email || '', phone: matchedOrder ? getManualWhatsAppRecipient(matchedOrder) : '' };
     });
 
     const [{ generateSupplierPOEmailHtml, resolveSupplierProfile, isAuthenticSupplierEmail }, { dispatchOrderPlacedWhatsApp, sanitizeBrandName }, { triggerDurableOrderNotifications }] = await Promise.all([
@@ -2135,24 +2142,20 @@ export default function OrdersDashboard() {
     const adminRawPhone = (typeof window !== 'undefined' ? localStorage.getItem('userPhone') : '')?.replace(/[^0-9]/g, '');
     const adminTargetPhone = adminRawPhone && adminRawPhone.length >= 10 ? `91${adminRawPhone.slice(-10)}` : '';
 
+    // Re-read after placement and confirmations. Never dispatch a stale approval.
+    const fresh = approved.size ? await fetchWhatsAppDirectory().catch(() => null) : null;
+    const verified = new Map<string, SavedContact>();
     const durableWaRequests = enrichedSelected.map((subOrder: any) => {
       const subBuyer = (subOrder.buyer || '').trim();
-      const prof = resolveBuyerProfile(subBuyer);
-      const orderPhoneDigits = (subOrder.phone || '').replace(/[^0-9]/g, '');
-      const profPhoneDigits = (prof.phone || '').replace(/[^0-9]/g, '');
+      const current = fresh?.(buyerTarget(subOrder));
+      const prior = current && approved.get(current.id);
+      const targetPhone = current && prior && sameContact(current, prior) &&
+        getManualWhatsAppRecipient(subOrder) === current.phone ? current.phone : '';
 
-      let targetPhone = '';
-      if (orderPhoneDigits.length >= 10 && !orderPhoneDigits.startsWith('000') && orderPhoneDigits !== '9845012345' && orderPhoneDigits !== '9845000000') {
-        targetPhone = `91${orderPhoneDigits.slice(-10)}`;
-      } else if (profPhoneDigits.length >= 10 && !profPhoneDigits.startsWith('000')) {
-        targetPhone = `91${profPhoneDigits.slice(-10)}`;
-      }
-
+      if (targetPhone && current && confirmed.has(current.id)) verified.set(current.id, current);
       const itemBrand = sanitizeBrandName(subOrder.product || subOrder.brand);
       const itemQty = String(parseFloat(String(subOrder.qty || '')) || subOrder.qty || '');
       const itemRate = String(parseFloat(String(subOrder.rate || '')) || subOrder.rate || '');
-
-      if (isManualOrder(subOrder)) targetPhone = getManualWhatsAppRecipient(subOrder);
 
       return {
         to: targetPhone,
@@ -2168,6 +2171,8 @@ export default function OrdersDashboard() {
         orderNo: subOrder.orderNo,
       };
     }).filter((request: { to: string }) => Boolean(request.to));
+
+    if (verified.size) await rememberBuyerContacts([...verified.values()]);
 
     if (!isIsolatedFirebaseProject && adminTargetPhone && enrichedSelected.length > 0) {
       const lead = enrichedSelected[0];
@@ -2212,7 +2217,7 @@ export default function OrdersDashboard() {
       const emailMessageId = emailOutcome?.messageId || undefined;
 
       const updatedSubOrders = enrichedSelected.map((sub: any) => {
-        if (isManualOrder(sub) && !getManualWhatsAppRecipient(sub)) {
+        if (!durableWaRequests.some((request: any) => request.supplierSubOrderNo === sub.supplierSubOrderNo)) {
           return { ...sub, whatsappStatus: 'Failed', whatsappSent: false, whatsappError: missingManualWhatsAppRecipient };
         }
         const subKey = getSubOrderStableKey(sub);
@@ -2640,17 +2645,8 @@ export default function OrdersDashboard() {
                                     type="button"
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      const phone = ord.phone || '';
-                                      const clean = phone.replace(/\D/g, '');
-                                      const target = clean.length === 10 ? `91${clean}` : clean;
                                       const msg = `Hello ${ord.buyer},\n\nOrder placed successfully.\n\nBrand: ${ord.product}\nQuantity: ${ord.qty} QTL\nRate: ₹${ord.rate}/QTL\nPO Ref: ${ord.poId}${ord.subOrderNo ? ` (${ord.subOrderNo})` : ''}\n\nThank you,\nTejas Canvassing`;
-                                      if (target) {
-                                        if (ord.isManual && !window.confirm(`Open WhatsApp for ${ord.buyer} at +${target}?`)) return;
-                                        window.open(`https://wa.me/${target}?text=${encodeURIComponent(msg)}`, '_blank');
-                                      } else {
-                                        navigator.clipboard?.writeText(msg);
-                                        alert('WhatsApp message copied to clipboard:\n\n' + msg);
-                                      }
+                                      void openSavedWhatsApp(buyerTarget(ord), encodeURIComponent(msg));
                                     }}
                                     className="p-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 transition-all cursor-pointer"
                                     disabled={ord.isManual && !ord.phone}
@@ -3583,29 +3579,23 @@ export default function OrdersDashboard() {
                                       {getManualWhatsAppRecipient(order) ? 'Edit WhatsApp number' : 'Add WhatsApp number'}
                                     </button>
                                   )}
-                                  {(!isManualOrder(order) || dashboardDraftPhone(order)) ? (
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      const buyerProf = resolveBuyerProfile(order.buyer);
-                                      const phone = buyerProf?.phone || localStorage.getItem('userPhone') || '9945351166';
-                                      const cleanPhone = phone.replace(/[^0-9]/g, '');
-                                      const finalPhone = isManualOrder(order) ? dashboardDraftPhone(order) : (cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone);
-                                      if (!finalPhone || (isManualOrder(order) && !window.confirm(`Open WhatsApp for ${order.buyer} at +${finalPhone}?`))) return;
                                       const brand = ((order as any).product || 'keshar kali').replace(/\(\d+.*$/, '').trim();
                                       const qty = order.qty || 40;
                                       const rate = order.rate || 10000;
                                       const msg = encodeURIComponent(
                                         `Hello ${order.buyer},\n\nOrder placed successfully.\n\nBrand: ${brand}\nQuantity: ${qty} QTL\nRate: ₹${rate}/QTL\n\nThank you,\nTejas Canvassing`
                                       );
-                                      window.open(isManualOrder(order) ? `https://web.whatsapp.com/send?phone=${finalPhone}&text=${msg}` : `https://wa.me/${finalPhone}?text=${msg}`, '_blank', 'noopener,noreferrer');
+                                      void openSavedWhatsApp(buyerTarget(order), msg);
                                     }}
                                     className="btn-tactile px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 border border-emerald-500/20 cursor-pointer"
                                   >
                                     <MessageSquare className="w-3.5 h-3.5" />
                                     WhatsApp Buyer
                                   </button>
-                                  ) : <span className="text-xs text-secondary">{missingManualWhatsAppRecipient}</span>}
+
 
                                   <button
                                     type="button"
