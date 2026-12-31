@@ -42,3 +42,23 @@ export function sameContact(a: SavedContact, b: SavedContact) {
   return a.id === b.id && a.phone === b.phone && a.shared === b.shared && a.bundled === b.bundled &&
     buyerRecipientKey(a.name) === buyerRecipientKey(b.name);
 }
+
+export function buyerConfirmation(contact: SavedContact) {
+  return { buyerId: contact.id, buyerName: buyerRecipientKey(contact.name), phone: contact.phone };
+}
+
+export function needsBuyerConfirmation(
+  contact: SavedContact,
+  previous: Partial<ReturnType<typeof buyerConfirmation>> | null,
+  orderPhones: unknown[],
+) {
+  if (previous) {
+    const current = buyerConfirmation(contact);
+    return previous.buyerId !== current.buyerId || previous.buyerName !== current.buyerName ||
+      previous.phone !== current.phone;
+  }
+  return contact.shared || contact.bundled || orderPhones.some(value => {
+    const phone = normalizeManualWhatsAppPhone(String(value ?? ''));
+    return !!phone && phone !== contact.phone;
+  });
+}

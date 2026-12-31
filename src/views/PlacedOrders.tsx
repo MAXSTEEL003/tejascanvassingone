@@ -1,3 +1,4 @@
+import { rememberBuyerContacts } from '../services/buyerConfirmations';
 import { buyerTarget, sameContact, type SavedContact } from '../utils/whatsAppDirectory';
 import { fetchWhatsAppDirectory, confirmContact, openSavedWhatsApp } from '../services/whatsAppDirectory';
 import './PlacedOrderCard.css';
@@ -1095,7 +1096,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         const action = targetSubOrderKey
           ? `Confirm number and retry WhatsApp for ${order.id} · ${targetSubOrderKey} only?`
           : `Resend WhatsApp for ${order.id} to this buyer?`;
-        if (!reviewed.has(contact.id) && !confirmContact(contact, action)) return;
+        if (!reviewed.has(contact.id) && !confirmContact(contact, action + ' This number will be remembered for future orders.')) return;
         reviewed.set(contact.id, contact);
       }
       const refresh = await fetchWhatsAppDirectory();
@@ -1159,6 +1160,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         return;
       }
 
+      await rememberBuyerContacts([...reviewed.values()]);
       dispatchStarted = true;
       const durableRes = await retryDurableOrderNotifications({
         orderId: order.id,

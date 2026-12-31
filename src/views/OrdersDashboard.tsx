@@ -1,3 +1,4 @@
+import { requiresReview, rememberBuyerContacts } from '../services/buyerConfirmations';
 import { buyerTarget, sameContact, type SavedContact } from '../utils/whatsAppDirectory';
 import { fetchWhatsAppDirectory, confirmContact, openSavedWhatsApp } from '../services/whatsAppDirectory';
 import { loadBuyerPayments } from '../lib/loadBuyerPayments';
@@ -1909,18 +1910,27 @@ export default function OrdersDashboard() {
     } catch {
       // Placement and email can continue without a verified WhatsApp recipient.
     }
-    const selected = sourceOrders.map(o => {
-      const contact = lookup?.(buyerTarget(o));
-      const prior = normalizeManualWhatsAppPhone(o.phone);
-      let phone = '';
-      if (contact) {
-        if (!approved.has(contact.id)) {
-          const review = contact.shared || contact.bundled || (prior && prior !== contact.phone);
-          const ok = !review || confirmContact(contact, 'Send this buyer’s order confirmation to the saved number? Cancel skips WhatsApp for this buyer.');
-          approved.set(contact.id, ok ? contact : null);
-        }
-        phone = approved.get(contact.id)?.phone || '';
-      }
+    const contacts = sourceOrders.map(o => lookup?.(buyerTarget(o)));
+    const groups = new Map<string, { contact: SavedContact; phones: unknown[] }>();
+    contacts.forEach((contact, index) => {
+      if (!contact) return;
+      const group = groups.get(contact.id) || { contact, phones: [] };
+      group.phones.push(sourceOrders[index].phone);
+      groups.set(contact.id, group);
+    });
+    const reviews = await Promise.all([...groups.values()].map(async ({ contact, phones }) => ({
+      contact, required: await requiresReview(contact, phones),
+    })));
+    const confirmed = new Set<string>();
+    for (const { contact, required } of reviews) {
+      const ok = !required || confirmContact(contact,
+        'Send WhatsApp and remember this number for this buyer’s future orders? Cancel skips WhatsApp for this buyer.');
+      if (ok && required) confirmed.add(contact.id);
+      approved.set(contact.id, ok ? contact : null);
+    }
+    const selected = sourceOrders.map((o, index) => {
+      const contact = contacts[index];
+      const phone = contact ? approved.get(contact.id)?.phone || '' : '';
       return { ...o, phone: phone.slice(2), whatsappRecipientBuyer: phone ? buyerRecipientKey(o.buyer) : '', whatsappDirectorySuggested: false };
     });
 
@@ -2134,6 +2144,7 @@ export default function OrdersDashboard() {
 
     // Re-read after placement and confirmations. Never dispatch a stale approval.
     const fresh = approved.size ? await fetchWhatsAppDirectory().catch(() => null) : null;
+    const verified = new Map<string, SavedContact>();
     const durableWaRequests = enrichedSelected.map((subOrder: any) => {
       const subBuyer = (subOrder.buyer || '').trim();
       const current = fresh?.(buyerTarget(subOrder));
@@ -2141,6 +2152,7 @@ export default function OrdersDashboard() {
       const targetPhone = current && prior && sameContact(current, prior) &&
         getManualWhatsAppRecipient(subOrder) === current.phone ? current.phone : '';
 
+      if (targetPhone && current && confirmed.has(current.id)) verified.set(current.id, current);
       const itemBrand = sanitizeBrandName(subOrder.product || subOrder.brand);
       const itemQty = String(parseFloat(String(subOrder.qty || '')) || subOrder.qty || '');
       const itemRate = String(parseFloat(String(subOrder.rate || '')) || subOrder.rate || '');
@@ -2159,6 +2171,8 @@ export default function OrdersDashboard() {
         orderNo: subOrder.orderNo,
       };
     }).filter((request: { to: string }) => Boolean(request.to));
+
+    if (verified.size) await rememberBuyerContacts([...verified.values()]);
 
     if (!isIsolatedFirebaseProject && adminTargetPhone && enrichedSelected.length > 0) {
       const lead = enrichedSelected[0];
