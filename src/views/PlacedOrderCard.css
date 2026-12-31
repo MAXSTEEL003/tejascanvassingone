@@ -149,7 +149,7 @@
 .po-grid {
   display: grid;
   align-items: center;
-  grid-template-columns: 1fr 2.55fr 1.25fr 1.1fr 1fr 1.35fr 1.2fr;
+  grid-template-columns: minmax(95px, 1fr) 3fr minmax(130px, 1.5fr) 1.25fr minmax(130px, 1.4fr) 92px;
   padding: 12px;
   gap: 9px;
   font-size: clamp(13px,1.2cqi,15px);
@@ -157,13 +157,32 @@
 }
 .po-labels { background: var(--panel); border-radius: 11px; color: var(--muted); font-size: 12px; padding-block: 10px; }
 .po-line + .po-line { border-top: 1px solid var(--line); }
+.po-request summary { cursor: pointer; list-style: none; }
+.po-request summary::after { content: '⌄'; margin-left: 4px; color: var(--muted); }
+.po-request:not([open]) summary:focus-visible::after { content: attr(title); display: block; font-size: 12px; }
+.po-quantity {
+  color: var(--blue);
+  font-weight: 700;
+  font-size: clamp(16px, 1.5cqi, 19px);
+  letter-spacing: -.02em;
+}
+.po-top .po-quantity { font-size: clamp(18px, 1.8cqi, 24px); }
+.po-grid .po-rate {
+  width: fit-content;
+  margin-top: 3px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--amber) 11%, var(--surface));
+  color: var(--amber);
+  font-size: 14px;
+  font-weight: 650;
+}
 .po-grid b { color: var(--red); font-weight: 600; }
 .po-grid button[title^="Click to view"] { text-align: left; font-size: inherit; font-weight: 600; }
 .po-grid button[data-tone] { padding: 7px 10px; }
-.po-grid > div:nth-child(5) span { font: 550 12px var(--font-sans); text-transform: none; border: none; padding: 5px 9px; }
-.po-grid > div:nth-child(6), .po-grid > div:last-child > div { align-items: flex-start; }
+.po-grid > div:nth-child(5), .po-grid > div:last-child > div { align-items: flex-start; }
 .po-grid a { font: 500 12px var(--font-sans); color: var(--blue); background: transparent; border: none; padding: 4px 0; text-transform: none; letter-spacing: normal; }
-.po-grid .po-state { font-size: 13px; padding: 5px 10px; }
+.po-grid .po-state { font-size: 12px; padding: 4px 7px; }
 .po-failure { flex-wrap: wrap; justify-content: space-between; background: #f34a5f0e; color: var(--red); padding: 12px 15px; border-radius: 14px; margin-bottom: 10px; }
 .po-failure span { flex: 1 1 240px; font-size: 13px; }
 @container (min-width: 960px) {
@@ -183,10 +202,8 @@
   .po-labels { display: none; }
   .po-grid > div:nth-child(2) { grid-column: span 2; }
   .po-grid > div:nth-child(4)::before { content: 'Subtotal'; display: block; color: var(--muted); }
-  .po-grid > div:nth-child(5) { text-align: left; }
-  .po-grid > div:nth-child(5)::before { content: 'Pay status'; display: block; color: var(--muted); }
   .po-grid > div:last-child::before { content: 'WhatsApp '; }
-  .po-grid > div:last-child { grid-column: span 2; }
+  .po-grid > div:last-child { grid-column: 1/-1; }
 }
 @container (max-width: 690px) {
   .po-actions { grid-template-columns: repeat(2,minmax(0,1fr)); }
@@ -202,5 +219,5 @@
   .po-top > div:last-child { grid-column: span 2; }
   .po-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .po-grid > div:first-child { grid-column: span 2; }
-  .po-grid > div:first-child small { display: inline; margin-left: 10px; }
+  .po-grid > div:last-child { grid-column: auto; }
 }

@@ -75,7 +75,7 @@ import {
 import { cacheCommitted, canonical, commitArrivals } from '../lib/arrivalTransactions';
 import { collection, getDocsFromServer, onSnapshot, query, where } from 'firebase/firestore';
 import { getVerifiedUserRole, getValidAuthToken } from '../lib/auth';
-import { formatDateDDMMYYYY } from '../utils/dateUtils';
+import { formatDateDisplay } from '../utils/dateUtils';
 import { generateSupplierPOEmailHtml, generateSupplierPOA4PrintHtml, printPoDocument, resolveBuyerProfile, formatPoDate, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
 import EmailTrackingModal from '../components/EmailTrackingModal';
 import { dispatchPurchaseOrderEmail } from '../services/poEmailClient';
@@ -3510,7 +3510,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                             </span>
                           )}
                         </h3>
-                        <span className="po-date">{formatDateDDMMYYYY(order.date) || order.date}</span>
+                        <span className="po-date">{formatDateDisplay(order.date).replace(/^(\d{2})-([A-Za-z]{3})-(\d{4})$/, '$1 $2 $3')}</span>
                       </div>
                     </div>
                     <div><small>Miller</small>
@@ -3535,7 +3535,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                           }
 
                           return (
-                            <div className="flex items-center gap-2 text-base font-black text-on-surface tracking-tight">
+                            <div className="po-quantity">
                               <span>{qtyDisplay}</span>
                             </div>
                           );
@@ -3912,7 +3912,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                     className="po-batch"
                   >
                     <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
-                       <h4 className="text-[10px] font-black uppercase tracking-widest text-primary">Batch Summary & Individual Payment Tracking</h4>
+                       <h4 className="text-[10px] font-black uppercase tracking-widest text-primary">Batch Summary</h4>
                        {order.purchaseOrderSentAt && (
                          <span className="text-[9px] text-secondary font-mono italic">
                            PO sent on: {new Date(order.purchaseOrderSentAt).toLocaleString('en-GB')}
@@ -3921,8 +3921,8 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                      </div>
                      <div className="po-table">
                        <div className="po-grid po-labels">
-                         <span>Order / Req</span><span>Buyer / Brand</span><span>Qty / Rate</span>
-                         <span>Subtotal</span><span>Pay status</span><span>Arrival log</span><span>WhatsApp</span>
+                         <span>Order</span><span>Buyer / Brand</span><span>Qty / Rate</span>
+                         <span>Subtotal</span><span>Arrival log</span><span>WhatsApp</span>
                        </div>
                       {(() => {
                         const displaySubOrders: any[] = (order.originalOrders && Array.isArray(order.originalOrders) && order.originalOrders.length > 0)
@@ -3956,8 +3956,13 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                               return (
                                 <div className="po-line" key={`${sub.id}-${sIdx}`}>
                                   <div className="po-grid">
-                                    <div><b>{subOrderNo}</b>
-                                      {sub.buyerRequestNo && sub.buyerRequestNo !== subOrderNo && <small>{sub.buyerRequestNo}</small>}
+                                    <div>
+                                      {sub.buyerRequestNo && sub.buyerRequestNo !== subOrderNo ? (
+                                        <details className="po-request">
+                                          <summary title={sub.buyerRequestNo}><b>{subOrderNo}</b></summary>
+                                          <small>{sub.buyerRequestNo}</small>
+                                        </details>
+                                      ) : <b>{subOrderNo}</b>}
                                     </div>
                                     <div>
                                           <button
@@ -3984,20 +3989,9 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                           </div>
                                         )}
                                      </div>
-                                     <div>{subQty.toFixed(2)} QTLS<small>₹{formatINR(subRate)} / QTL</small></div>
+                                     <div className="po-quantity">{subQty.toFixed(2)} QTLS<small className="po-rate">₹{formatINR(subRate)} / QTL</small></div>
                                      <div>
                                         <p className="text-sm font-black text-on-surface font-mono">₹ {formatINR(subAmount)}</p>
-                                     </div>
-                                     <div className="text-right">
-
-                                        <span className={cn(
-                                          "px-2 py-0.5 rounded-full text-[9px] font-black uppercase border block w-fit",
-                                          sub.status === 'Settled' || sub.paymentStatus === 'Received' ? "bg-emerald-50 text-emerald-600 border-emerald-100" : "bg-amber-50 text-amber-600 border-amber-100"
-                                        )}>
-                                          {sub.status || sub.paymentStatus || 'Awaiting Proof'}
-                                        </span>
-
-
                                      {/* Sub-order Mill Bill Action */}
                                      {(() => {
                                        const subPhoto = sub.billPhoto || sub.billPhotoUrl || sub.billAttachment || (order.supplierBillPhotos && order.supplierBillPhotos[sub.id || sub.buyer]);
@@ -4006,7 +4000,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                        if (!subPhoto && !subBillNumber) return null;
 
                                        return (
-                                         <div className="flex flex-col items-end gap-1 shrink-0">
+                                         <div className="flex flex-col items-start gap-1 shrink-0">
                                            <p className="text-[8px] font-black text-secondary uppercase tracking-tighter mb-0.5">Mill Bill</p>
                                            {subPhoto ? (
                                              <button
