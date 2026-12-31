@@ -88,8 +88,10 @@ export interface SubOrderNotificationOutcome {
   compositeKey?: string | null;
   phone?: string;
   whatsappSent: boolean;
-  whatsappStatus: 'Accepted' | 'Delivered' | 'Failed' | 'Pending';
+  whatsappStatus: 'Accepted' | 'Delivered' | 'Failed' | 'Pending' | 'Simulated';
   whatsappError?: string | null;
+  whatsappErrorCode?: string | null;
+  providerDeliveryFailure?: boolean;
   whatsappMessageId?: string;
   whatsappSentAt?: string;
   adminCopySent?: boolean;
@@ -249,13 +251,17 @@ export function mergeSubOrderNotificationOutcomes(
     matchedOutcomes.add(match);
 
     const isSubAlreadyDelivered = latestSub.whatsappStatus === 'Delivered';
-    const isSubAlreadyAccepted = latestSub.whatsappStatus === 'Accepted';
+    // Provider acceptance is provisional. Only a webhook for this same message
+    // can replace it with a delivery failure. Never downgrade a delivered row.
+    const confirmedFailure = match.providerDeliveryFailure && match.whatsappStatus === 'Failed'
+      && match.whatsappMessageId && match.whatsappMessageId === latestSub.whatsappMessageId;
+    const isSubAlreadyAccepted = latestSub.whatsappStatus === 'Accepted' && !confirmedFailure;
     const isSubAlreadySuccessful = isSubAlreadyDelivered || isSubAlreadyAccepted;
     const isUpgradeAcceptedToDelivered = isSubAlreadyAccepted && match.whatsappStatus === 'Delivered';
 
     // Delayed failure/stale-status guard:
     // - Never downgrade Delivered -> Accepted or Failed
-    // - Never downgrade Accepted -> Failed
+    // - Ignore stale retry failures after acceptance
     // - Allow monotonic progression Accepted -> Delivered
     if (isSubAlreadySuccessful && match.whatsappStatus === 'Failed') {
       return {
@@ -277,6 +283,9 @@ export function mergeSubOrderNotificationOutcomes(
       phone: isManualOrder(latestSub) ? latestSub.phone : match.phone || latestSub.phone,
       whatsappSent: isSubAlreadySuccessful ? true : match.whatsappSent,
       whatsappStatus: nextSubStatus,
+      whatsappErrorCode: nextSubStatus === 'Failed'
+        ? match.whatsappErrorCode ?? (match.whatsappError === latestSub.whatsappError ? latestSub.whatsappErrorCode ?? null : null)
+        : null,
       whatsappError: isSubAlreadySuccessful ? null : (match.whatsappError || null),
       whatsappMessageId: match.whatsappMessageId || latestSub.whatsappMessageId,
       whatsappSentAt: isSubAlreadySuccessful ? latestSub.whatsappSentAt : (match.whatsappSentAt || latestSub.whatsappSentAt)

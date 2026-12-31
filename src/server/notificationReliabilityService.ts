@@ -1985,6 +1985,7 @@ export class NotificationReliabilityService {
                 phone: params.recipient,
                 whatsappSent: isAccepted,
                 whatsappStatus: outcomeStatus,
+                whatsappErrorCode: params.errorCode,
                 whatsappError: isAccepted ? undefined : params.errorMessage || "WhatsApp notification failed",
                 whatsappMessageId: params.messageId,
                 whatsappSentAt: isAccepted ? nowIso : undefined,
@@ -2019,7 +2020,7 @@ export class NotificationReliabilityService {
               params.errorMessage || "WhatsApp notification failed"
             );
             if (!guard.shouldAbort && guard.updateFields) {
-              tx.setPlacedOrderMerge(params.orderId, guard.updateFields);
+              tx.setPlacedOrderMerge(params.orderId, { ...guard.updateFields, whatsappErrorCode: params.errorCode || null });
             }
           }
         }
@@ -2177,6 +2178,8 @@ export class NotificationReliabilityService {
                   phone: currentJob.recipient,
                   whatsappSent: mappedOrderWaStatus !== "Failed",
                   whatsappStatus: mappedOrderWaStatus,
+                  providerDeliveryFailure: mappedOrderWaStatus === "Failed",
+                  whatsappErrorCode: errCode,
                   whatsappError: mappedOrderWaStatus === "Failed" ? errMessage || undefined : undefined,
                   whatsappMessageId: cleanMsgId,
                   whatsappSentAt: currentJob.acceptedAt || eventTimestampIso,
@@ -2198,6 +2201,7 @@ export class NotificationReliabilityService {
           tx.setPlacedOrderMerge(currentJob.orderId, {
             whatsappSent: mappedOrderWaStatus !== "Failed",
             whatsappStatus: mappedOrderWaStatus,
+            whatsappErrorCode: mappedOrderWaStatus === "Failed" ? errCode : null,
             whatsappError: mappedOrderWaStatus === "Failed" ? errMessage || "Delivery failed" : null,
             whatsappDeliveryStage: rawStatus,
             ...(rawStatus === "delivered" ? { whatsappDeliveredAt: eventTimestampIso } : {}),
