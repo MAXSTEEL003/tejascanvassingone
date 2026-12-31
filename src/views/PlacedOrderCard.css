@@ -9,12 +9,15 @@
   --amber: #925500;
   --purple: #7143b3;
   container-type: inline-size;
-  background: var(--surface);
-  color: #1d2029;
+  background:
+    linear-gradient(var(--surface), var(--surface)) padding-box,
+    linear-gradient(125deg, #ff839775, #ac95ff55 38%, #71baff85 75%, #dfacff65) border-box;
+  --ink: #1d2029;
+  color: var(--ink);
   padding: clamp(14px, 1.6vw, 24px);
   border-radius: 24px;
-  border: 1px solid var(--line);
-  box-shadow: 0 2px 4px #18234605, 0 10px 32px #17254709;
+  border: 1px solid transparent;
+  box-shadow: -4px -3px 16px #ff81960e, 4px 4px 18px #649cff18, 0 10px 32px #17254709;
   font: 14px/1.4 var(--font-sans);
   font-variant-numeric: tabular-nums;
   letter-spacing: -.015em;
@@ -30,7 +33,7 @@
   --green: #76dfb2;
   --amber: #ffcb7a;
   --purple: #c3a6ff;
-  color: #f5f5f7;
+  --ink: #f5f5f7;
 }
 .po-top, .po-id, .po-actions, .po-failure, .po-failure button, .po-state {
   display: flex;
@@ -46,7 +49,7 @@
 }
 .po-top > div:not(.po-id) { padding-left: 1.8cqi; border-left: 1px solid var(--line); }
 .po-top > div:last-child { font-size: 1.25em; font-weight: 700; }
-.po-top small, .po-grid small, .po-id div > span {
+.po-top small, .po-grid small, .po-id .po-date {
   display: block;
   font-size: 12px;
   font-weight: 450;
@@ -54,6 +57,22 @@
   letter-spacing: 0;
 }
 .po-id { color: var(--red); gap: 14px; }
+.po-id .po-date {
+  width: fit-content;
+  margin-top: 5px;
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: var(--panel);
+  color: color-mix(in srgb, var(--muted) 30%, var(--ink));
+  font-size: clamp(15px, 1.35cqi, 17px);
+  font-weight: 650;
+}
+.po-grid .po-brand {
+  margin-top: 3px;
+  color: var(--purple);
+  font-size: clamp(13px, 1.1cqi, 14px);
+  font-weight: 600;
+}
 .po-id > svg {
   flex: none;
   background: linear-gradient(145deg,#fa66781f,#f3567310);

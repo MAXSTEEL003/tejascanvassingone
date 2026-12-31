@@ -75,6 +75,7 @@ import {
 import { cacheCommitted, canonical, commitArrivals } from '../lib/arrivalTransactions';
 import { collection, getDocsFromServer, onSnapshot, query, where } from 'firebase/firestore';
 import { getVerifiedUserRole, getValidAuthToken } from '../lib/auth';
+import { formatDateDDMMYYYY } from '../utils/dateUtils';
 import { generateSupplierPOEmailHtml, generateSupplierPOA4PrintHtml, printPoDocument, resolveBuyerProfile, formatPoDate, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
 import EmailTrackingModal from '../components/EmailTrackingModal';
 import { dispatchPurchaseOrderEmail } from '../services/poEmailClient';
@@ -3509,7 +3510,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                             </span>
                           )}
                         </h3>
-                        <span>{order.date}</span>
+                        <span className="po-date">{formatDateDDMMYYYY(order.date) || order.date}</span>
                       </div>
                     </div>
                     <div><small>Miller</small>
@@ -3976,7 +3977,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                               {subProduct}
                                             </span>
                                           )}
-                                        <small>{subBrand}</small>
+                                        <small className="po-brand">{subBrand}</small>
                                         {(sub.remarks || order.remarks) && (
                                           <div className="mt-1 px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/20 text-amber-800 dark:text-amber-300 text-[10px] font-medium w-fit">
                                             <strong>Remarks:</strong> {sub.remarks || order.remarks}
