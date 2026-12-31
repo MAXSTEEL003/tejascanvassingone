@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buyerConfirmation, needsBuyerConfirmation, buyerTarget, resolveSavedContact, sameContact, type Recipient } from '../src/utils/whatsAppDirectory';
+import { supplierConfirmation, needsSupplierConfirmation, buyerConfirmation, needsBuyerConfirmation, buyerTarget, resolveSavedContact, sameContact, type Recipient } from '../src/utils/whatsAppDirectory';
 
 const buyer = { id: 'BUY-1', name: 'Example East', type: 'buyers', phone: '9100000001' };
 const mill = { id: 'SUP-1', name: 'Example', type: 'Supplier', phone: '9100000002' };
@@ -56,4 +56,17 @@ test('a shared number is remembered only for the buyer confirmed', () => {
   assert.equal(needsBuyerConfirmation({ ...east, phone: '919100000003', shared: false }, saved, []), true);
   assert.equal(needsBuyerConfirmation({ ...east, shared: false }, null, ['9100000001']), false);
   assert.equal(needsBuyerConfirmation({ ...east, shared: false }, null, ['9100000001', '9000000001']), true);
+});
+
+test('supplier confirmation follows one supplier and normalized number, independent of shared status', () => {
+  const contact = resolveSavedContact(supplier, [mill, { ...buyer, phone: mill.phone }], [])!;
+  const saved = supplierConfirmation(contact);
+  assert.equal(needsSupplierConfirmation(contact), true);
+  assert.equal(needsSupplierConfirmation(contact, saved), false);
+  const formatted = resolveSavedContact(supplier, [{ ...mill, phone: '+91 ' + mill.phone }], [])!;
+  assert.equal(needsSupplierConfirmation(formatted, saved), false);
+  assert.equal(needsSupplierConfirmation({ ...contact, id: 'SUP-2' }, saved), true);
+  assert.equal(needsSupplierConfirmation({ ...contact, name: 'Another Mill' }, saved), true);
+  assert.equal(needsSupplierConfirmation({ ...contact, phone: '919100000009' }, saved), true);
+  assert.equal(needsSupplierConfirmation(contact, buyerConfirmation(contact)), true);
 });

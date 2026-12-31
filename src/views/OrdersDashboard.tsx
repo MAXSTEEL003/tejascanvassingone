@@ -1,4 +1,4 @@
-import { requiresReview, rememberBuyerContacts } from '../services/buyerConfirmations';
+import { requiresReview, rememberBuyerContacts } from '../services/whatsAppConfirmations';
 import { buyerTarget, sameContact, type SavedContact } from '../utils/whatsAppDirectory';
 import { fetchWhatsAppDirectory, confirmContact, openSavedWhatsApp } from '../services/whatsAppDirectory';
 import { loadBuyerPayments } from '../lib/loadBuyerPayments';

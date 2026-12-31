@@ -62,3 +62,16 @@ export function needsBuyerConfirmation(
     return !!phone && phone !== contact.phone;
   });
 }
+
+export function supplierConfirmation(contact: SavedContact) {
+  return { supplierId: contact.id, supplierName: buyerRecipientKey(contact.name), phone: contact.phone };
+}
+
+export function needsSupplierConfirmation(
+  contact: SavedContact,
+  previous?: Partial<ReturnType<typeof supplierConfirmation>>,
+) {
+  const current = supplierConfirmation(contact);
+  return !previous || previous.supplierId !== current.supplierId ||
+    previous.supplierName !== current.supplierName || previous.phone !== current.phone;
+}
