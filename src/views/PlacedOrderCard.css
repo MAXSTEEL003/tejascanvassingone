@@ -24,16 +24,50 @@
   overflow-wrap: anywhere;
 }
 .dark .po-card {
-  --line: #ffffff1c;
-  --muted: #b2b7c3;
-  --panel: #292b33;
-  --surface: #1c1d24;
+  color-scheme: dark;
+  --line: #c1d4ff26;
+  --muted: #c0c9db;
+  --panel: #252c3b;
+  --surface: #161b26;
   --red: #ff98a5;
   --blue: #87baff;
   --green: #76dfb2;
   --amber: #ffcb7a;
   --purple: #c3a6ff;
-  --ink: #f5f5f7;
+  --ink: #f5f7fc;
+  background:
+    linear-gradient(155deg, #1e2432, var(--surface) 46%) padding-box,
+    linear-gradient(125deg, #ff879d99, #ac95ff55 38%, #71baff99 75%, #dfacff75) border-box;
+  box-shadow: 0 8px 24px #0003, 0 0 16px #779aff12;
+}
+.dark .po-buyers {
+  background: #101520;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.dark .po-buyers span, .dark .po-id .po-date {
+  background: #293144;
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.dark .po-card :is(.po-actions button, .po-state, .po-rate, .po-grid button[data-tone]) {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 20%, transparent);
+}
+.dark .po-card :is(button[data-tone="primary"], .po-failure button) {
+  background: linear-gradient(#c9324c, #ab203c);
+  box-shadow: inset 0 1px 0 #ffffff40;
+}
+.dark .po-failure {
+  background: #ff60751a;
+  box-shadow: inset 0 0 0 1px #ff819639;
+}
+.dark .po-line:hover {
+  background: #99bcff09;
+}
+.dark .po-grid .po-rate { background: #203758; color: #a5ceff; }
+.dark .po-grid .po-brand { color: #d1baff; }
+.dark .po-card .po-grid a { color: #a5ceff; }
+.dark .po-card .po-grid button[title^="Click to view"] {
+  color: var(--ink);
 }
 .po-top, .po-id, .po-actions, .po-failure, .po-failure button, .po-state {
   display: flex;
