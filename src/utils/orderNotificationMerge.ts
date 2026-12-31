@@ -88,7 +88,7 @@ export interface SubOrderNotificationOutcome {
   compositeKey?: string | null;
   phone?: string;
   whatsappSent: boolean;
-  whatsappStatus: 'Accepted' | 'Delivered' | 'Failed' | 'Pending';
+  whatsappStatus: 'Accepted' | 'Delivered' | 'Failed' | 'Pending' | 'Simulated';
   whatsappError?: string | null;
   whatsappErrorCode?: string | null;
   providerDeliveryFailure?: boolean;

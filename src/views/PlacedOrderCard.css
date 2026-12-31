@@ -68,7 +68,7 @@
 }
 .dark .po-grid .po-rate { background: #203758; color: #a5ceff; }
 .dark .po-grid .po-brand { color: #d1baff; }
-.dark .po-card .po-grid a { color: #a5ceff; }
+.dark .po-card .po-grid .po-web-draft { color: #a5ceff; }
 .dark .po-card .po-grid button[title^="Click to view"] {
   color: var(--ink);
 }
@@ -219,7 +219,7 @@
 .po-grid button[title^="Click to view"] { text-align: left; font-size: inherit; font-weight: 600; }
 .po-grid button[data-tone] { padding: 7px 10px; }
 .po-grid > div:nth-child(5), .po-grid > div:last-child > div { align-items: flex-start; }
-.po-grid a { font: 500 12px var(--font-sans); color: var(--blue); background: transparent; border: none; padding: 4px 0; text-transform: none; letter-spacing: normal; }
+.po-grid .po-web-draft { display: inline-flex; align-items: center; gap: 5px; font: 500 12px var(--font-sans); color: var(--blue); background: transparent; border: none; padding: 4px 0; text-transform: none; letter-spacing: normal; }
 .po-grid .po-state { font-size: 12px; padding: 4px 7px; }
 .po-failure { flex-wrap: wrap; justify-content: space-between; background: #f34a5f0e; color: var(--red); padding: 12px 15px; border-radius: 14px; margin-bottom: 10px; }
 .po-failure span { flex: 1 1 240px; font-size: 13px; }

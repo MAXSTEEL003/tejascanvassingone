@@ -23,6 +23,7 @@ export function normalizeManualWhatsAppPhone(value?: string | number): string {
   const text = String(value ?? '').trim();
   if (!/^\+?[\d\s().-]+$/.test(text)) return '';
   const digits = text.replace(/\D/g, '');
+  if (text.startsWith('+') && !/^91[6-9]\d{9}$/.test(digits)) return '';
   const match = /^(?:91|0)?([6-9]\d{9})$/.exec(digits);
   return match ? `91${match[1]}` : '';
 }
@@ -144,7 +145,7 @@ export function retryContactFields(
       || row.buyerId !== old.buyerId || isManualOrder(row) !== isManualOrder(old)
       || (row.phone ?? '') !== (old.phone ?? '')
       || row.whatsappRecipientBuyer !== old.whatsappRecipientBuyer) return null;
-    if (!isManualOrder(old) || (!targetKey && getManualWhatsAppRecipient(old))) continue;
+    if (!targetKey && (!isManualOrder(old) || getManualWhatsAppRecipient(old))) continue;
     const phone = getManualWhatsAppRecipient(reviewed[index]);
     if (!phone || buyerRecipientKey(reviewed[index].buyer) !== buyerRecipientKey(row.buyer)) return null;
     const contact = { phone: phone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(row.buyer) };

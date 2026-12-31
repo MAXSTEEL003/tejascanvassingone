@@ -1,3 +1,5 @@
+import { buyerTarget, sameContact, type SavedContact } from '../utils/whatsAppDirectory';
+import { fetchWhatsAppDirectory, confirmContact, openSavedWhatsApp } from '../services/whatsAppDirectory';
 import './PlacedOrderCard.css';
 import { summarizePoLines, failedRetryLine, storedFailedRetryLine } from '../utils/poLines';
 import { recordRedirect } from '../lib/recordRedirect';
@@ -12,8 +14,7 @@ import {
 export { isOrderArrived, isOrderDelivered, isOrderDispatched, isOrderConfirmed } from '../utils/buyerOrderFilters';
 import { isOfflinePlacedOrder } from '../utils/offlineOrderPolicy';
 import { getPoEmailStatus, getPoWhatsAppStatus, recordPoDraftOpened } from '../utils/poNotificationStatus';
-import merchantsDirectory from '../data/merchants_directory.json';
-import { savedRetryContact, retryContactFields, manualWebRecipient, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient, normalizeManualWhatsAppPhone } from '../utils/manualOrderWhatsApp';
+import { retryContactFields, buyerRecipientKey, getManualWhatsAppRecipient, isManualOrder, missingManualWhatsAppRecipient } from '../utils/manualOrderWhatsApp';
 import React, { useState, useEffect, useMemo, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
@@ -59,7 +60,7 @@ import {
   History,
   ArrowUpDown
 } from 'lucide-react';
-import { cn, formatINR, getRegisteredBuyers, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds, addDeletedPlacedOrderIds, removeDeletedPlacedOrderId, addDeletedProcurementIds, resolveBuyerProfile as resolveActiveBuyerProfile } from '../lib/utils';
+import { cn, formatINR, getRegisteredSuppliers, sanitizeSupplierName, getDeletedPlacedOrderIds, addDeletedPlacedOrderIds, removeDeletedPlacedOrderId, addDeletedProcurementIds, resolveBuyerProfile as resolveActiveBuyerProfile } from '../lib/utils';
 import { auth, getCollectionDocs, getSingleDoc, setCollectionDoc, deleteCollectionDoc, invalidateCollectionCache, db, runPlacedOrderTransaction, seedCollectionCache, waitForAuthenticatedFirebaseUser } from '../lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes, applyEmailFailureGuard, applyWhatsAppFailureGuard } from '../utils/orderNotificationMerge';
@@ -1058,37 +1059,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     }
   };
 
-  const handleConfirmPlacedBuyerNumber = async (order: any, sub: any) => {
-    const entered = window.prompt(`Enter the WhatsApp mobile number for ${sub.buyer}.`, getManualWhatsAppRecipient(sub));
-    if (entered === null) return;
-    const number = normalizeManualWhatsAppPhone(entered);
-    if (!number) {
-      setToastMessage('Enter a valid Indian mobile number.');
-      return;
-    }
-    const buyer = buyerRecipientKey(sub.buyer);
-    const key = getSubOrderStableKey(sub);
-    const contact = { phone: number.slice(2), whatsappRecipientBuyer: buyer };
-    try {
-      const saved = await runPlacedOrderTransaction(order.id, (current) => {
-        if (!current) return { shouldAbort: true };
-        const children = Array.isArray(current.originalOrders) && current.originalOrders.length ? current.originalOrders : null;
-        const previous = children ? children.find((item: any) => getSubOrderStableKey(item) === key) : current;
-        if (!previous || !isManualOrder(previous) || buyerRecipientKey(previous.buyer) !== buyer) return { shouldAbort: true };
-        const fields = children ? { originalOrders: children.map((item: any) => item === previous ? { ...item, ...contact } : item) } : contact;
-        return { updateFields: fields, result: fields };
-      });
-      if (!saved || saved.aborted || !saved.result) {
-        setToastMessage('The order changed. Refresh and confirm the current buyer number.');
-        return;
-      }
-      setCurrentPlacedOrders(prev => prev.map(item => item.id === order.id ? { ...item, ...saved.result } : item));
-      setToastMessage('Buyer WhatsApp number saved.');
-    } catch {
-      setToastMessage('Could not save the buyer number. Check the connection and try again.');
-    }
-  };
-
   const handleRetryWhatsApp = async (order: any, e?: React.MouseEvent, resend = false, targetSubOrderKey?: string) => {
     if (e) e.stopPropagation();
     if (!order || !order.id) return;
@@ -1109,40 +1079,38 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         setToastMessage('Refresh the order to verify the failed buyer before retrying.');
         return;
       }
-      const needsContact = original.some((line: any) => isManualOrder(line) && !getManualWhatsAppRecipient(line));
-      const review = targetSubOrderKey && isManualOrder(original[0]);
-      let subs = original;
-      if (needsContact && !review) {
-        setExpandedId(order.id);
-        setToastMessage('Confirm each missing WhatsApp number in the batch summary before resending.');
-        return;
-      }
-      if (review) {
-        const line = original[0];
-        const lookup = async () => {
-          const snapshot = await getDocsFromServer(collection(db, 'stakeholders'));
-          const cloud = snapshot.docs.map(d => ({ ...d.data(), id: d.data().id || d.id }));
-          const ids = new Set(cloud.map(b => String(b.id).replace(/^#/, '')));
-          const registry = [...cloud, ...merchantsDirectory.filter(b => !ids.has(String(b.id).replace(/^#/, '')))];
-          const deleted = JSON.parse(localStorage.getItem('deleted_stakeholder_ids') || '[]');
-          return savedRetryContact(line, registry, deleted);
-        };
-        const contact = await lookup();
+      const lookup = await fetchWhatsAppDirectory();
+      const reviewed = new Map<string, SavedContact>();
+      for (const line of original) {
+        const contact = lookup(buyerTarget(line));
         if (!contact) {
           setToastMessage(`No unique active buyer with a valid saved number for ${line.buyer}. Check Buyer Details and try again.`);
           return;
         }
-        const warning = contact.shared ? 'This number is shared by multiple contacts. Verify it belongs to this buyer.\n\n' : '';
-        if (!window.confirm(`${warning}Retry WhatsApp for this order only?\n\n${line.buyer} · ${contact.id}\n${order.id} · ${targetSubOrderKey}\nSaved number  +91 ${contact.phone.slice(2)}\n\nOK saves this number on the order and retries WhatsApp.`)) return;
-        const latest = await lookup();
-        if (!latest || latest.id !== contact.id || latest.phone !== contact.phone || latest.shared !== contact.shared) {
+        if (!targetSubOrderKey && isManualOrder(line) && getManualWhatsAppRecipient(line) !== contact.phone) {
+          setExpandedId(order.id);
+          setToastMessage(`Confirm the saved number for ${line.buyer} in the batch summary first.`);
+          return;
+        }
+        const action = targetSubOrderKey
+          ? `Confirm number and retry WhatsApp for ${order.id} · ${targetSubOrderKey} only?`
+          : `Resend WhatsApp for ${order.id} to this buyer?`;
+        if (!reviewed.has(contact.id) && !confirmContact(contact, action)) return;
+        reviewed.set(contact.id, contact);
+      }
+      const refresh = await fetchWhatsAppDirectory();
+      let subs: any[] = [];
+      for (const line of original) {
+        const latest = refresh(buyerTarget(line));
+        const contact = latest && reviewed.get(latest.id);
+        if (!latest || !contact || !sameContact(latest, contact)) {
           setToastMessage('Buyer details changed. Review the saved number again.');
           return;
         }
-        subs = [{ ...line, phone: contact.phone.slice(2), whatsappRecipientBuyer: contact.key }];
+        subs.push({ ...line, phone: latest.phone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(line.buyer) });
       }
 
-      if (review && targetSubOrderKey) {
+      if (targetSubOrderKey) {
         const saved = await runPlacedOrderTransaction(order.id, current => {
           if (!current) return { shouldAbort: true };
           const rows = current.originalOrders?.length ? current.originalOrders : [current];
@@ -1165,12 +1133,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
 
       const whatsappRetryPayloads = subs.map((sub: any) => {
         const buyerName = (sub.buyer || order.buyer || '').trim();
-        const prof = buyerName ? resolveBuyerProfile(buyerName) : null;
-        const rawPhone = String(sub.phone || (prof ? prof.phone : '') || '').replace(/\D/g, '');
-        let targetPhone = '';
-        if (rawPhone.length === 10) targetPhone = `91${rawPhone}`;
-        else if (rawPhone.length === 12 && rawPhone.startsWith('91')) targetPhone = rawPhone;
-        if (isManualOrder(sub)) targetPhone = getManualWhatsAppRecipient(sub);
+        const targetPhone = getManualWhatsAppRecipient(sub);
 
         const brand = (sub.brand || sub.product || order.brand || order.product || 'Rice').replace(/\(\d+.*$/, '').trim();
         const qty = String(parseFloat(sub.qty || order.qty || 0) || sub.qty || order.qty || '');
@@ -3608,7 +3571,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                       })();
 
                       const singleLine = lines.length === 1 ? lines[0] : null;
-                      const confirmKey = isVerifiedAdmin && singleLine && isManualOrder(singleLine) && getPoWhatsAppStatus(singleLine) === 'Failed' && !isOfflinePlacedOrder(order)
+                      const confirmKey = isVerifiedAdmin && singleLine && getPoWhatsAppStatus(singleLine) === 'Failed' && !isOfflinePlacedOrder(order)
                         ? getSubOrderStableKey(singleLine) : undefined;
                       const resendWhatsApp = waStatus === 'Accepted' || waStatus === 'Delivered';
 
@@ -3972,7 +3935,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                               const subOrderNo = sub.supplierSubOrderNo || resolveSubOrderNumber(sub, sIdx, subSupplier);
                               const rowStatus = getPoWhatsAppStatus(sub);
                               const targetKey = getSubOrderStableKey(sub);
-                              const retryLabel = isManualOrder(sub) && !isOfflinePlacedOrder(order) ? 'Confirm Number & Retry' : 'Retry WhatsApp';
+                              const retryLabel = !isOfflinePlacedOrder(order) ? 'Confirm Number & Retry' : 'Retry WhatsApp';
                               return (
                                 <div className="po-line" key={`${sub.id}-${sIdx}`}>
                                   <div className="po-grid">
@@ -4113,48 +4076,26 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                        <span className="po-state" data-status={rowStatus}>{rowStatus}</span>
                                      {(() => {
                                        const subBuyer = (sub.buyer || order.buyer || '').trim();
-                                       const prof = !isManualOrder(sub) && subBuyer ? resolveBuyerProfile(subBuyer) : null;
-                                       const rawPhone = String(sub.phone || '').replace(/[^0-9]/g, '');
-                                       const manual = isManualOrder(sub);
-                                       if (manual && !['Failed', 'Not attempted'].includes(rowStatus)) return null;
-                                       const cleanPhone = manual ? manualWebRecipient(sub, isVerifiedAdmin ? getRegisteredBuyers() : []) : (rawPhone.length >= 10 && rawPhone !== '9845012345' && rawPhone !== '9845000000')
-                                         ? (rawPhone.length === 10 ? `91${rawPhone}` : rawPhone)
-                                         : (prof?.phone ? (prof.phone.length === 10 ? `91${prof.phone}` : prof.phone) : '');
+                                       if (isManualOrder(sub) && !['Failed', 'Not attempted'].includes(rowStatus)) return null;
                                        const subItemBrand = (subBrand || 'Rice').replace(/\(\d+.*$/, '').trim();
                                        const waMsg = encodeURIComponent(
                                          `Hello ${subBuyer},\n\nOrder placed successfully.\n\nBrand: ${subItemBrand}\nQuantity: ${subQty.toFixed(2)} QTL\nRate: ₹${formatINR(subRate)}/QTL\n\nThank you,\nTejas Canvassing`
                                        );
 
-                                       if (manual && !cleanPhone) {
-                                         return (
-                                           <button type="button" onClick={() => handleConfirmPlacedBuyerNumber(order, sub)}
-                                             className="rounded-lg border border-outline-variant px-3 py-2 text-xs font-semibold text-on-surface">
-                                             Add WhatsApp number
-                                           </button>
-                                         );
-                                       }
-
                                        return (
                                          <div className="flex flex-col items-end gap-1 shrink-0">
 
-                                           <a
-                                             href={manual ? `https://web.whatsapp.com/send?phone=${cleanPhone}&text=${waMsg}` : cleanPhone ? `https://wa.me/${cleanPhone}?text=${waMsg}` : '#'}
-                                             target="_blank"
-                                             rel="noopener noreferrer"
-                                             onClick={(e) => {
+                                           <button type="button"
+                                             onClick={e => {
                                                e.stopPropagation();
-                                               if (manual && cleanPhone && !window.confirm(`Open WhatsApp Web draft for ${subBuyer} at +${cleanPhone}?`)) e.preventDefault();
-                                               if (!cleanPhone) {
-                                                 e.preventDefault();
-                                                 alert(`No valid phone number found for buyer "${subBuyer || 'Buyer'}".`);
-                                               }
+                                               void openSavedWhatsApp(buyerTarget(sub), waMsg);
                                              }}
-                                             className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400 rounded-lg text-[10px] font-black uppercase tracking-wider transition-all border border-emerald-500/30 cursor-pointer shadow-2xs no-underline"
+                                             className="po-web-draft"
                                              title={`Open order confirmation draft for ${subBuyer} for ${subItemBrand} (${subQty.toFixed(2)} QTL @ ₹${formatINR(subRate)})`}
                                            >
                                              <MessageSquare className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                                              <span>Open Web Draft</span>
-                                           </a>
+                                           </button>
                                          </div>
                                        );
                                      })()}
@@ -4730,8 +4671,6 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                   <summary className="cursor-pointer font-semibold">Other ways to send</summary>
                   <div className="mt-2 flex flex-wrap items-center gap-2">
                   {(() => {
-                    const phoneVal = (poOrder?.phone || localStorage.getItem('userPhone') || '').replace(/[^0-9]/g, '');
-                    const waDigits = phoneVal.length === 10 ? `91${phoneVal}` : phoneVal;
                     const totalVolume = subOrders.reduce((sum: number, s: any) => sum + (parseFloat(s.qty) || 0), 0);
                     const poWaText = encodeURIComponent(`Tejas Canvassing PO ${poOrder?.id}: Today's consolidated orders issued to ${supplierName}. Total Volume: ${totalVolume} QTLS.\nRecipient: ${poRecipient}`);
                     const poBodyText = encodeURIComponent(`DEAR ${supplierName.toUpperCase()},\n\nPlease find Purchase Order ${poOrder?.id} for ${totalVolume} QTLS compiled by Tejas Canvassing.\n\nItems:\n${subOrders.map((s: any) => `- ${s.buyer}: ${s.product || 'Rice'} (${s.qty} QTLS @ ₹${s.rate})`).join('\n')}\n\nTerms: Loading days: ${poOrder?.loadingDays || 5}`);
@@ -4741,15 +4680,20 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
 
                     return (
                       <>
-                        <a
-                          href={`https://api.whatsapp.com/send?phone=${waDigits}&text=${poWaText}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                        <button type="button" onClick={() => {
+                          const supplierIds = new Set([poOrder.supplierId, ...subOrders.map((s: any) => s.supplierId)].filter(Boolean));
+                          const mismatch = subOrders.some((s: any) => s.supplier && buyerRecipientKey(s.supplier) !== buyerRecipientKey(rawSupplierName));
+                          if (!(poOrder.supplier || poOrder.originalOrders?.[0]?.supplier) || buyerRecipientKey(rawSupplierName) !== buyerRecipientKey(supplierName) || supplierIds.size > 1 || mismatch) {
+                            alert('Verify the supplier on this PO before opening WhatsApp.');
+                            return;
+                          }
+                          void openSavedWhatsApp({ kind: 'supplier', name: rawSupplierName, id: [...supplierIds][0] }, poWaText);
+                        }}
                           className="px-3.5 py-2.5 bg-emerald-600/10 hover:bg-emerald-600/20 text-emerald-700 dark:text-emerald-300 rounded-xl text-xs font-bold transition-all border border-emerald-500/30 flex items-center gap-1.5 no-underline"
                         >
                           <MessageSquare className="w-4 h-4 text-emerald-600" />
                           WhatsApp PO
-                        </a>
+                        </button>
                         <a
                           href={gmailUrl}
                           onClick={() => recordPoDraftOpened(poOrder.id)}
