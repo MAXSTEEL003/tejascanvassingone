@@ -3214,137 +3214,142 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         animate={{ opacity: 1, y: 0, scale: 1 }}
         transition={{ duration: 0.42, ease: [0.16, 1, 0.3, 1] }}
         className={cn(
-          "flex flex-col lg:flex-row lg:items-center justify-between gap-3 liquid-glass p-3.5 sm:p-4 rounded-2xl shadow-sm",
+          "po-tools liquid-glass p-3.5 sm:p-4 rounded-2xl shadow-sm",
           "premium-border",
         )}
       >
-        {/* Status / Arrived Filter Tabs */}
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1.5 text-xs font-black text-secondary uppercase tracking-widest mr-1">
-            <Filter className={cn("w-4 h-4", "text-primary")} />
-            <span>Filter:</span>
-          </div>
+        <label className="relative block w-full">
+          <Search aria-hidden="true" className="absolute left-4 top-1/2 size-5 -translate-y-1/2 text-secondary" />
+          <input
+            type="search"
+            aria-label="Search placed orders"
+            value={orderSearch}
+            onChange={(event) => setOrderSearch(event.target.value)}
+            placeholder="Search PO, buyer, brand…"
+            className="w-full rounded-xl border border-outline-variant bg-surface-container h-13 pl-12 pr-4 text-base text-on-surface focus:outline-none focus:ring-2 focus:ring-primary"
+          />
+        </label>
+        <div className="po-controls">
+          {/* Status / Arrived Filter Tabs */}
+          <div className="po-tabs">
+            <div className="flex items-center gap-1.5 text-xs font-black text-secondary uppercase tracking-widest mr-1">
+              <Filter className={cn("w-4 h-4", "text-primary")} />
+              <span>Filter:</span>
+            </div>
 
-          <button
-            type="button"
-            onClick={() => setStatusFilter('all')}
-            className={cn(
-              "px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer border flex items-center gap-2",
-              statusFilter === 'all'
-                ? "bg-primary text-on-primary border-primary shadow-sm"
-                : "bg-surface text-secondary hover:bg-surface-container border-outline-variant/40"
-            )}
-            aria-pressed={statusFilter === 'all'}
-          >
-            <span>All Orders</span>
-            <span className={cn(
-              "text-[10px] px-1.5 py-0.5 rounded font-mono font-bold",
-              statusFilter === 'all' ? "bg-black/20 text-white" : "bg-neutral-200 dark:bg-neutral-800 text-secondary"
-            )}>
-              {counts.all}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setStatusFilter('arrived')}
-            className={cn(
-              "px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer border flex items-center gap-2",
-              statusFilter === 'arrived'
-                ? "bg-emerald-600 text-white border-emerald-600 shadow-md shadow-emerald-600/20"
-                : "bg-surface text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10 border-outline-variant/40"
-            )}
-            aria-pressed={statusFilter === 'arrived'}
-          >
-            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
-            <span>Arrived</span>
-            <span className={cn(
-              "text-[10px] px-1.5 py-0.5 rounded font-mono font-bold",
-              statusFilter === 'arrived' ? "bg-white/20 text-white" : "bg-emerald-500/15 text-emerald-800 dark:text-emerald-300"
-            )}>
-              {counts.arrived}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setStatusFilter('in_transit')}
-            className={cn(
-              "px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer border flex items-center gap-2",
-              statusFilter === 'in_transit'
-                ? "bg-amber-600 text-white border-amber-600 shadow-md shadow-amber-600/20"
-                : "bg-surface text-secondary hover:bg-surface-container border-outline-variant/40"
-            )}
-            aria-pressed={statusFilter === 'in_transit'}
-          >
-            <Truck className="w-3.5 h-3.5 text-amber-500" />
-            <span>In Transit</span>
-            <span className={cn(
-              "text-[10px] px-1.5 py-0.5 rounded font-mono font-bold",
-              statusFilter === 'in_transit' ? "bg-white/20 text-white" : "bg-neutral-200 dark:bg-neutral-800 text-secondary"
-            )}>
-              {counts.inTransit}
-            </span>
-          </button>
-        </div>
-
-        {/* Dropdown Selectors */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          <label className="relative w-full sm:w-48">
-            <Search aria-hidden="true" className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-secondary" />
-            <input
-              aria-label="Search placed orders"
-              value={orderSearch}
-              onChange={(event) => setOrderSearch(event.target.value)}
-              placeholder="Search PO, buyer, brand…"
-              className="w-full rounded-xl border border-outline-variant bg-surface-container py-2.5 pl-9 pr-3 text-xs text-on-surface focus:outline-none focus:ring-1 focus:ring-primary"
-            />
-          </label>
-          {/* Date Sort Order Dropdown */}
-          <div className="w-full sm:w-40">
-            <select
-              aria-label="Sort placed orders by date"
-              value={sortOrder}
-              onChange={(e) => {
-                const nextSort = e.target.value as OrderPlacementSortDirection;
-                sortOrderRef.current = nextSort;
-                setSortOrder(nextSort);
-              }}
-              className="w-full bg-surface-container text-on-surface text-xs font-bold px-3 py-2.5 rounded-xl border border-outline-variant focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer tracking-wider"
+            <button
+              type="button"
+              onClick={() => setStatusFilter('all')}
+              className={cn(
+                "px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer border flex items-center gap-2",
+                statusFilter === 'all'
+                  ? "bg-primary text-on-primary border-primary shadow-sm"
+                  : "bg-surface text-secondary hover:bg-surface-container border-outline-variant/40"
+              )}
+              aria-pressed={statusFilter === 'all'}
             >
-              <option value="newest">Newest First</option>
-              <option value="oldest">Oldest First</option>
-            </select>
-          </div>
+              <span>All Orders</span>
+              <span className={cn(
+                "text-[10px] px-1.5 py-0.5 rounded font-mono font-bold",
+                statusFilter === 'all' ? "bg-black/20 text-white" : "bg-neutral-200 dark:bg-neutral-800 text-secondary"
+              )}>
+                {counts.all}
+              </span>
+            </button>
 
-          {/* Status Dropdown Filter */}
-          <div className="w-full sm:w-44">
-            <select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as any)}
-              className="w-full bg-surface-container text-on-surface text-xs font-bold px-3 py-2.5 rounded-xl border border-outline-variant focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer tracking-wider"
+            <button
+              type="button"
+              onClick={() => setStatusFilter('arrived')}
+              className={cn(
+                "px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer border flex items-center gap-2",
+                statusFilter === 'arrived'
+                  ? "bg-emerald-600 text-white border-emerald-600 shadow-md shadow-emerald-600/20"
+                  : "bg-surface text-emerald-700 dark:text-emerald-400 hover:bg-emerald-500/10 border-outline-variant/40"
+              )}
+              aria-pressed={statusFilter === 'arrived'}
             >
-              <option value="all">📦 Status: All Orders</option>
-              <option value="arrived">✅ Status: Arrived</option>
-              <option value="in_transit">🚚 Status: In Transit</option>
-            </select>
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" />
+              <span>Arrived</span>
+              <span className={cn(
+                "text-[10px] px-1.5 py-0.5 rounded font-mono font-bold",
+                statusFilter === 'arrived' ? "bg-white/20 text-white" : "bg-emerald-500/15 text-emerald-800 dark:text-emerald-300"
+              )}>
+                {counts.arrived}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setStatusFilter('in_transit')}
+              className={cn(
+                "px-3.5 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer border flex items-center gap-2",
+                statusFilter === 'in_transit'
+                  ? "bg-amber-600 text-white border-amber-600 shadow-md shadow-amber-600/20"
+                  : "bg-surface text-secondary hover:bg-surface-container border-outline-variant/40"
+              )}
+              aria-pressed={statusFilter === 'in_transit'}
+            >
+              <Truck className="w-3.5 h-3.5 text-amber-500" />
+              <span>In Transit</span>
+              <span className={cn(
+                "text-[10px] px-1.5 py-0.5 rounded font-mono font-bold",
+                statusFilter === 'in_transit' ? "bg-white/20 text-white" : "bg-neutral-200 dark:bg-neutral-800 text-secondary"
+              )}>
+                {counts.inTransit}
+              </span>
+            </button>
           </div>
 
-          {/* Supplier Dropdown Filter */}
-          {allSuppliers.length > 0 && (
-            <div className="w-full sm:w-52">
+          {/* Dropdown Selectors */}
+          <div className="po-selects">
+            {/* Date Sort Order Dropdown */}
+            <div className="min-w-0">
               <select
-                value={supplierFilter}
-                onChange={(e) => setSupplierFilter(e.target.value)}
+                aria-label="Sort placed orders by date"
+                value={sortOrder}
+                onChange={(e) => {
+                  const nextSort = e.target.value as OrderPlacementSortDirection;
+                  sortOrderRef.current = nextSort;
+                  setSortOrder(nextSort);
+                }}
                 className="w-full bg-surface-container text-on-surface text-xs font-bold px-3 py-2.5 rounded-xl border border-outline-variant focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer tracking-wider"
               >
-                <option value="all">🌐 All Regional Suppliers</option>
-                {allSuppliers.map((sup) => (
-                  <option key={sup} value={sup}>🌾 {sup}</option>
-                ))}
+                <option value="newest">Newest First</option>
+                <option value="oldest">Oldest First</option>
               </select>
             </div>
-          )}
+
+            {/* Status Dropdown Filter */}
+            <div className="min-w-0">
+              <select
+                aria-label="Filter by status"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value as any)}
+                className="w-full bg-surface-container text-on-surface text-xs font-bold px-3 py-2.5 rounded-xl border border-outline-variant focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer tracking-wider"
+              >
+                <option value="all">📦 Status: All Orders</option>
+                <option value="arrived">✅ Status: Arrived</option>
+                <option value="in_transit">🚚 Status: In Transit</option>
+              </select>
+            </div>
+
+            {/* Supplier Dropdown Filter */}
+            {allSuppliers.length > 0 && (
+              <div className="min-w-0">
+                <select
+                  aria-label="Filter by supplier"
+                  value={supplierFilter}
+                  onChange={(e) => setSupplierFilter(e.target.value)}
+                  className="w-full bg-surface-container text-on-surface text-xs font-bold px-3 py-2.5 rounded-xl border border-outline-variant focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer tracking-wider"
+                >
+                  <option value="all">🌐 All Regional Suppliers</option>
+                  {allSuppliers.map((sup) => (
+                    <option key={sup} value={sup}>🌾 {sup}</option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
         </div>
       </motion.div>
 

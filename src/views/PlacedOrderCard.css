@@ -252,3 +252,27 @@
   .po-grid > div:first-child { grid-column: span 2; }
   .po-grid > div:last-child { grid-column: auto; }
 }
+
+.po-tools { container-type: inline-size; }
+.po-controls, .po-tabs, .po-selects { display: flex; align-items: center; gap: 8px; }
+.po-controls { margin-top: 12px; justify-content: space-between; }
+.po-tabs button { min-height: 40px; padding-inline: 12px; font-weight: 650; text-transform: none; letter-spacing: normal; font-size: 13px; }
+.po-tabs button[aria-pressed="true"] svg { color: inherit; }
+.po-selects { display: grid; grid-template-columns: 140px 180px 210px; }
+.po-selects select { height: 40px; }
+@container (max-width: 1030px) {
+  .po-controls { flex-direction: column; align-items: stretch; }
+  .po-selects { grid-template-columns: 1fr 1.25fr 1.5fr; }
+}
+@container (max-width: 570px) {
+  .po-tabs { display: grid; grid-template-columns: repeat(3,1fr); gap: 5px; }
+  .po-tabs > div, .po-tabs svg { display: none; }
+  .po-tabs button { justify-content: center; padding-inline: 3px; gap: 4px; font-size: 12px; min-height: 44px; }
+  .po-selects { grid-template-columns: 2fr 3fr; }
+  .po-selects > div:nth-child(3) { grid-column: 1/-1; }
+  .po-selects select { height: 44px; padding-inline: 6px; }
+}
+
+@container (max-width: 390px) {
+  .po-selects { grid-template-columns: 1fr; }
+}
