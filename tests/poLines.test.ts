@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { failedRetryLine, summarizePoLines } from '../src/utils/poLines';
+import { failedRetryLine, summarizePoLines, storedFailedRetryLine } from '../src/utils/poLines';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes } from '../src/utils/orderNotificationMerge';
-import { retryContactFields, buyerRecipientKey } from '../src/utils/manualOrderWhatsApp';
+import { retryContactFields, buyerRecipientKey, savedRetryContact, bindManualBuyer } from '../src/utils/manualOrderWhatsApp';
 import { NotificationReliabilityService, createInMemoryNotificationAdapter, createInMemoryNotificationState } from '../src/server/notificationReliabilityService';
 
 const good = { id: 'MO-11', buyer: 'Sample', whatsappStatus: 'Accepted', whatsappMessageId: 'msg1' };
@@ -51,4 +51,39 @@ test('same-message failure shows provider details, stale failures cannot downgra
   assert.equal(merge(good).whatsappError, 'Undeliverable');
   assert.equal(merge({ ...good, whatsappMessageId: 'later' }).whatsappStatus, 'Accepted');
   assert.equal(merge({ ...good, whatsappStatus: 'Delivered' }).whatsappStatus, 'Delivered');
+});
+
+test('saved retry contact requires a unique active buyer and flags shared phones for review', () => {
+  const buyer = { id: 'BUY-1', name: 'Sample', type: 'buyers', phone: '9000000001' };
+  const shared = { ...buyer, id: 'BUY-2', name: 'Sample - East' };
+  assert.deepEqual(savedRetryContact(failed, [buyer, shared]), {
+    id: buyer.id, key: 'sample', phone: '919000000001', shared: true,
+  });
+  assert.equal(bindManualBuyer(failed, [buyer, shared]), failed);
+  assert.equal(savedRetryContact(failed, [shared]), null);
+  assert.equal(savedRetryContact(failed, [buyer, { ...shared, name: buyer.name }]), null);
+  assert.equal(savedRetryContact({ ...failed, buyerId: 'BUY-2' }, [buyer, shared]), null);
+  assert.equal(savedRetryContact(failed, [buyer], ['BUY-1']), null);
+  for (const change of [{ phone: '' }, { type: 'suppliers' }, { status: 'Inactive' }, { isArchived: true }]) {
+    assert.equal(savedRetryContact(failed, [{ ...buyer, ...change }]), null);
+  }
+});
+
+test('targeted review uses the current saved number and rejects concurrent contact edits', () => {
+  const old = { ...failed, phone: '9000000002', whatsappRecipientBuyer: 'sample' };
+  const contact = savedRetryContact(old, [{ id: 'BUY-1', name: 'Sample', phone: '9000000001' }]);
+  assert.equal(contact?.phone, '919000000001');
+  const reviewed = { ...old, phone: contact!.phone.slice(2) };
+  const update = (row: typeof old) => retryContactFields({ originalOrders: [good, row] }, [old], [reviewed], getSubOrderStableKey, old.id);
+  assert.deepEqual(update(old), { originalOrders: [good, reviewed] });
+  assert.equal(update({ ...old, phone: '9000000003' }), null);
+});
+
+test('review uses the stored order key even if display numbering padded the reference', () => {
+  const stored = { ...failed, supplierSubOrderNo: 'ABC-704' };
+  const display = { ...failed, supplierSubOrderNo: 'ABC-0704' };
+  assert.equal(storedFailedRetryLine([good, stored], display), stored);
+  assert.equal(storedFailedRetryLine([stored, stored], display), null);
+  assert.equal(storedFailedRetryLine([{ ...stored, whatsappStatus: 'Accepted' }], display), null);
+  assert.equal(storedFailedRetryLine([{ ...stored, id: 'MO-99' }], display), null);
 });
