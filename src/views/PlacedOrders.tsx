@@ -3,7 +3,7 @@ import { rememberBuyerContacts } from '../services/whatsAppConfirmations';
 import { buyerTarget, sameContact, type SavedContact } from '../utils/whatsAppDirectory';
 import { fetchWhatsAppDirectory, openSavedWhatsApp } from '../services/whatsAppDirectory';
 import './PlacedOrderCard.css';
-import { summarizePoLines, failedRetryLine, storedFailedRetryLine } from '../utils/poLines';
+import { summarizePoLines, failedRetryLine, checkStoredRetry } from '../utils/poLines';
 import { recordRedirect } from '../lib/recordRedirect';
 import {archiveOrders} from '../lib/orderArchive';
 import { receiveOrder, publishReceipt } from '../lib/receiveOrder';
@@ -75,7 +75,7 @@ import {
   type SubOrderArrivalSpec
 } from '../utils/arrivalOrderMerge';
 import { cacheCommitted, canonical, commitArrivals } from '../lib/arrivalTransactions';
-import { collection, getDocsFromServer, onSnapshot, query, where } from 'firebase/firestore';
+import { collection, doc, getDocFromServer, getDocsFromServer, onSnapshot, query, where } from 'firebase/firestore';
 import { getVerifiedUserRole, getValidAuthToken } from '../lib/auth';
 import { formatDateDisplay } from '../utils/dateUtils';
 import { generateSupplierPOEmailHtml, generateSupplierPOA4PrintHtml, printPoDocument, resolveBuyerProfile, formatPoDate, resolveSupplierProfile, isAuthenticSupplierEmail } from '../utils/poEmailTemplate';
@@ -94,6 +94,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import {
   resolveSubOrderNumber, 
   resolveGroupedPoNumber, 
+  reconcilePlacedOrdersWithCloud,
   normalizePlacedOrdersSequential, 
   invalidateOperationalOrdersCache,
   getPlacedOrderVolume,
@@ -1076,10 +1077,26 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     try {
       const allLines = Array.isArray(order.originalOrders) && order.originalOrders.length
         ? order.originalOrders : [order];
-      const original = targetSubOrderKey ? failedRetryLine(allLines, targetSubOrderKey) : allLines;
+      let original = targetSubOrderKey ? failedRetryLine(allLines, targetSubOrderKey) : allLines;
       if (!original.length) {
         setToastMessage('Refresh the order to verify the failed buyer before retrying.');
         return;
+      }
+      if (targetSubOrderKey) {
+        // Confirm against the server version, even if the user clicked during initial cache rendering.
+        const snapshot = await getDocFromServer(doc(db, 'placed_orders', String(order.id).trim().replace(/^#/, '')));
+        const current = snapshot.data();
+        if (!current || current.isArchived || current.isDeleted) {
+          setToastMessage('This order is missing or archived. No retry was sent.');
+          return;
+        }
+        const check = checkStoredRetry(current.originalOrders?.length ? current.originalOrders : [current], original[0]);
+        if (check.error) {
+          setToastMessage(check.error);
+          void loadOrders(true);
+          return;
+        }
+        original = [check.line];
       }
       const lookup = await fetchWhatsAppDirectory();
       const reviewed = new Map<string, SavedContact>();
@@ -1112,18 +1129,23 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
 
       if (targetSubOrderKey) {
         const saved = await runPlacedOrderTransaction(order.id, current => {
-          if (!current) return { shouldAbort: true };
+          if (!current || current.isArchived || current.isDeleted) {
+            return { shouldAbort: true, abortReason: 'This order is missing or archived. No retry was sent.' };
+          }
           const rows = current.originalOrders?.length ? current.originalOrders : [current];
-          const stored = storedFailedRetryLine(rows, original[0]);
-          if (!stored) return { shouldAbort: true };
-          const before = { ...original[0], supplierSubOrderNo: stored.supplierSubOrderNo, subOrderNo: stored.subOrderNo };
-          const fields = retryContactFields(current, [before], subs, getSubOrderStableKey, getSubOrderStableKey(stored));
-          if (!fields) return { shouldAbort: true };
+          const { line: stored, error } = checkStoredRetry(rows, original[0]);
+          if (error) return { shouldAbort: true, abortReason: error };
+          if (stored.whatsappMessageId !== original[0].whatsappMessageId) {
+            return { shouldAbort: true, abortReason: 'Another WhatsApp attempt was recorded. Check Change Logs before retrying.' };
+          }
+          const fields = retryContactFields(current, original, subs, getSubOrderStableKey, getSubOrderStableKey(stored));
+          if (!fields) return { shouldAbort: true, abortReason: 'The saved contact or reference changed during confirmation. Review it again.' };
           const line = { ...stored, phone: subs[0].phone, whatsappRecipientBuyer: subs[0].whatsappRecipientBuyer };
           return { updateFields: fields, result: { fields, line } };
         });
         if (!saved?.result || saved.aborted) {
-          setToastMessage('Order changed or contact could not be saved. Refresh before resending.');
+          setToastMessage(saved?.abortReason || 'No saved order was found. No retry was sent.');
+          void loadOrders(true);
           return;
         }
         subs = [saved.result.line];
@@ -2101,7 +2123,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         finalArrivals = grid.filter(g => g && Object.keys(g).length > 0);
       }
 
-      const mergedPlaced = [...effectiveSavedPlaced, ...cloudPlaced];
+      const mergedPlaced = reconcilePlacedOrdersWithCloud(cloudPlaced, effectiveSavedPlaced);
       const mergedProc = [...cloudProcurements, ...savedProcurements];
 
       const cloudOrders = isMerchant

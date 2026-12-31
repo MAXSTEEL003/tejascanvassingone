@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { failedRetryLine, summarizePoLines, storedFailedRetryLine } from '../src/utils/poLines';
+import { checkStoredRetry, failedRetryLine, summarizePoLines, storedFailedRetryLine } from '../src/utils/poLines';
 import { getSubOrderStableKey, mergeSubOrderNotificationOutcomes } from '../src/utils/orderNotificationMerge';
 import { retryContactFields, buyerRecipientKey, savedRetryContact, bindManualBuyer } from '../src/utils/manualOrderWhatsApp';
 import { NotificationReliabilityService, createInMemoryNotificationAdapter, createInMemoryNotificationState } from '../src/server/notificationReliabilityService';
@@ -86,4 +86,26 @@ test('review uses the stored order key even if display numbering padded the refe
   assert.equal(storedFailedRetryLine([stored, stored], display), null);
   assert.equal(storedFailedRetryLine([{ ...stored, whatsappStatus: 'Accepted' }], display), null);
   assert.equal(storedFailedRetryLine([{ ...stored, id: 'MO-99' }], display), null);
+});
+
+test('retry reads the saved contact before review and guards changes during review', () => {
+  const displayed = { ...failed, phone: '', whatsappRecipientBuyer: '', supplierSubOrderNo: 'SSR-0002' };
+  const saved = { ...failed, phone: '9000000001', whatsappRecipientBuyer: 'sample', supplierSubOrderNo: 'SSR-2' };
+  const reviewed = { ...saved, phone: '9000000002' };
+  const before = checkStoredRetry([saved], displayed).line;
+  assert.equal(before, saved);
+  const fields = (row: typeof saved) => retryContactFields({ originalOrders: [row] }, [before], [reviewed], getSubOrderStableKey, 'SSR-2');
+  assert.deepEqual(fields(saved), { originalOrders: [reviewed] });
+  assert.equal(fields({ ...saved, phone: '9000000003' }), null);
+  assert.match(checkStoredRetry([{ ...saved, buyer: 'Other' }], displayed).error!, /buyer/);
+  assert.match(checkStoredRetry([{ ...saved, whatsappStatus: 'Delivered' }], displayed).error!, /Delivered/);
+  assert.match(checkStoredRetry([saved, saved], displayed).error!, /unique/);
+});
+
+test('legacy generated display IDs can only match a unique permanent sub-order', () => {
+  const saved = { buyer: 'Example', subOrderId: 'SUB-1', supplierSubOrderNo: 'SSR-2', whatsappStatus: 'Failed' };
+  const displayed = { ...saved, id: 'TC-EXAMPLE-sub-1', supplierSubOrderNo: 'SSR-0002' };
+  assert.equal(storedFailedRetryLine([saved], displayed), saved);
+  assert.equal(storedFailedRetryLine([saved, saved], displayed), null);
+  assert.equal(storedFailedRetryLine([{ ...saved, subOrderId: 'SUB-2' }], displayed), null);
 });
