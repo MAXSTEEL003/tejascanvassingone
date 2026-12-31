@@ -1,0 +1,137 @@
+.po-card {
+  --line: #d8dee6;
+  --muted: #475569;
+  --panel: #f7f9fb;
+  --red: #a22031;
+  container-type: inline-size;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: white;
+  color: #111b29;
+  font: 14px/1.35 Geist,Arial,sans-serif;
+  overflow-wrap: anywhere;
+  box-shadow: 0 2px 5px #18283a08;
+}
+.dark .po-card {
+  --line: #384457;
+  --muted: #bdc9da;
+  --panel: #202a38;
+  --red: #ffa5ad;
+  background: #151c28;
+  color: #eef4ff;
+}
+.po-top, .po-id, .po-actions, .po-failure, .po-failure button, .po-state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.po-top {
+  display: grid;
+  grid-template-columns: 1.25fr 2.4fr 1fr 1.15fr auto;
+  font-weight: 700;
+  font-size: clamp(15px,1.55cqi,20px);
+  text-transform: uppercase;
+}
+.po-top > div:not(.po-id) { padding-left: 2cqi; border-left: 1px solid var(--line); }
+.po-top > div:last-child { font-size: 1.23em; }
+.po-top small, .po-grid small, .po-id div > span {
+  display: block;
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--muted);
+}
+.po-id { color: var(--red); gap: 1.5cqi; }
+.po-id > svg { flex: none; margin-inline: 1cqi; }
+.po-id h3 > span:first-child { font: 700 1.15em/1.25 Geist,Arial,sans-serif; color: var(--red); }
+.po-expand { order: 1; padding: 8px; border-radius: 8px; border: 1px solid var(--line); }
+.po-card button { cursor: pointer; }
+.po-card button:disabled { cursor: not-allowed; opacity: .55; }
+.po-card button:hover { filter: brightness(.92); }
+.po-buyers, .po-notices, .po-table {
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 11px 14px;
+}
+.po-buyers h4, .po-batch h4 { color: inherit; text-transform: uppercase; font: 700 17px/1.4 Geist,Arial,sans-serif; letter-spacing: normal; }
+.po-buyers div { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.po-buyers span {
+  flex: 1 1 auto;
+  max-width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 12px;
+  font-size: clamp(14px,1.4cqi,18px);
+  text-transform: uppercase;
+  font-weight: 600;
+}
+.po-buyers span::before { content: ''; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #d47878; margin-right: 10px; }
+.po-notices { background: var(--panel); }
+.po-notices button, .po-actions button, .po-notices > div > div > span, .po-state, .po-failure button {
+  font: 500 clamp(13px,1.23cqi,16px)/1.3 Geist,Arial,sans-serif;
+  padding: 7px 10px;
+  border-radius: 7px;
+  letter-spacing: normal;
+  text-transform: none;
+  gap: 6px;
+}
+.po-actions { flex-wrap: wrap; margin: 13px 3px 0; gap: 8px; }
+.po-actions button { flex: auto; justify-content: center; }
+.po-actions button, .po-notices button { border: 1px solid var(--line); background: transparent; color: inherit; }
+.po-actions button:first-child, .po-failure button { background: #b91f32; color: white; border-color: transparent; }
+.po-actions button[title*="redirect"] { color: #9962cc; }
+.po-actions button[class*="red-"] { color: var(--red); background: #ef444414; }
+.po-actions button[class*="emerald"], .po-notices button:last-child { color: #138353; }
+.po-state { display: inline-flex; background: var(--panel); }
+.po-state:is([data-status="Accepted"],[data-status="Delivered"]), .po-notices > div > div > span[data-status="Sent"], .po-grid button[title^="Record Arrival"] {
+  background: #e4f5eb;
+  color: #155c39;
+  border-color: #acd6bc;
+}
+.po-state[data-status="Failed"] { background: #ffe7e6; color: #982531; }
+.po-notices .po-state[data-status="Failed"] { background: #fff0cc; color: #875009; }
+.po-batch { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 14px; }
+.po-batch > div:first-child span { font: 400 13px Geist,Arial,sans-serif; color: var(--muted); }
+.po-table { padding: 0; overflow: hidden; }
+.po-grid {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 1fr 2.65fr 1.3fr 1.1fr 1.05fr 1.36fr 1.2fr;
+  padding: 8px 12px;
+  gap: 8px;
+  font-size: clamp(13px,1.22cqi,16px);
+  font-weight: 600;
+}
+.po-labels { text-transform: uppercase; color: var(--muted); background: var(--panel); font-size: 12px; padding-block: 12px; }
+.po-line { border-top: 1px solid var(--line); }
+.po-grid b { background: #ef44441c; color: var(--red); padding: 2px 6px; border-radius: 5px; font-size: .9em; }
+.po-grid button[title^="Click to view"] { text-align: left; font-size: inherit; }
+.po-grid button[title^="Record Arrival"] { padding: 6px; font: 500 1em Geist,Arial,sans-serif; text-transform: none; letter-spacing: normal; }
+.po-grid > div:nth-child(5) span { font-size: 11px; }
+.po-grid > div:nth-child(6), .po-grid > div:last-child > div { align-items: flex-start; }
+.po-grid a { font-size: 12px; text-transform: none; padding: 3px; }
+.po-grid .po-state { font-size: .95em; padding: 4px 8px; }
+.po-failure { flex-wrap: wrap; justify-content: space-between; background: #fee6e6; color: #842332; padding: 9px 14px; }
+.po-failure span { flex: 1 1 240px; }
+@container (max-width: 980px) {
+  .po-grid { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; padding: 14px; }
+  .po-labels { display: none; }
+  .po-grid > div:nth-child(2) { grid-column: span 2; }
+  .po-grid > div:nth-child(4)::before { content: 'Subtotal'; display: block; color: var(--muted); }
+  .po-grid > div:nth-child(5)::before { content: 'Pay status'; display: block; color: var(--muted); }
+  .po-grid > div:last-child::before { content: 'WhatsApp '; }
+  .po-grid > div:last-child { grid-column: span 2; }
+}
+@container (max-width: 690px) {
+  .po-top { grid-template-columns: 1fr 1fr auto; }
+  .po-expand { grid-area: 1/3; }
+  .po-top > div:not(.po-id) { border: none; padding: 0; }
+  .po-top .po-id { grid-column: span 2; }
+  .po-top > div:nth-child(3) { grid-column: 1/-1; }
+  .po-top > div:last-child { grid-column: span 2; }
+  .po-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .po-grid > div:first-child { grid-column: span 2; }
+  .po-grid > div:first-child small { display: inline; margin-left: 10px; }
+}

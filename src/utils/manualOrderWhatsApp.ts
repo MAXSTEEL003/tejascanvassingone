@@ -104,12 +104,14 @@ export function resolveRetryBuyer(
 
 // Merge contacts into the latest snapshot without replacing concurrent business edits.
 export function retryContactFields(
-  current: any, before: any[], reviewed: any[], keyOf: (line: any) => string,
+  current: any, before: any[], reviewed: any[], keyOf: (line: any) => string, targetKey?: string,
 ) {
   if (!current || current.isArchived || current.isDeleted || before.length !== reviewed.length) return null;
   const grouped = Array.isArray(current.originalOrders) && current.originalOrders.length > 0;
   const rows: any[] = grouped ? current.originalOrders : [current];
-  if (rows.length !== before.length) return null;
+  if (targetKey) {
+    if (before.length !== 1 || keyOf(before[0]) !== targetKey) return null;
+  } else if (rows.length !== before.length) return null;
   const updated = [...rows];
   for (const [index, old] of before.entries()) {
     const key = keyOf(old);

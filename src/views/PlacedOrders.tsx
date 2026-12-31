@@ -1,3 +1,5 @@
+import './PlacedOrderCard.css';
+import { summarizePoLines, failedRetryLine } from '../utils/poLines';
 import { recordRedirect } from '../lib/recordRedirect';
 import {archiveOrders} from '../lib/orderArchive';
 import { receiveOrder, publishReceipt } from '../lib/receiveOrder';
@@ -1089,7 +1091,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     }
   };
 
-  const handleRetryWhatsApp = async (order: any, e?: React.MouseEvent, resend = false) => {
+  const handleRetryWhatsApp = async (order: any, e?: React.MouseEvent, resend = false, targetSubOrderKey?: string) => {
     if (e) e.stopPropagation();
     if (!order || !order.id) return;
     if (isOfflinePlacedOrder(order)) {
@@ -1102,8 +1104,13 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
     setRetryingOrderWhatsApp(order.id);
     let dispatchStarted = false;
     try {
-      const original = Array.isArray(order.originalOrders) && order.originalOrders.length
+      const allLines = Array.isArray(order.originalOrders) && order.originalOrders.length
         ? order.originalOrders : [order];
+      const original = targetSubOrderKey ? failedRetryLine(allLines, targetSubOrderKey) : allLines;
+      if (!original.length) {
+        setToastMessage('Refresh the order to verify the failed buyer before retrying.');
+        return;
+      }
       const needsContact = original.some((line: any) => isManualOrder(line) && !getManualWhatsAppRecipient(line));
       let subs = original;
       if (needsContact) {
@@ -1155,7 +1162,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
 
       if (needsContact) {
         const saved = await runPlacedOrderTransaction(order.id, current => {
-          const fields = retryContactFields(current, original, subs, getSubOrderStableKey);
+          const fields = retryContactFields(current, original, subs, getSubOrderStableKey, targetSubOrderKey);
           return fields ? { updateFields: fields, result: fields } : { shouldAbort: true };
         });
         if (!saved?.result || saved.aborted) {
@@ -1169,6 +1176,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         orderId: order.id,
         poNumber: order.id,
         channel: 'whatsapp',
+        targetSubOrderKey,
         forceResendWhatsApp: resend,
         whatsappRequests: whatsappRetryPayloads,
       });
@@ -1177,6 +1185,9 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         throw new Error(durableRes.error || 'Admin authentication required to retry WhatsApp notifications.');
       }
 
+      if (targetSubOrderKey && durableRes.whatsappResults.length !== 1) {
+        throw new Error('No unique retry outcome. Refresh before trying again.');
+      }
       const updatedSubsOutcomes = subs.map((sub: any) => {
         if (isManualOrder(sub) && !getManualWhatsAppRecipient(sub)) {
           return { stableKey: getSubOrderStableKey(sub), subId: sub.id || null, whatsappSent: false, whatsappStatus: 'Failed' as const, whatsappError: missingManualWhatsAppRecipient };
@@ -1227,6 +1238,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
           phone: match.recipient || sub.phone || '',
           whatsappSent: isAccepted,
           whatsappStatus: mappedStatus,
+          whatsappErrorCode: match.errorCode,
           whatsappError: (isAccepted || isSimulated) ? undefined : (match.error || 'WhatsApp notification failed'),
           whatsappMessageId: match.messageId || sub.whatsappMessageId,
           whatsappSentAt: isAccepted ? (sub.whatsappSentAt || new Date().toISOString()) : sub.whatsappSentAt,
@@ -1238,7 +1250,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       const txnResult = await runPlacedOrderTransaction(order.id, (currentDoc) => {
         const latestOriginalOrders = (currentDoc && Array.isArray(currentDoc.originalOrders) && currentDoc.originalOrders.length > 0)
           ? currentDoc.originalOrders
-          : (order.originalOrders || subs);
+          : (order.originalOrders?.length ? order.originalOrders : subs);
 
         const { mergedSubOrders, overallWaStatus, overallWaError } = mergeSubOrderNotificationOutcomes(
           latestOriginalOrders,
@@ -1268,6 +1280,10 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         };
       });
 
+      if (targetSubOrderKey && !txnResult?.result) {
+        setToastMessage('Could not refresh retry status. Reload the order before trying again.');
+        return;
+      }
       const committedUpdate = txnResult?.result?.waNotificationFields || {
         originalOrders: subs,
         whatsappSent: false,
@@ -1302,7 +1318,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       }
 
       // Concurrency guard in atomic transaction: Do NOT overwrite a newer successful Accepted/Delivered state with a delayed exception
-      await runPlacedOrderTransaction(order.id, (currentDoc) => {
+      if (!targetSubOrderKey) await runPlacedOrderTransaction(order.id, (currentDoc) => {
         return applyWhatsAppFailureGuard(currentDoc, errorMsg);
       }).catch(() => null);
 
@@ -3452,6 +3468,8 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
               const calculatedAmt = calculateGroupedPoTotalAmount(order);
               const displayTotalStr = calculatedAmt > 0 ? `₹ ${formatINR(calculatedAmt)}` : (typeof order.total === 'number' ? `₹ ${formatINR(order.total)}` : (order.total || '₹ 0'));
 
+              const { buyers, counts, lines } = summarizePoLines(order);
+              const grouped = Boolean(order.originalOrders?.length);
               return (
                 <motion.div 
                   key={order.id}
@@ -3465,28 +3483,16 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                     y: { type: 'spring', stiffness: 280, damping: 26, delay: Math.min(idx, 6) * 0.018 },
                     scale: { duration: 0.2, delay: Math.min(idx, 6) * 0.018, ease: 'easeOut' },
                   }}
-                  className="floating-card liquid-glass p-6 rounded-2xl flex flex-col gap-6 relative overflow-hidden group interactive-card premium-border transition-all duration-300"
+                  className="po-card"
                 >
-                  <div className="absolute -right-8 -top-8 w-28 h-28 rounded-full bg-primary/10 blur-3xl pointer-events-none opacity-30 group-hover:opacity-70 transition-opacity" />
-                  <div className="flex flex-col md:flex-row gap-6 relative z-10">
-                  {/* Expand controls */}
-                  <div 
-                    className="absolute top-0 right-0 w-12 h-16 bg-primary/5 opacity-40 hover:opacity-100 transition-opacity flex items-center justify-center cursor-pointer z-10 rounded-bl-xl border-l border-b border-outline-variant/30"
-                    onClick={() => setExpandedId(expandedId === order.id ? null : order.id)}
-                  >
-                    <ChevronRight className={cn("w-5 h-5 text-primary transition-transform duration-500", expandedId === order.id && "rotate-90")} />
-                  </div>
-
-                  <div className="flex flex-col items-start md:items-center gap-2 shrink-0 w-auto md:w-20">
-                    <div className="w-16 h-16 rounded-2xl bg-surface-container flex items-center justify-center shrink-0 border border-outline-variant shadow-2xs">
-                      {order.id.startsWith('TC') || order.id.startsWith('PO') ? <Layers className="w-8 h-8 text-primary" /> : 
-                       order.status === 'In Transit' ? <Truck className="w-8 h-8 text-primary" /> : <Package className="w-8 h-8 text-secondary" />}
-                    </div>
-
-                  </div>
-
-                  <div className="flex-1 space-y-4 pr-12">
-                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+                  <div>
+                  <div className="po-top">
+                    <button type="button" className="po-expand" aria-label="Toggle batch summary" aria-expanded={expandedId === order.id}
+                    onClick={() => setExpandedId(expandedId === order.id ? null : order.id)}>
+                      <ChevronRight size={18} className={expandedId === order.id ? 'rotate-90' : ''}/>
+                    </button>
+                    <div className="po-id">
+                      <Layers size={28}/>
                       <div>
                         <h3 className="font-black text-lg flex flex-wrap items-center gap-2">
                           <span className="font-mono text-primary font-black tracking-wide text-lg" title="Encrypted Confidential Purchase Order Reference">
@@ -3503,6 +3509,13 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                             </span>
                           )}
                         </h3>
+                        <span>{order.date}</span>
+                      </div>
+                    </div>
+                    <div><small>Miller</small>
+                          {sanitizeSupplierName(order.supplier || (order.originalOrders && order.originalOrders[0]?.supplier), 'Direct Mill')}
+                    </div>
+                    <div><small>Quantity</small>
                         {(() => {
                           let qtyDisplay = String(order.items || '').trim();
                           // Strip any "TC Grouped Orders" wrapping or parentheses
@@ -3527,59 +3540,14 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                           );
                         })()}
                       </div>
-                      <div className="md:text-right">
-                        <p className="text-base font-black text-on-surface">{displayTotalStr}</p>
-                        <p className="text-[10px] font-bold text-secondary uppercase italic">{order.date}</p>
-                      </div>
+                      <div><small>Total</small>{displayTotalStr}</div>
                     </div>
-
-                    {/* Supplier & Consignee Buyers Info Panel (Replacing Progress Bar) */}
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-surface-container-low/60 dark:bg-neutral-900/40 p-4 rounded-xl border border-outline-variant/30">
-                      <div className="space-y-1">
-                        <span className="text-[9px] font-black tracking-widest text-secondary uppercase block">
-                          MILLER
-                        </span>
-                        <p className="text-xs font-black text-on-surface uppercase flex items-center gap-1.5">
-                          <span className="w-1.5 h-1.5 rounded-full bg-amber-550" />
-                          {sanitizeSupplierName(order.supplier || (order.originalOrders && order.originalOrders[0]?.supplier), 'Direct Mill')}
-                        </p>
-                      </div>
-
-                      <div className="space-y-1.5">
-                        <span className="text-[9px] font-black tracking-widest text-secondary uppercase block">
-                          BUYERS
-                        </span>
-                        <div className="flex flex-wrap gap-1.5">
-                          {(() => {
-                            const buyersList = (() => {
-                              if (order.originalOrders && Array.isArray(order.originalOrders) && order.originalOrders.length > 0) {
-                                const list = Array.from(new Set(
-                                  order.originalOrders
-                                    .map((sub: any) => (sub.buyer || sub.customerName || sub.shopName || '').trim())
-                                    .filter(Boolean)
-                                ));
-                                if (list.length > 0) return list;
-                              }
-                              if (order.buyer) {
-                                return [order.buyer];
-                              }
-                              return ['Unassigned Buyer'];
-                            })();
-
-                            return buyersList.map((buyerName: string, bIdx: number) => (
-                              <span 
-                                key={bIdx} 
-                                className="px-2 py-0.5 rounded-md bg-[#faf8f5] dark:bg-neutral-900 border border-outline-variant/40 text-[10px] font-bold text-neutral-800 dark:text-neutral-200 uppercase tracking-wide flex items-center gap-1 shadow-2xs"
-                              >
-                                <span className="w-1 h-1 rounded-full bg-primary/60 shrink-0" />
-                                <span>{buyerName}</span>
-                              </span>
-                            ));
-                          })()}
-                        </div>
-                      </div>
-                    </div>
-
+                    <section className="po-buyers">
+                      <h4>Buyers ({buyers.size}) · {lines.length} {lines.length === 1 ? 'order' : 'orders'}</h4>
+                      <div>{Array.from(buyers, ([name, count]) =>
+                        <span key={name}>{name}{count > 1 && ` (${count} orders)`}</span>
+                      )}</div>
+                    </section>
                     {/* Notification Diagnostics Panel */}
                     {(() => {
                       const trk = trackingRecordMap[order.id];
@@ -3612,16 +3580,11 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                       const resendWhatsApp = waStatus === 'Accepted' || waStatus === 'Delivered';
 
                       return (
-                        <div className="bg-surface-container-low/70 dark:bg-neutral-900/50 p-3.5 rounded-xl border border-outline-variant/30 space-y-2.5">
+                        <div className="po-notices">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-[9px] font-black tracking-widest text-secondary uppercase flex items-center gap-1">
-                                <Activity className="w-3 h-3 text-primary" />
-                                Notifications:
-                              </span>
-
                               {/* Supplier PO Email Badge */}
-                              <span className={cn(
+                              <span data-status={emailStatus} className={cn(
                                 "inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border shadow-2xs",
                                 emailStatus === 'Sent'
                                   ? "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30"
@@ -3640,26 +3603,15 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                               </span>
 
                               {/* Customer WhatsApp Badge */}
-                              <span className={cn(
-                                "inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border shadow-2xs",
-                                waStatus === 'Delivered'
-                                  ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
-                                  : waStatus === 'Accepted'
-                                  ? "bg-blue-500/10 text-blue-700 dark:text-blue-300 border-blue-500/30"
-                                  : waStatus === 'Simulated'
-                                  ? "bg-violet-500/10 text-violet-700 dark:text-violet-300 border-violet-500/30"
-                                  : waStatus === 'Failed'
-                                  ? "bg-red-500/10 text-red-700 dark:text-red-300 border-red-500/30"
-                                  : "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30"
-                              )}
-                              title={waStatus === 'Simulated' ? 'Preview Dry-Run: Customer WhatsApp simulated (not actually sent)' : waError ? `Customer WhatsApp: ${waStatus} - ${waError}` : `Customer WhatsApp: ${waStatus}`}
-                              >
-                                <MessageSquare className="w-3 h-3" />
-                                <span>Customer WhatsApp: {waStatus}</span>
-                                {waStatus === 'Delivered' && <CheckCircle2 className="w-2.5 h-2.5 text-emerald-600 dark:text-emerald-400" />}
-                                {waStatus === 'Accepted' && <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse" />}
-                                {waStatus === 'Failed' && <XCircle className="w-2.5 h-2.5 text-red-600 dark:text-red-400" />}
-                              </span>
+                              {grouped && counts.get('Not attempted') !== lines.length && waStatus !== 'Sending' && waStatus !== 'Simulated'
+                                ? Array.from(counts, ([status, count]) => (
+                                  <span className="po-state" data-status={status} key={status}>
+                                    <MessageSquare size={15}/> WhatsApp: {count} {status}
+                                  </span>
+                                ))
+                                : <span className="po-state" data-status={waStatus} title={waError}>
+                                    <MessageSquare size={15}/> Customer WhatsApp: {waStatus}
+                                  </span>}
                             </div>
 
                             {/* Explicit channel actions stay available after delivery. */}
@@ -3800,7 +3752,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                       </div>
                     )}
 
-                    <div className="flex flex-wrap items-center justify-start gap-2 pt-3 mt-1 border-t border-outline-variant/15">
+                    <div className="po-actions">
                       {/* View / Edit PO button */}
                       <button 
                         onClick={(e) => handleOpenPO(order, e)}
@@ -3949,28 +3901,33 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                         </button>
                       )}
                     </div>
-                    </div>
+
                   </div>
 
                 {expandedId === order.id && (
                   <motion.div 
                     initial={{ height: 0, opacity: 0 }}
                     animate={{ height: 'auto', opacity: 1 }}
-                    className="pt-6 border-t border-outline-variant/30 space-y-4"
+                    className="po-batch"
                   >
                     <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
                        <h4 className="text-[10px] font-black uppercase tracking-widest text-primary">Batch Summary & Individual Payment Tracking</h4>
                        {order.purchaseOrderSentAt && (
                          <span className="text-[9px] text-secondary font-mono italic">
-                           PO sent on: {new Date(order.purchaseOrderSentAt).toLocaleString()}
+                           PO sent on: {new Date(order.purchaseOrderSentAt).toLocaleString('en-GB')}
                          </span>
                        )}
                      </div>
-                     <div className="space-y-2">
+                     <div className="po-table">
+                       <div className="po-grid po-labels">
+                         <span>Order / Req</span><span>Buyer / Brand</span><span>Qty / Rate</span>
+                         <span>Subtotal</span><span>Pay status</span><span>Arrival log</span><span>WhatsApp</span>
+                       </div>
                       {(() => {
                         const displaySubOrders: any[] = (order.originalOrders && Array.isArray(order.originalOrders) && order.originalOrders.length > 0)
                           ? order.originalOrders
                           : [{
+                              ...order,
                               id: order.id,
                               buyer: order.buyer || order.partyName || "Authorized Merchant",
                               product: order.product || order.brand || order.itemName || order.items?.replace(/\(\d+.*$/, '').trim() || "Standard Rice",
@@ -3993,15 +3950,15 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                               const subBrand = sub.brand || sub.product || sub.items?.replace(/\(\d+.*$/, '').trim() || order.brand || order.product || "Standard Rice";
                               const subSupplier = sub.supplier || sub.seller || order.supplier || "Amritsar Grain Export Ltd.";
                               const subOrderNo = sub.supplierSubOrderNo || resolveSubOrderNumber(sub, sIdx, subSupplier);
-
+                              const rowStatus = getPoWhatsAppStatus(sub);
+                              const targetKey = getSubOrderStableKey(sub);
                               return (
-                                <div key={`${sub.id}-${sIdx}`} className="flex flex-col sm:flex-row sm:items-center justify-between p-4 bg-primary/5 rounded-2xl border border-primary/10 gap-4">
-                                  <div className="flex items-start gap-4">
-                                     <div className="px-2.5 py-1.5 rounded-lg bg-surface flex items-center justify-center text-[11px] font-black font-mono text-primary border border-outline-variant shadow-sm text-center shrink-0 mt-0.5">
-                                       {subOrderNo}
-                                     </div>
-                                     <div className="space-y-1">
-                                        <div className="flex items-center gap-2">
+                                <div className="po-line" key={`${sub.id}-${sIdx}`}>
+                                  <div className="po-grid">
+                                    <div><b>{subOrderNo}</b>
+                                      {sub.buyerRequestNo && sub.buyerRequestNo !== subOrderNo && <small>{sub.buyerRequestNo}</small>}
+                                    </div>
+                                    <div>
                                           <button
                                             type="button"
                                             onClick={(e) => {
@@ -4019,39 +3976,26 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                               {subProduct}
                                             </span>
                                           )}
-                                          {sub.buyerRequestNo && sub.buyerRequestNo !== subOrderNo && (
-                                            <span className="text-[9px] font-mono text-secondary/70 bg-surface-container border border-outline-variant/30 px-1.5 py-0.5 rounded" title="Original Buyer Request Number">
-                                              Req: {sub.buyerRequestNo}
-                                            </span>
-                                          )}
-                                        </div>
-                                        <p className="text-[10px] text-secondary font-medium">
-                                          Brand: <strong className="text-on-surface">{subBrand}</strong>
-                                        </p>
-                                        <p className="text-xs font-semibold text-secondary/80">
-                                          Price: <span className="font-bold text-primary font-mono">{subQty.toFixed(2)} QTLS</span> @ <span className="font-bold font-mono">₹{formatINR(subRate)} / QTL</span>
-                                        </p>
+                                        <small>{subBrand}</small>
                                         {(sub.remarks || order.remarks) && (
                                           <div className="mt-1 px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/20 text-amber-800 dark:text-amber-300 text-[10px] font-medium w-fit">
                                             <strong>Remarks:</strong> {sub.remarks || order.remarks}
                                           </div>
                                         )}
                                      </div>
-                                  </div>
-                                  <div className="flex items-center justify-between sm:justify-end gap-4 sm:gap-6 border-t sm:border-t-0 border-outline-variant/10 pt-3 sm:pt-0 flex-wrap">
-                                     <div className="text-left sm:text-right">
-                                        <p className="text-[8px] font-black text-secondary uppercase tracking-widest mb-1">Subtotal Amount</p>
+                                     <div>{subQty.toFixed(2)} QTLS<small>₹{formatINR(subRate)} / QTL</small></div>
+                                     <div>
                                         <p className="text-sm font-black text-on-surface font-mono">₹ {formatINR(subAmount)}</p>
                                      </div>
                                      <div className="text-right">
-                                        <p className="text-[8px] font-black text-secondary uppercase tracking-tighter mb-1">Pay Status</p>
+
                                         <span className={cn(
                                           "px-2 py-0.5 rounded-full text-[9px] font-black uppercase border block w-fit",
                                           sub.status === 'Settled' || sub.paymentStatus === 'Received' ? "bg-emerald-50 text-emerald-600 border-emerald-100" : "bg-amber-50 text-amber-600 border-amber-100"
                                         )}>
                                           {sub.status || sub.paymentStatus || 'Awaiting Proof'}
                                         </span>
-                                      </div>
+
 
                                      {/* Sub-order Mill Bill Action */}
                                      {(() => {
@@ -4090,7 +4034,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                          </div>
                                        );
                                      })()}
-
+                                     </div>
                                      {/* Individual Sub-order Arrival Action */}
                                      {(() => {
                                        // CRITICAL FIX: Sub-order arrival is strictly isolated to this sub-order itself!
@@ -4103,7 +4047,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
 
                                        return (
                                          <div className="flex flex-col items-end gap-1 shrink-0">
-                                           <p className="text-[8px] font-black text-secondary uppercase tracking-tighter mb-0.5">Arrival Log</p>
+
                                            {isSubArrived ? (
                                              <div className="flex items-center gap-1.5">
                                                 <button
@@ -4150,19 +4094,14 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                        );
                                      })()}
 
-                                     {/* Sub-order WhatsApp Action */}
+                                     <div>
+                                       <span className="po-state" data-status={rowStatus}>{rowStatus}</span>
                                      {(() => {
                                        const subBuyer = (sub.buyer || order.buyer || '').trim();
                                        const prof = !isManualOrder(sub) && subBuyer ? resolveBuyerProfile(subBuyer) : null;
                                        const rawPhone = String(sub.phone || '').replace(/[^0-9]/g, '');
                                        const manual = isManualOrder(sub);
-                                       const rowStatus = getPoWhatsAppStatus(sub);
-                                       const displayStatus = rowStatus === 'Not attempted'
-                                         ? getPoWhatsAppStatus(order, trackingRecordMap[order.id]) : rowStatus;
-                                       if (manual && (retryingOrderWhatsApp === order.id ||
-                                         !['Failed', 'Not attempted'].includes(displayStatus))) {
-                                         return <span className="text-xs font-semibold">WhatsApp: {retryingOrderWhatsApp === order.id ? 'Sending' : displayStatus}</span>;
-                                       }
+                                       if (manual && !['Failed', 'Not attempted'].includes(rowStatus)) return null;
                                        const cleanPhone = manual ? manualWebRecipient(sub, isVerifiedAdmin ? getRegisteredBuyers() : []) : (rawPhone.length >= 10 && rawPhone !== '9845012345' && rawPhone !== '9845000000')
                                          ? (rawPhone.length === 10 ? `91${rawPhone}` : rawPhone)
                                          : (prof?.phone ? (prof.phone.length === 10 ? `91${prof.phone}` : prof.phone) : '');
@@ -4182,7 +4121,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
 
                                        return (
                                          <div className="flex flex-col items-end gap-1 shrink-0">
-                                           <p className="text-[8px] font-black text-secondary uppercase tracking-tighter mb-0.5">WhatsApp{manual ? `: ${displayStatus}` : ''}</p>
+
                                            <a
                                              href={manual ? `https://web.whatsapp.com/send?phone=${cleanPhone}&text=${waMsg}` : cleanPhone ? `https://wa.me/${cleanPhone}?text=${waMsg}` : '#'}
                                              target="_blank"
@@ -4199,12 +4138,27 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                              title={`Open order confirmation draft for ${subBuyer} for ${subItemBrand} (${subQty.toFixed(2)} QTL @ ₹${formatINR(subRate)})`}
                                            >
                                              <MessageSquare className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                                             <span>{manual ? 'Open Web draft' : 'WhatsApp'}</span>
+                                             <span>Open Web Draft</span>
                                            </a>
                                          </div>
                                        );
                                      })()}
+                                     </div>
                                   </div>
+                                  {rowStatus === 'Failed' && (
+                                    <div className="po-failure">
+                                      <span><strong>WhatsApp failed · {sub.buyer || order.buyer}</strong><br/>
+                                        {sub.whatsappErrorCode && `[${sub.whatsappErrorCode}] `}
+                                        {sub.whatsappError || 'Failure reason unavailable for this attempt'}
+                                      </span>
+                                      {isVerifiedAdmin && <button type="button"
+                                        disabled={!!retryingOrderWhatsApp || !targetKey}
+                                        aria-label={`Retry WhatsApp for ${sub.buyer || order.buyer}, ${subOrderNo}`}
+                                        onClick={e => handleRetryWhatsApp(order, e, false, targetKey)}>
+                                        <RefreshCw size={14}/> Retry WhatsApp
+                                      </button>}
+                                    </div>
+                                  )}
                                 </div>
                               );
                             })}
