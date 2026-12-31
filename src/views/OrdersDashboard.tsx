@@ -1,6 +1,7 @@
+import { confirmContact } from '../components/WhatsAppDialog';
 import { requiresReview, rememberBuyerContacts } from '../services/whatsAppConfirmations';
 import { buyerTarget, sameContact, type SavedContact } from '../utils/whatsAppDirectory';
-import { fetchWhatsAppDirectory, confirmContact, openSavedWhatsApp } from '../services/whatsAppDirectory';
+import { fetchWhatsAppDirectory, openSavedWhatsApp } from '../services/whatsAppDirectory';
 import { loadBuyerPayments } from '../lib/loadBuyerPayments';
 import { AlreadyPlacedError, createManualRequest, placeGroup } from '../lib/orderPlacement';
 import React, { useState, useEffect, useMemo, Suspense } from 'react';
@@ -1923,8 +1924,7 @@ export default function OrdersDashboard() {
     })));
     const confirmed = new Set<string>();
     for (const { contact, required } of reviews) {
-      const ok = !required || confirmContact(contact,
-        'Send WhatsApp and remember this number for this buyer’s future orders? Cancel skips WhatsApp for this buyer.');
+      const ok = !required || await confirmContact(contact, 'placement');
       if (ok && required) confirmed.add(contact.id);
       approved.set(contact.id, ok ? contact : null);
     }

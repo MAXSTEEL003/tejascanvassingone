@@ -1,6 +1,7 @@
+import { confirmContact } from '../components/WhatsAppDialog';
 import { rememberBuyerContacts } from '../services/whatsAppConfirmations';
 import { buyerTarget, sameContact, type SavedContact } from '../utils/whatsAppDirectory';
-import { fetchWhatsAppDirectory, confirmContact, openSavedWhatsApp } from '../services/whatsAppDirectory';
+import { fetchWhatsAppDirectory, openSavedWhatsApp } from '../services/whatsAppDirectory';
 import './PlacedOrderCard.css';
 import { summarizePoLines, failedRetryLine, storedFailedRetryLine } from '../utils/poLines';
 import { recordRedirect } from '../lib/recordRedirect';
@@ -1093,10 +1094,8 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
           setToastMessage(`Confirm the saved number for ${line.buyer} in the batch summary first.`);
           return;
         }
-        const action = targetSubOrderKey
-          ? `Confirm number and retry WhatsApp for ${order.id} · ${targetSubOrderKey} only?`
-          : `Resend WhatsApp for ${order.id} to this buyer?`;
-        if (!reviewed.has(contact.id) && !confirmContact(contact, action + ' This number will be remembered for future orders.')) return;
+        if (!reviewed.has(contact.id) && !await confirmContact(contact,
+          targetSubOrderKey ? 'retry' : 'resend', order.id, targetSubOrderKey)) return;
         reviewed.set(contact.id, contact);
       }
       const refresh = await fetchWhatsAppDirectory();

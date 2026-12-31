@@ -1,3 +1,4 @@
+import { whatsAppNotice } from '../components/WhatsAppDialog';
 import { doc, getDocFromServer, setDoc } from 'firebase/firestore';
 import { auth, db } from '../lib/firebase';
 import { buyerConfirmation, needsBuyerConfirmation, supplierConfirmation, needsSupplierConfirmation, type SavedContact } from '../utils/whatsAppDirectory';
@@ -23,7 +24,7 @@ export async function rememberBuyerContacts(contacts: SavedContact[]) {
   try {
     await Promise.all(contacts.map(contact => setDoc(confirmationRef('buyer', contact.id), buyerConfirmation(contact))));
   } catch {
-    window.alert('Could not remember the WhatsApp confirmation. You may be asked again next time.');
+    await whatsAppNotice('Could not remember the WhatsApp confirmation. You may be asked again next time.');
   }
 }
 
@@ -40,6 +41,6 @@ export async function rememberSupplierContact(contact: SavedContact) {
   try {
     await setDoc(confirmationRef('supplier', contact.id), supplierConfirmation(contact));
   } catch {
-    window.alert('Could not remember this supplier number. You may be asked again next time.');
+    await whatsAppNotice('Could not remember this supplier number. You may be asked again next time.');
   }
 }
