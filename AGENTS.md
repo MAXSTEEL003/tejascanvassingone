@@ -6,6 +6,11 @@
 - Reserve `main` strictly for production deployments. Never commit directly to `main`. Merge into `main` or deploy to production only after code review and explicit user approval for that action. Report test results and any outstanding issues before requesting approval.
 - Obtain explicit user approval before triggering any live notification.
 
+## Scope and notification controls
+
+- Ask before changing existing features, UI or workflows outside the user's explicit request. Preserve unrelated controls and behavior.
+- Keep WhatsApp placement, retry, resend and draft actions free of browser prompts, alerts and confirmation modals. Verify contacts in the background, block ambiguous recipients and show non-blocking feedback. Preserve the explicit approval requirement for live test sends.
+
 ## Development safeguards
 
 - Preserve existing features, Firebase security rules and authorization, buyer data isolation, Vercel configuration, and notification safeguards.

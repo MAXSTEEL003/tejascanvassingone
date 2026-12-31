@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { supplierConfirmation, needsSupplierConfirmation, buyerConfirmation, needsBuyerConfirmation, buyerTarget, resolveSavedContact, sameContact, type Recipient } from '../src/utils/whatsAppDirectory';
+import { verifiedContact, buyerTarget, resolveSavedContact, sameContact, type Recipient } from '../src/utils/whatsAppDirectory';
 
 const buyer = { id: 'BUY-1', name: 'Example East', type: 'buyers', phone: '9100000001' };
 const mill = { id: 'SUP-1', name: 'Example', type: 'Supplier', phone: '9100000002' };
@@ -45,28 +45,14 @@ test('live contact overrides bundled data, even if deleted or invalid, and chang
   assert.equal(sameContact(saved, resolveSavedContact(target, [], [], [live])!), false);
 });
 
-test('a shared number is remembered only for the buyer confirmed', () => {
-  const east = { id: 'BUY-1', name: 'Example East', phone: '919100000001', shared: true, bundled: false };
-  const west = { ...east, id: 'BUY-2', name: 'Example West' };
-  const saved = buyerConfirmation(east);
-  assert.equal(needsBuyerConfirmation(east, null, []), true);
-  assert.equal(needsBuyerConfirmation(east, saved, ['9000000001']), false);
-  assert.equal(needsBuyerConfirmation(west, saved, []), true);
-  assert.equal(needsBuyerConfirmation({ ...east, name: west.name }, saved, []), true);
-  assert.equal(needsBuyerConfirmation({ ...east, phone: '919100000003', shared: false }, saved, []), true);
-  assert.equal(needsBuyerConfirmation({ ...east, shared: false }, null, ['9100000001']), false);
-  assert.equal(needsBuyerConfirmation({ ...east, shared: false }, null, ['9100000001', '9000000001']), true);
-});
-
-test('supplier confirmation follows one supplier and normalized number, independent of shared status', () => {
-  const contact = resolveSavedContact(supplier, [mill, { ...buyer, phone: mill.phone }], [])!;
-  const saved = supplierConfirmation(contact);
-  assert.equal(needsSupplierConfirmation(contact), true);
-  assert.equal(needsSupplierConfirmation(contact, saved), false);
-  const formatted = resolveSavedContact(supplier, [{ ...mill, phone: '+91 ' + mill.phone }], [])!;
-  assert.equal(needsSupplierConfirmation(formatted, saved), false);
-  assert.equal(needsSupplierConfirmation({ ...contact, id: 'SUP-2' }, saved), true);
-  assert.equal(needsSupplierConfirmation({ ...contact, name: 'Another Mill' }, saved), true);
-  assert.equal(needsSupplierConfirmation({ ...contact, phone: '919100000009' }, saved), true);
-  assert.equal(needsSupplierConfirmation(contact, buyerConfirmation(contact)), true);
+test('unique directory and cloud matches work without prompts, conflicts block the send', () => {
+  for (const contact of [resolveSavedContact(target, [], [], [buyer]), resolveSavedContact(target, [buyer], [])]) {
+    assert.ok(contact);
+    assert.equal(verifiedContact(contact), contact);
+    assert.equal(verifiedContact(contact, contact.phone), contact);
+    assert.equal(verifiedContact(contact, '919000000002'), null);
+    assert.equal(verifiedContact({ ...contact, shared: true }), null);
+  }
+  assert.equal(verifiedContact(null), null);
+  assert.equal(verifiedContact(resolveSavedContact(supplier, [mill, { ...buyer, phone: mill.phone }], [])), null);
 });

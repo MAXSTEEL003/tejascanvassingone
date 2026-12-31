@@ -67,9 +67,21 @@ async function check(browser, mobile, theme) {
   });
   try {
     let verified = false;
-    await context.route('**/*', route => {
+    // Only substitute the Firestore read in the isolated Vite browser fixture.
+    // Exercise the real directory resolver, resend handler and API client.
+    const attempts = [];
+
+    await context.route('**/*', async route => {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
+      if (url.pathname.endsWith('/src/services/whatsAppDirectory.ts')) {
+        const response = await route.fetch();
+        const body = (await response.text()).replace(/const snapshot = await getDocsFromServer\(.*?;/,
+          'const snapshot = { docs: window.testBuyers.map(b => ({ data: () => b, id: b.id })) };');
+        assert.ok(body.includes('window.testBuyers'));
+        return route.fulfill({ response, body });
+      }
+      if (url.pathname.endsWith('/notifications/retry')) attempts.push(route.request().postDataJSON());
       if (url.pathname === '/api/auth/verify') return route.fulfill({status:verified ? 200 : 401,json:{valid:verified,user:{role:'admin'}}});
       if (url.pathname === '/api/dispatch-history') return route.fulfill({status:401,json:{}});
       if (url.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
@@ -264,12 +276,24 @@ async function check(browser, mobile, theme) {
     await place.click();
     await offlineDialog.getByText('Enter a supplier.', { exact: true }).waitFor();
     await page.goto(origin + '/placed-orders');
+    await page.evaluate(() => {
+      window.testBuyers = ['Synthetic Beta', 'Another buyer'].map((name, i) => ({
+        id: 'BUY-' + i, type: 'buyers', name, phone: '7000000002',
+      }));
+    });
     const dialogs = [];
     page.on('dialog', async dialog => { dialogs.push(dialog.type()); await dialog.dismiss(); });
-    const retry = page.waitForRequest(req => req.url().endsWith('/notifications/retry'), { timeout: 10000 });
+    const resendButton = page.getByRole('button', { name: 'Resend WhatsApp', exact: true }).first();
+    await resendButton.click();
+    await page.getByText(/No unique active buyer number for Synthetic Beta/).first().waitFor();
+    assert.equal(attempts.length, 0);
+    await page.evaluate(() => window.testBuyers.pop());
+    const retry = page.waitForResponse(res => res.url().endsWith('/notifications/retry'), { timeout: 10000 });
     await page.getByRole('button', { name: 'Resend WhatsApp', exact: true }).first().click();
-    const payload = (await retry).postDataJSON();
+    const payload = (await retry).request().postDataJSON();
     assert.deepEqual(dialogs, []);
+    assert.equal(await page.locator('dialog[open]').count(), 0);
+    assert.equal(attempts.length, 1);
     assert.equal(payload.channel, 'whatsapp');
     assert.deepEqual(payload.whatsappRequests.map(item => item.to), ['917000000002']);
     assert.deepEqual(errors, []);

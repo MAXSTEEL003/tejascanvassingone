@@ -1,6 +1,4 @@
-import { confirmContact } from '../components/WhatsAppDialog';
-import { requiresReview, rememberBuyerContacts } from '../services/whatsAppConfirmations';
-import { buyerTarget, sameContact, type SavedContact } from '../utils/whatsAppDirectory';
+import { buyerTarget, sameContact, verifiedContact, type SavedContact } from '../utils/whatsAppDirectory';
 import { fetchWhatsAppDirectory, openSavedWhatsApp } from '../services/whatsAppDirectory';
 import { loadBuyerPayments } from '../lib/loadBuyerPayments';
 import { AlreadyPlacedError, createManualRequest, placeGroup } from '../lib/orderPlacement';
@@ -1858,14 +1856,11 @@ export default function OrdersDashboard() {
     return { totalSelectedQty: qty, totalSelectedAmt: amt };
   }, [filteredOrders, selectedOrders]);
 
+  const [phoneEdit, setPhoneEdit] = useState<{ id: string; value: string } | null>(null);
   const handleManualBuyerNumber = (order: any) => {
-    const entered = window.prompt(`Enter the WhatsApp mobile number for ${order.buyer}.`, getManualWhatsAppRecipient(order) ? `+${getManualWhatsAppRecipient(order)}` : '');
-    if (entered === null) return;
-    const phone = normalizeManualWhatsAppPhone(entered);
-    if (!phone) {
-      alert('Enter a valid Indian mobile number.');
-      return;
-    }
+    const phone = normalizeManualWhatsAppPhone(phoneEdit?.value);
+    if (!phone || phoneEdit?.id !== order.id) return;
+    setPhoneEdit(null);
     const contact = { phone: phone.slice(2), whatsappRecipientBuyer: buyerRecipientKey(order.buyer), whatsappDirectorySuggested: false };
     setCurrentOrders(prev => prev.map(item => item.id === order.id ? { ...item, ...contact } : item));
     const saved = JSON.parse(localStorage.getItem('procurement_requests') || '[]');
@@ -1903,34 +1898,21 @@ export default function OrdersDashboard() {
       return;
     }
 
-    // Confirm a shared or changed number once per buyer. A rejection skips WhatsApp only.
-    const approved = new Map<string, SavedContact | null>();
+    // Placement and email continue if a buyer cannot be verified.
+    const approved = new Map<string, SavedContact>();
     let lookup: Awaited<ReturnType<typeof fetchWhatsAppDirectory>> | undefined;
     try {
       lookup = await fetchWhatsAppDirectory();
     } catch {
       // Placement and email can continue without a verified WhatsApp recipient.
     }
-    const contacts = sourceOrders.map(o => lookup?.(buyerTarget(o)));
-    const groups = new Map<string, { contact: SavedContact; phones: unknown[] }>();
-    contacts.forEach((contact, index) => {
-      if (!contact) return;
-      const group = groups.get(contact.id) || { contact, phones: [] };
-      group.phones.push(sourceOrders[index].phone);
-      groups.set(contact.id, group);
+    const contacts = sourceOrders.map(o => verifiedContact(lookup?.(buyerTarget(o)), getManualWhatsAppRecipient(o)));
+    contacts.forEach(contact => {
+      if (contact) approved.set(contact.id, contact);
     });
-    const reviews = await Promise.all([...groups.values()].map(async ({ contact, phones }) => ({
-      contact, required: await requiresReview(contact, phones),
-    })));
-    const confirmed = new Set<string>();
-    for (const { contact, required } of reviews) {
-      const ok = !required || await confirmContact(contact, 'placement');
-      if (ok && required) confirmed.add(contact.id);
-      approved.set(contact.id, ok ? contact : null);
-    }
     const selected = sourceOrders.map((o, index) => {
       const contact = contacts[index];
-      const phone = contact ? approved.get(contact.id)?.phone || '' : '';
+      const phone = contact?.phone || '';
       return { ...o, phone: phone.slice(2), whatsappRecipientBuyer: phone ? buyerRecipientKey(o.buyer) : '', whatsappDirectorySuggested: false };
     });
 
@@ -2142,9 +2124,8 @@ export default function OrdersDashboard() {
     const adminRawPhone = (typeof window !== 'undefined' ? localStorage.getItem('userPhone') : '')?.replace(/[^0-9]/g, '');
     const adminTargetPhone = adminRawPhone && adminRawPhone.length >= 10 ? `91${adminRawPhone.slice(-10)}` : '';
 
-    // Re-read after placement and confirmations. Never dispatch a stale approval.
+    // Re-read after placement. Never dispatch a stale approval.
     const fresh = approved.size ? await fetchWhatsAppDirectory().catch(() => null) : null;
-    const verified = new Map<string, SavedContact>();
     const durableWaRequests = enrichedSelected.map((subOrder: any) => {
       const subBuyer = (subOrder.buyer || '').trim();
       const current = fresh?.(buyerTarget(subOrder));
@@ -2152,7 +2133,6 @@ export default function OrdersDashboard() {
       const targetPhone = current && prior && sameContact(current, prior) &&
         getManualWhatsAppRecipient(subOrder) === current.phone ? current.phone : '';
 
-      if (targetPhone && current && confirmed.has(current.id)) verified.set(current.id, current);
       const itemBrand = sanitizeBrandName(subOrder.product || subOrder.brand);
       const itemQty = String(parseFloat(String(subOrder.qty || '')) || subOrder.qty || '');
       const itemRate = String(parseFloat(String(subOrder.rate || '')) || subOrder.rate || '');
@@ -2172,7 +2152,9 @@ export default function OrdersDashboard() {
       };
     }).filter((request: { to: string }) => Boolean(request.to));
 
-    if (verified.size) await rememberBuyerContacts([...verified.values()]);
+    if (durableWaRequests.length < enrichedSelected.length) {
+      setPlacementError('Order placed. WhatsApp skipped for unverified or conflicting numbers. Check Buyer Details.');
+    }
 
     if (!isIsolatedFirebaseProject && adminTargetPhone && enrichedSelected.length > 0) {
       const lead = enrichedSelected[0];
@@ -2646,7 +2628,7 @@ export default function OrdersDashboard() {
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       const msg = `Hello ${ord.buyer},\n\nOrder placed successfully.\n\nBrand: ${ord.product}\nQuantity: ${ord.qty} QTL\nRate: ₹${ord.rate}/QTL\nPO Ref: ${ord.poId}${ord.subOrderNo ? ` (${ord.subOrderNo})` : ''}\n\nThank you,\nTejas Canvassing`;
-                                      void openSavedWhatsApp(buyerTarget(ord), encodeURIComponent(msg));
+                                      void openSavedWhatsApp(buyerTarget(ord), encodeURIComponent(msg), setPlacementError);
                                     }}
                                     className="p-2 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 transition-all cursor-pointer"
                                     disabled={ord.isManual && !ord.phone}
@@ -3574,10 +3556,22 @@ export default function OrdersDashboard() {
                                   </button>
 
                                   {isManualOrder(order) && (
-                                    <button type="button" onClick={() => handleManualBuyerNumber(order)}
-                                      className="rounded-xl border border-outline-variant px-3 py-2 text-xs font-semibold text-on-surface">
-                                      {getManualWhatsAppRecipient(order) ? 'Edit WhatsApp number' : 'Add WhatsApp number'}
-                                    </button>
+                                    phoneEdit?.id === order.id ? (
+                                      <div className="flex flex-wrap items-center gap-2" onClick={e => e.stopPropagation()}>
+                                        <input type="tel" aria-label={`WhatsApp number for ${order.buyer}`}
+                                          className="rounded-lg border bg-surface px-2 py-1 text-on-surface"
+                                          value={phoneEdit.value} onChange={e => setPhoneEdit({ id: order.id, value: e.target.value })}/>
+                                        <button type="button" disabled={!normalizeManualWhatsAppPhone(phoneEdit.value)}
+                                          onClick={() => handleManualBuyerNumber(order)}>Save</button>
+                                        <button type="button" onClick={() => setPhoneEdit(null)}>Cancel</button>
+                                        {!normalizeManualWhatsAppPhone(phoneEdit.value) && <span role="status">Enter a valid Indian mobile number.</span>}
+                                      </div>
+                                    ) : (
+                                      <button type="button" onClick={() => setPhoneEdit({ id: order.id, value: getManualWhatsAppRecipient(order) })}
+                                        className="rounded-xl border border-outline-variant px-3 py-2 text-xs font-semibold text-on-surface">
+                                        {getManualWhatsAppRecipient(order) ? 'Edit WhatsApp number' : 'Add WhatsApp number'}
+                                      </button>
+                                    )
                                   )}
                                   <button
                                     type="button"
@@ -3588,7 +3582,7 @@ export default function OrdersDashboard() {
                                       const msg = encodeURIComponent(
                                         `Hello ${order.buyer},\n\nOrder placed successfully.\n\nBrand: ${brand}\nQuantity: ${qty} QTL\nRate: ₹${rate}/QTL\n\nThank you,\nTejas Canvassing`
                                       );
-                                      void openSavedWhatsApp(buyerTarget(order), msg);
+                                      void openSavedWhatsApp(buyerTarget(order), msg, setPlacementError);
                                     }}
                                     className="btn-tactile px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5 border border-emerald-500/20 cursor-pointer"
                                   >

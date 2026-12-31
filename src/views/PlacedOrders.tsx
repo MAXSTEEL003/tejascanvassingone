@@ -1,6 +1,6 @@
-import { confirmContact } from '../components/WhatsAppDialog';
-import { rememberBuyerContacts } from '../services/whatsAppConfirmations';
-import { buyerTarget, sameContact, type SavedContact } from '../utils/whatsAppDirectory';
+import EmailTrackingModal from '../components/EmailTrackingModal';
+import { Activity } from 'lucide-react';
+import { buyerTarget, sameContact, verifiedContact, type SavedContact } from '../utils/whatsAppDirectory';
 import { fetchWhatsAppDirectory, openSavedWhatsApp } from '../services/whatsAppDirectory';
 import './PlacedOrderCard.css';
 import { summarizePoLines, failedRetryLine, checkStoredRetry } from '../utils/poLines';
@@ -826,6 +826,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
 
   // Email Tracking states (Section 7, 10)
   const [selectedBuyerForLedger, setSelectedBuyerForLedger] = useState<string | null>(null);
+  const [selectedOrderForTracking, setSelectedOrderForTracking] = useState<any | null>(null);
   const [selectedOrderForPortalSync, setSelectedOrderForPortalSync] = useState<any | null>(null);
   const [trackingRecordMap, setTrackingRecordMap] = useState<Record<string, any>>({});
   const [orderSearch, setOrderSearch] = useState<string>(() => typeof location.state?.orderSearch === 'string' ? location.state.orderSearch : '');
@@ -940,7 +941,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         };
         await setCollectionDoc('placed_orders', order.id, emailValidationFailure);
         setCurrentPlacedOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...emailValidationFailure } : o));
-        alert(errorMsg);
+        setToastMessage(errorMsg);
         return;
       }
 
@@ -1029,7 +1030,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
             poEmailError: errorMsg
           };
           setCurrentPlacedOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...emailFailureFields } : o));
-          alert(`PO Email Retry Failed: ${errorMsg}`);
+          setToastMessage(`PO Email Retry Failed: ${errorMsg}`);
         } else {
           console.warn(`[PO Email Retry] Guarded against delayed failure overwrite in transaction: order ${order.id} is already in Sent state.`);
         }
@@ -1053,7 +1054,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
           poEmailError: errorMsg
         };
         setCurrentPlacedOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...emailFailureFields } : o));
-        alert(`PO Email Retry Failed: ${errorMsg}`);
+        setToastMessage(`PO Email Retry Failed: ${errorMsg}`);
       } else {
         console.warn(`[PO Email Retry] Guarded against delayed exception overwrite in transaction: order ${order.id} is already in Sent state.`);
       }
@@ -1102,17 +1103,15 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       const reviewed = new Map<string, SavedContact>();
       for (const line of original) {
         const contact = lookup(buyerTarget(line));
-        if (!contact) {
-          setToastMessage(`No unique active buyer with a valid saved number for ${line.buyer}. Check Buyer Details and try again.`);
+        if (!contact || contact.shared) {
+          setToastMessage(`No unique active buyer number for ${line.buyer}. Check Buyer Details and try again.`);
           return;
         }
-        if (!targetSubOrderKey && isManualOrder(line) && getManualWhatsAppRecipient(line) !== contact.phone) {
-          setExpandedId(order.id);
-          setToastMessage(`Confirm the saved number for ${line.buyer} in the batch summary first.`);
+        const bound = getManualWhatsAppRecipient(line);
+        if (!verifiedContact(contact, bound)) {
+          setToastMessage(`Saved number differs for ${line.buyer}. Check Buyer Details before resending.`);
           return;
         }
-        if (!reviewed.has(contact.id) && !await confirmContact(contact,
-          targetSubOrderKey ? 'retry' : 'resend', order.id, targetSubOrderKey)) return;
         reviewed.set(contact.id, contact);
       }
       const refresh = await fetchWhatsAppDirectory();
@@ -1139,7 +1138,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
             return { shouldAbort: true, abortReason: 'Another WhatsApp attempt was recorded. Check Change Logs before retrying.' };
           }
           const fields = retryContactFields(current, original, subs, getSubOrderStableKey, getSubOrderStableKey(stored));
-          if (!fields) return { shouldAbort: true, abortReason: 'The saved contact or reference changed during confirmation. Review it again.' };
+          if (!fields) return { shouldAbort: true, abortReason: 'The saved contact or reference changed during verification. Review it again.' };
           const line = { ...stored, phone: subs[0].phone, whatsappRecipientBuyer: subs[0].whatsappRecipientBuyer };
           return { updateFields: fields, result: { fields, line } };
         });
@@ -1151,6 +1150,18 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         subs = [saved.result.line];
         targetSubOrderKey = getSubOrderStableKey(saved.result.line);
         setCurrentPlacedOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...saved.result.fields } : o));
+      }
+
+      if (!targetSubOrderKey && original.some((row: any) => isManualOrder(row) && !getManualWhatsAppRecipient(row))) {
+        const saved = await runPlacedOrderTransaction(order.id, current => {
+          const fields = retryContactFields(current, original, subs, getSubOrderStableKey);
+          return fields ? { updateFields: fields, result: fields } : { shouldAbort: true };
+        });
+        if (saved?.aborted || !saved?.result) {
+          setToastMessage('Order changed or contact could not be saved. Refresh and try again.');
+          return;
+        }
+        setCurrentPlacedOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...saved.result } : o));
       }
 
       const whatsappRetryPayloads = subs.map((sub: any) => {
@@ -1181,7 +1192,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
         return;
       }
 
-      await rememberBuyerContacts([...reviewed.values()]);
+
       dispatchStarted = true;
       const durableRes = await retryDurableOrderNotifications({
         orderId: order.id,
@@ -3594,7 +3605,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                       })();
 
                       const singleLine = lines.length === 1 ? lines[0] : null;
-                      const confirmKey = isVerifiedAdmin && singleLine && getPoWhatsAppStatus(singleLine) === 'Failed' && !isOfflinePlacedOrder(order)
+                      const retryKey = isVerifiedAdmin && singleLine && getPoWhatsAppStatus(singleLine) === 'Failed' && !isOfflinePlacedOrder(order)
                         ? getSubOrderStableKey(singleLine) : undefined;
                       const resendWhatsApp = waStatus === 'Accepted' || waStatus === 'Delivered';
 
@@ -3653,16 +3664,16 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                               <button
                                 type="button"
                                 disabled={!!retryingOrderWhatsApp || waStatus === 'Sending'}
-                                onClick={(e) => handleRetryWhatsApp(order, e, confirmKey ? false : resendWhatsApp, confirmKey)}
+                                onClick={(e) => handleRetryWhatsApp(order, e, retryKey ? false : resendWhatsApp, retryKey)}
                                 className="btn-tactile inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-600 text-emerald-700 dark:text-emerald-300 hover:text-white text-[10px] font-black uppercase tracking-wider border border-emerald-500/30 transition-all cursor-pointer shadow-2xs disabled:opacity-50"
-                                title={confirmKey ? 'Review the saved buyer number before retrying' : 'Resend WhatsApp notification to buyer(s)'}
+                                title={retryKey ? 'Retry this failed buyer notification' : 'Resend WhatsApp notification to buyer(s)'}
                               >
                                 {retryingOrderWhatsApp === order.id ? (
                                   <Loader2 className="w-3 h-3 animate-spin" />
                                 ) : (
                                   <RefreshCw className="w-3 h-3" />
                                 )}
-                                <span>{confirmKey ? 'Confirm Number & Retry' : 'Resend WhatsApp'}</span>
+                                <span>{retryKey ? 'Retry WhatsApp' : 'Resend WhatsApp'}</span>
                               </button>
                             </div>
                           </div>
@@ -3782,6 +3793,11 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                         View / Edit PO
                       </button>
                         
+                      <button type="button" onClick={e => { e.stopPropagation(); setSelectedOrderForTracking(order); }}
+                        className="btn-tactile inline-flex items-center gap-1.5 rounded-lg border border-blue-500/25 px-3 py-1.5 text-[10px] font-black uppercase text-blue-700 dark:text-blue-300"
+                        title="View PO email delivery and supplier acknowledgement history">
+                        <Activity size={14}/> Track Email
+                      </button>
                       {/* Direct Print A4 PO for filing */}
                       <button 
                         onClick={(e) => handleOpenA4Preview(order, e)}
@@ -3958,7 +3974,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                               const subOrderNo = sub.supplierSubOrderNo || resolveSubOrderNumber(sub, sIdx, subSupplier);
                               const rowStatus = getPoWhatsAppStatus(sub);
                               const targetKey = getSubOrderStableKey(sub);
-                              const retryLabel = !isOfflinePlacedOrder(order) ? 'Confirm Number & Retry' : 'Retry WhatsApp';
+                              const retryLabel = 'Retry WhatsApp';
                               return (
                                 <div className="po-line" key={`${sub.id}-${sIdx}`}>
                                   <div className="po-grid">
@@ -4111,7 +4127,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                            <button type="button"
                                              onClick={e => {
                                                e.stopPropagation();
-                                               void openSavedWhatsApp(buyerTarget(sub), waMsg);
+                                               void openSavedWhatsApp(buyerTarget(sub), waMsg, setToastMessage);
                                              }}
                                              className="po-web-draft"
                                              title={`Open order confirmation draft for ${subBuyer} for ${subItemBrand} (${subQty.toFixed(2)} QTL @ ₹${formatINR(subRate)})`}
@@ -4707,10 +4723,10 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                           const supplierIds = new Set([poOrder.supplierId, ...subOrders.map((s: any) => s.supplierId)].filter(Boolean));
                           const mismatch = subOrders.some((s: any) => s.supplier && buyerRecipientKey(s.supplier) !== buyerRecipientKey(rawSupplierName));
                           if (!(poOrder.supplier || poOrder.originalOrders?.[0]?.supplier) || buyerRecipientKey(rawSupplierName) !== buyerRecipientKey(supplierName) || supplierIds.size > 1 || mismatch) {
-                            alert('Verify the supplier on this PO before opening WhatsApp.');
+                            setToastMessage('Verify the supplier on this PO before opening WhatsApp.');
                             return;
                           }
-                          void openSavedWhatsApp({ kind: 'supplier', name: rawSupplierName, id: [...supplierIds][0] }, poWaText);
+                          void openSavedWhatsApp({ kind: 'supplier', name: rawSupplierName, id: [...supplierIds][0] }, poWaText, setToastMessage);
                         }}
                           className="px-3.5 py-2.5 bg-emerald-600/10 hover:bg-emerald-600/20 text-emerald-700 dark:text-emerald-300 rounded-xl text-xs font-bold transition-all border border-emerald-500/30 flex items-center gap-1.5 no-underline"
                         >
@@ -5912,6 +5928,15 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
       </AnimatePresence>,
       document.body
     )}
+
+      {selectedOrderForTracking && (
+        <EmailTrackingModal order={selectedOrderForTracking} isOpen
+          onRetry={() => {
+            setSelectedOrderForTracking(null);
+            return handleRetryEmail(selectedOrderForTracking);
+          }}
+          onClose={() => setSelectedOrderForTracking(null)} onRefresh={fetchTrackingRecords}/>
+      )}
 
       {selectedOrderForPortalSync && (
         <Suspense fallback={null}>

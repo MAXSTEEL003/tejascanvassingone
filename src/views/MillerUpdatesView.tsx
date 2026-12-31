@@ -1212,11 +1212,11 @@ export default function MillerUpdatesView() {
     const name = currentMill.name;
     const matches = getRegisteredSuppliers().filter(s => buyerRecipientKey(s.name) === buyerRecipientKey(name));
     if (matches.length !== 1 || matches[0].id !== currentMill.id) {
-      alert('Check the selected mill in Supplier Details before opening WhatsApp.');
+      showToast('Check the selected mill in Supplier Details before opening WhatsApp.');
       return;
     }
     const text = encodeURIComponent(`Namaste ${name}, updates regarding pending purchase orders from Tejas Canvassing.`);
-    void openSavedWhatsApp({ kind: 'supplier', name, id: currentMill.id }, text);
+    void openSavedWhatsApp({ kind: 'supplier', name, id: currentMill.id }, text, showToast);
   };
 
   return (
