@@ -3757,7 +3757,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                       <button 
                         onClick={(e) => handleOpenPO(order, e)}
                         className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-primary/10 hover:bg-primary text-primary hover:text-on-primary rounded-lg text-[10px] font-black uppercase tracking-wider transition-all border border-primary/25 cursor-pointer shadow-2xs"
-                        title="Open Purchase Order to edit loading days, unloading point, and dispatch to supplier"
+                        data-tone="primary" title="Open Purchase Order to edit loading days, unloading point, and dispatch to supplier"
                       >
                         <FileText className="w-3.5 h-3.5" />
                         View / Edit PO
@@ -3770,7 +3770,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                           setSelectedOrderForTracking(order);
                         }}
                         className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-500/[0.08] hover:bg-blue-500/[0.18] rounded-lg text-[10px] font-black uppercase tracking-wider transition-all text-blue-700 dark:text-blue-300 border border-blue-500/25 cursor-pointer shadow-2xs"
-                        title="View PO Email dispatch status, Gmail message IDs, and Supplier Acknowledgement audit timeline"
+                        data-tone="blue" title="View PO Email dispatch status, Gmail message IDs, and Supplier Acknowledgement audit timeline"
                       >
                         <Activity className="w-3.5 h-3.5" />
                         Track Email
@@ -3804,7 +3804,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                   ? "bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 border-amber-500/40"
                                   : "bg-emerald-600/[0.1] hover:bg-emerald-600 text-emerald-600 hover:text-white border-emerald-600/20"
                               )}
-                              title={isPartial ? `Arrive Remaining sub-orders (${arrivedSubs}/${totalSubs} arrived)` : "Mark order as Arrived and complete logistics pipeline"}
+                              data-tone={isPartial ? "amber" : "green"} title={isPartial ? `Arrive Remaining sub-orders (${arrivedSubs}/${totalSubs} arrived)` : "Mark order as Arrived and complete logistics pipeline"}
                             >
                               <CheckCircle2 className="w-3.5 h-3.5" />
                               {isPartial ? `Arrive Remaining (${arrivedSubs}/${totalSubs})` : 'Mark Arrived'}
@@ -3824,7 +3824,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                 navigate('/arrival-entry');
                               }}
                               className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/20 dark:hover:bg-emerald-950/40 text-emerald-700 hover:text-emerald-800 dark:text-emerald-400 dark:hover:text-emerald-300 rounded-lg text-[10px] font-black uppercase tracking-wider border border-emerald-200/50 transition-all cursor-pointer shadow-2xs"
-                              title="This order is marked as arrived. Click to view or edit details in the Arrival Entry spreadsheet."
+                              data-tone="green" title="This order is marked as arrived. Click to view or edit details in the Arrival Entry spreadsheet."
                             >
                               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                               Arrived • Go to Arrival Entry
@@ -3846,7 +3846,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                         type="button"
                         onClick={(e) => handleOpenLiftingModal(order, e)}
                         className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-purple-500/10 hover:bg-purple-600 text-purple-600 dark:text-purple-400 hover:text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all border border-purple-500/20 shadow-2xs cursor-pointer"
-                        title="If customer denies arrival, redirect truck load to another shop"
+                        data-tone="purple" title="If customer denies arrival, redirect truck load to another shop"
                       >
                         <Truck className="w-3.5 h-3.5" />
                         {order.liftingRecords && order.liftingRecords.length > 0 ? `Lifting To (${order.liftingRecords.length})` : "Lifting To"}
@@ -3861,7 +3861,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                             setEditingCorrectionOrder(order);
                           }}
                           className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-500/10 hover:bg-amber-600 text-amber-700 dark:text-amber-300 hover:text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all border border-amber-500/25 shadow-2xs cursor-pointer"
-                          title="Correct buyer spelling, transfer sub-order to another buyer, or edit sub-order details with audit log"
+                          data-tone="amber" title="Correct buyer spelling, transfer sub-order to another buyer, or edit sub-order details with audit log"
                         >
                           <Pencil className="w-3.5 h-3.5" />
                           Edit Order
@@ -3894,7 +3894,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                             setDeleteTarget(String(order.id).trim().replace(/^#/, ''));
                           }}
                           className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-500/10 hover:bg-red-600 text-red-600 dark:text-red-400 hover:text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all border border-red-500/20 shadow-2xs cursor-pointer"
-                          title={`Delete placed order #${String(order.id).replace(/^#/, '')}`}
+                          data-tone="red" title={`Delete placed order #${String(order.id).replace(/^#/, '')}`}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                           Delete
@@ -4084,7 +4084,7 @@ export default function PlacedOrders({ forceMerchantView, offlineOnly = false }:
                                                 type="button"
                                                 onClick={(e) => handleOpenArrivalConfirm(order, e, getSubOrderStableKey(sub) || sub.id || sub.supplierSubOrderNo || getSubOrderCompositeKey(sub))}
                                                 className="btn-tactile inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all shadow-xs cursor-pointer hover:shadow"
-                                                title="Record Arrival Entry for this specific sub-order (arriving separately)"
+                                                data-tone="green" title="Record Arrival Entry for this specific sub-order (arriving separately)"
                                               >
                                                 <Truck className="w-3.5 h-3.5" />
                                                 <span>Arrival Entry</span>
