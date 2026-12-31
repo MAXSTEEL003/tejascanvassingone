@@ -33,60 +33,37 @@ export const DEFAULT_BUYER_PROFILES: Record<string, BuyerProfileData> = {
   },
 };
 
-export const resolveBuyerProfile = (buyerName: string): BuyerProfileData => {
-  const norm = (buyerName || '').trim().toUpperCase()
-    .replace(/\s*\(LLC\)/gi, '')
-    .replace(/\.$/, '');
+const buyerKey = (name?: string) => String(name || '').trim().toUpperCase()
+  .replace(/\s+/g, ' ').replace(/\.$/, '').replace(/\s*\(LLC\)$/, '').trim();
 
+type BuyerRecord = Partial<BuyerProfileData> & { name?: string };
+
+export const resolveBuyerProfile = (buyerName: string): BuyerProfileData => {
+  const key = buyerKey(buyerName);
+  const missing = { address: 'Address unavailable', gstin: '', phone: '', email: '' };
+  if (!key) return missing;
+
+  let buyers: BuyerRecord[] = [];
   try {
     const saved = typeof window !== 'undefined' ? localStorage.getItem('stakeholders_v2') : null;
-    if (saved) {
-      const parsed = JSON.parse(saved);
-      const buyers = parsed.buyers || [];
-      const matched = buyers.find((b: any) => {
-        const bName = (b.name || '').trim().toUpperCase();
-        return bName === norm || bName.includes(norm) || norm.includes(bName);
-      });
-      if (matched && (matched.address || matched.gstin || matched.phone || matched.email)) {
-        return {
-          address: matched.address || 'APMC Yard, Yeshwanthpur, Bangalore, Karnataka - 560022',
-          gstin: matched.gstin || '',
-          phone: matched.phone || '',
-          email: matched.email || '',
-        };
-      }
-    }
-  } catch (e) {}
-
-  if (DEFAULT_BUYER_PROFILES[norm]) {
-    return DEFAULT_BUYER_PROFILES[norm];
+    const records = saved && JSON.parse(saved)?.buyers;
+    if (Array.isArray(records)) buyers = records;
+  } catch {
+    // Storage may be unavailable when rendering a PO.
   }
 
-  for (const k of Object.keys(DEFAULT_BUYER_PROFILES)) {
-    if (norm.includes(k) || k.includes(norm)) {
-      return DEFAULT_BUYER_PROFILES[k];
-    }
-  }
-
-  // Fallback to verified 547 APMC merchants directory
-  const dirMatch = (merchantsDirectory as any[]).find((b: any) => {
-    const bName = (b.name || '').trim().toUpperCase();
-    return bName === norm || bName.includes(norm) || norm.includes(bName);
-  });
-  if (dirMatch) {
-    return {
-      address: dirMatch.address || 'APMC Yard, Yeshwanthpur, Bangalore, Karnataka - 560022',
-      gstin: dirMatch.gstin || '',
-      phone: dirMatch.phone || '',
-      email: dirMatch.email || '',
-    };
-  }
-
+  // Keep locality qualifiers and never choose between duplicate buyer records.
+  const matches = (buyer: BuyerRecord) => buyerKey(buyer?.name) === key;
+  const saved = buyers.filter(matches);
+  if (saved.length > 1) return missing;
+  const defaults = Object.hasOwn(DEFAULT_BUYER_PROFILES, key) ? DEFAULT_BUYER_PROFILES[key] : undefined;
+  const directory = saved.length || defaults ? [] : merchantsDirectory.filter(matches);
+  const profile = saved[0] ?? defaults ?? (directory.length === 1 ? directory[0] : undefined);
   return {
-    address: 'APMC Yard, Yeshwanthpur, Bangalore, Karnataka - 560022',
-    gstin: '',
-    phone: '',
-    email: '',
+    address: profile?.address || missing.address,
+    gstin: profile?.gstin || '',
+    phone: profile?.phone || '',
+    email: profile?.email || '',
   };
 };
 
