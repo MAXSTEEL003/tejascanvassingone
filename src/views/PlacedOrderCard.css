@@ -44,7 +44,7 @@
   background: #080808;
   box-shadow: inset 0 0 0 1px var(--line);
 }
-.dark .po-buyers span, .dark .po-id .po-date {
+.dark .po-id .po-date {
   background: #242424;
   color: var(--ink);
   box-shadow: inset 0 0 0 1px var(--line);
@@ -52,7 +52,10 @@
 .dark .po-card :is(.po-actions button, .po-state, .po-rate, .po-grid button[data-tone]) {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 20%, transparent);
 }
+.dark .po-buyers span::before { content: none; }
+.dark .po-buyers span,
 .dark .po-card :is(button[data-tone="primary"], .po-failure button) {
+  color: white;
   background: linear-gradient(#c9324c, #ab203c);
   box-shadow: inset 0 1px 0 #ffffff40;
 }
