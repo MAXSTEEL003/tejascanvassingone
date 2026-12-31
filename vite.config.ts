@@ -47,7 +47,10 @@ export default defineConfig(() => {
       },
     },
   ],
+  // Keep optimized modules local when worktrees share a linked node_modules directory.
+  cacheDir: '.vite',
   resolve: {
+      dedupe: ['react', 'react-dom'],
       alias: {
         '@': path.resolve(__dirname, '.'),
       },

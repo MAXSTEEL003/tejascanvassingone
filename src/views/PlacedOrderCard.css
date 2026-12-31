@@ -88,27 +88,28 @@
 .po-card button:disabled { cursor: not-allowed; opacity: .55; }
 .po-card :is(button,a):focus-visible { outline: 3px solid var(--blue); outline-offset: 3px; }
 .po-card button:enabled:hover { filter: brightness(.95); box-shadow: 0 2px 6px var(--line); }
-.po-buyers { margin-top: 18px; padding: 14px 16px; background: var(--panel); border-radius: 17px; }
+.po-buyers { margin-top: 14px; padding: 10px 12px; background: var(--panel); border-radius: 17px; }
 .po-buyers h4, .po-batch h4 {
   color: inherit;
   font: 600 16px/1.35 var(--font-sans);
   text-transform: none;
   letter-spacing: -.02em;
 }
-.po-buyers div { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 8px; }
+.po-buyers h4 { font-size: 14px; }
+.po-buyers div { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 5px 6px; }
 .po-buyers span {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 6px;
   max-width: 100%;
   background: var(--surface);
-  border-radius: 11px;
+  border-radius: 8px;
   box-shadow: 0 1px 3px #161d3610;
-  padding: 8px 13px;
-  font-size: clamp(13px,1.24cqi,16px);
+  padding: 4px 9px;
+  font-size: 13px;
   font-weight: 550;
 }
-.po-buyers span::before { content: ''; flex: none; width: 7px; height: 7px; border-radius: 50%; background: #e8818d; }
+.po-buyers span::before { content: ''; flex: none; width: 5px; height: 5px; border-radius: 50%; background: #e8818d; }
 .po-notices { margin: 12px 0; }
 .po-notices button, .po-actions button, .po-notices > div > div > span, .po-state, .po-failure button, .po-grid button[data-tone] {
   font: 550 clamp(13px,1.15cqi,15px)/1.35 var(--font-sans);
@@ -185,12 +186,6 @@
 .po-grid .po-state { font-size: 12px; padding: 4px 7px; }
 .po-failure { flex-wrap: wrap; justify-content: space-between; background: #f34a5f0e; color: var(--red); padding: 12px 15px; border-radius: 14px; margin-bottom: 10px; }
 .po-failure span { flex: 1 1 240px; font-size: 13px; }
-@container (min-width: 960px) {
-  .po-buyers div:has(> :nth-child(5)) {
-    display: grid;
-    grid-template-columns: repeat(3,minmax(0,1fr));
-  }
-}
 @container (max-width: 1000px) {
   .po-actions { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); }
   .po-actions button { padding-inline: 5px; }
@@ -208,7 +203,6 @@
 @container (max-width: 690px) {
   .po-actions { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .po-actions button, .po-notices button, .po-grid button[data-tone], .po-failure button { min-height: 44px; }
-  .po-buyers span { width: 100%; }
   .po-failure button { justify-content: center; width: 100%; }
   .po-notices button { padding-inline: 5px; }
   .po-top { grid-template-columns: 1fr 1fr auto; }
